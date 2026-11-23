@@ -15,7 +15,7 @@ In plain terms: once the handshake has switched an exchange, Base already treats
 - A client opens a WebSocket through `base-http-client`'s direct path, so it writes frames from its own task with no queue.
 - One `WebSocket` type reads messages, writes messages and answers pings; for full duplex it runs as `Live`'s page does, a writer owning the output and draining a bounded queue, a keepalive and a reader joined in one task. A server session is a [streamable](duplex.md#streamable-switched-exchanges) response body that the connection drives after the switch.
 - Every operation takes a `Cancellation`; the closing handshake has a timeout; keepalive pings are optional.
-- permessage-deflate is a `deflate` feature, off by default, with decompressed size bounded.
+- permessage-deflate is a `deflate` feature, on by default with 12-bit windows, with decompressed size bounded.
 - Evidence: unit tests and fuzzing of the codec, Autobahn's fuzzingclient and fuzzingserver against both sides, independent peers on each version, the load balancer's echo scenarios, and an echo benchmark.
 - It needs managed client tunnels in `base-http-client` before a client exists, M7 for HTTP/2 and M9 for HTTP/3.
 
@@ -233,13 +233,26 @@ Proposed defaults, for the user to decide, as HTTP/2's [defaults](http2.md#defau
 | Keepalive ping interval | Off | An application or deployment choice; proxies that cut idle connections need it. |
 | Pong timeout, when keepalive is on | The ping interval | One missed interval. |
 | Outgoing queue | 64 KiB and 32 frames | Enough to batch small frames into one write; a larger frame is accepted alone when the queue is empty. |
-| Subprotocols and extensions | None | Offered or accepted only when configured. |
+| Subprotocols | None | Offered or accepted only when configured. |
+| permessage-deflate | On, with the [parameters below](#permessage-deflate) | The user's decision, as the Ruby gems default to it; a small window keeps its memory per connection low. |
 
 ## permessage-deflate
 
 ### Requirement
 
-permessage-deflate ([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692.html)) is the `deflate` feature of both crates, off by default, and when the feature is compiled, used only when the application configures it on the server or the client.
+permessage-deflate ([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692.html)) is the `deflate` feature of both crates, on by default, and offered by clients and accepted by servers unless the application turns it off, as protocol-websocket and async-websocket do. Its defaults are smaller than theirs, so that compression costs little per connection:
+
+| Parameter | Default | protocol-websocket's |
+| --- | --- | --- |
+| `server_max_window_bits` | 12, a 4 KiB window | 15 |
+| `client_max_window_bits` | 12, when the client offers the parameter, as browsers do | 15 |
+| Context takeover | Kept in both directions | Kept |
+| Compression memory level | 5 | zlib's default, 8 |
+| Compression level | zlib's default | zlib's default |
+| Messages compressed | Text; binary only when the sender asks, since binary payloads are often compressed already | The same |
+| Minimum window | 9 bits; a request for 8 is raised to 9, since zlib cannot use an 8-bit window for raw deflate | The same |
+
+A client that offers the extension without `client_max_window_bits` may compress with a 15-bit window, which the server must then inflate, about 39 KiB for that connection; its own compressor keeps the configured window.
 
 - Negotiation supports `server_no_context_takeover`, `client_no_context_takeover`, `server_max_window_bits` and `client_max_window_bits`. An offer the configuration cannot honour is declined by not accepting the extension, never by failing the handshake.
 - Inflation writes into the reassembly buffer in bounded steps and fails with 1009 as soon as the decompressed message exceeds the message limit, so a small compressed message cannot expand without bound.
@@ -248,7 +261,7 @@ permessage-deflate ([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692.html)) is 
 
 ### Rationale
 
-Compression trades CPU and memory for bandwidth, and both Ruby gems offer and accept it by default. With a 15-bit window and context takeover, zlib's state is roughly 256 KiB to compress and 40 KiB to decompress per connection, which at ten thousand connections is about 3 GB; that is a deployment decision, not a default. Behind a feature, applications that do not use it compile no zlib. It is in scope for the milestone, after the core passes Autobahn without it, because Autobahn's cases 12 and 13 test it and browsers offer it.
+Compression trades CPU and memory for bandwidth, and both Ruby gems offer and accept it by default. The user decided on 2026-11-24 that it is the default here too, with a reasonably small window. By zlib's formulas, compressing needs about 2^(window + 2) + 2^(memory level + 9) bytes and inflating about 2^window bytes plus 7 KiB: with the Ruby defaults, a 15-bit window and memory level 8, about 295 KiB per connection, or 2.9 GB at ten thousand connections; with 12 bits and memory level 5, about 43 KiB, or 430 MB; with 10 bits and level 4, about 20 KiB. Twelve bits is provisional: the [benchmark](#conformance-interoperability-and-performance-evidence) measures compression ratio and CPU per message at 12 and 10 bits on small and large messages, and the default follows it. Applications that turn the feature off compile no zlib. Because it is the default, it lands before the crates are first released, after the core passes Autobahn without it, as the milestone's third step.
 
 ### Scope
 
@@ -256,7 +269,7 @@ The `deflate` feature of `base-http-websocket-wire` and `base-http-websocket`.
 
 ### Validation
 
-Autobahn's cases 12 and 13 pass with the feature, against both sides. A test sends a message that inflates beyond the limit and checks that the connection fails with 1009 and that memory stays within the limit. Inspect `cargo tree -e normal` without the feature for `flate2`.
+Autobahn's cases 12 and 13 pass with the defaults and with 15-bit windows, against both sides, and a browser negotiates the defaults. A test sends a message that inflates beyond the limit and checks that the connection fails with 1009 and that memory stays within the limit. Inspect `cargo tree -e normal` without the feature for `flate2`.
 
 ## Conformance, interoperability and performance evidence
 
@@ -306,7 +319,7 @@ A WebSocket milestone, called WS here, ordered after M6 and before M7, with its 
 
 1. **Codec.** `base-http-websocket-wire` with its unit tests, fuzzing and microbenchmark. Depends on nothing and can start at any time, as `base-quic-wire` can alongside M7.
 2. **HTTP/1 server and client.** `base-http-websocket`, managed client tunnels and the direct writer change. The HTTP/1 server path exists; the client needs M6's version-neutral connections only in that its tunnel code should be written once against them. Exit evidence: Autobahn on both sides, HTTP/1 interoperability, the session tests in both placements, and the benchmark against tokio-tungstenite and fastwebsockets.
-3. **permessage-deflate.** The `deflate` feature, after step 2 passes Autobahn without it. Exit evidence: Autobahn cases 12 and 13 and the bound test.
+3. **permessage-deflate.** The `deflate` feature, on by default, after step 2 passes Autobahn without it and before the crates are first released. Exit evidence: Autobahn cases 12 and 13, the bound test, and the benchmark that sets the default window.
 4. **HTTP/2**, in M7's exit evidence: the session suite and HTTP/2 interoperability over extended CONNECT.
 5. **HTTP/3**, in M9's exit evidence: the same over RFC 9220.
 
@@ -319,7 +332,7 @@ Before M7 rather than after it, because managed client tunnels are needed by M11
 3. **Where server sessions run.** Decided by the user on 2026-11-24: as a [streamable](duplex.md#streamable-switched-exchanges) response body, driven by the connection with its output and its parent after the switch, in `Live`'s shape.
 4. **A client through `Handler`.** A `connect` generic over any `Handler<ClientContext>`, so client middleware applies, with outgoing frames crossing a bounded queue to the client's driver. Recommendation: not now; the direct path first, and add this only with a measurement of its per-frame cost.
 5. **Defaults.** The [defaults](#defaults) table, in particular the 1 MiB message limit and the 10 second close timeout. Recommendation: as proposed.
-6. **permessage-deflate.** Whether it is required before the milestone completes, and its default parameters when configured. Recommendation: required for the milestone as step 3, but not for releasing the HTTP/1 crates; when configured, context takeover and 15-bit windows, as browsers offer, with the memory cost documented.
+6. **permessage-deflate.** Decided by the user on 2026-11-24: on by default, with 12-bit windows in both directions, memory level 5, context takeover, text compressed and binary only when asked, and 9 bits at least; the benchmark settles 12 against 10 bits, and the feature lands before the first release.
 7. **Graceful shutdown.** A session cannot see the server's shutdown until it is cancelled, so it cannot send 1001 Going Away first. Recommendation: for now, an application-owned drain `Cancellation` given to sessions, cancelled before the server's; consider a drain signal in `ServerContext` with HTTP/2's graceful GOAWAY in M7, where handlers need the same notice.
 8. **Origin.** No check by default, with an allowed list in the options; or require every server to choose a policy. Recommendation: no default check, documented, since non-browser clients do not send `Origin`.
 9. **Roadmap.** WS after M6 and before M7, as [above](#roadmap-placement), or after M7 so HTTP/1 and HTTP/2 arrive together. Recommendation: before M7.
