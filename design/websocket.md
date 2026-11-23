@@ -6,7 +6,7 @@ In plain terms: once the handshake has switched an exchange, Base already treats
 
 ## Summary
 
-- Two new crates in this workspace: `base-websocket`, a sans-IO codec with no HTTP or scheduler dependency, and `base-http-websocket`, the handshake and sessions over `base-http` bodies. No existing crate depends on either.
+- Two new crates in this workspace: `base-http-websocket-wire`, a sans-IO codec with no HTTP or scheduler dependency, and `base-http-websocket`, the handshake and sessions over `base-http` bodies. No existing crate depends on either.
 - The decoder takes ownership of received chunks, unmasks payload in place, and hands out payload borrowed from those chunks; it allocates nothing per frame and copies only to reassemble a message that spans chunks or fragments.
 - The encoder writes frame headers without allocating, moves owned payloads to the transport, and masks a client's owned payload in place.
 - Text is validated as UTF-8 incrementally, failing at the first invalid byte; close codes, control-frame rules, masking direction and message limits are enforced.
@@ -57,18 +57,18 @@ Rust prior art was compared briefly:
 
 | Package | Directory | Responsibility | Production dependencies |
 | --- | --- | --- | --- |
-| `base-websocket` | `crates/websocket-codec` | Sans-IO frame decoder and encoder, masking, message reassembly, UTF-8 checking, close codes, limits, and the handshake's computations: the accept value from a key, key validation, and parsing of the protocol and extension lists. | `sha1_smol`. With `deflate`: `flate2` using its `zlib-rs` backend. |
-| `base-http-websocket` | `crates/websocket` | The handshake over `Request` and `Response`, server acceptance through `Handler`, the client's open, and sessions over `ReadableBody` and `WritableBody` with cancellation, close timeouts and keepalive. | `base-http`, `base-websocket`, `base-scheduler`, `getrandom`. With `client`: `base-http-client`. With `deflate`: `base-websocket/deflate`. |
+| `base-http-websocket-wire` | `crates/websocket-wire` | Sans-IO frame decoder and encoder, masking, message reassembly, UTF-8 checking, close codes, limits, and the handshake's computations: the accept value from a key, key validation, and parsing of the protocol and extension lists. | `sha1_smol`. With `deflate`: `flate2` using its `zlib-rs` backend. |
+| `base-http-websocket` | `crates/websocket` | The handshake over `Request` and `Response`, server acceptance through `Handler`, the client's open, and sessions over `ReadableBody` and `WritableBody` with cancellation, close timeouts and keepalive. | `base-http`, `base-http-websocket-wire`, `base-scheduler`, `getrandom`. With `client`: `base-http-client`. With `deflate`: `base-http-websocket-wire/deflate`. |
 
 - No existing crate gains a dependency or a feature. An application that does not depend on these crates builds exactly as before, so HTTP/1-only builds of `base-http`, `base-http1`, `base-http-protocol`, `base-http-server` and `base-http-client` pull in nothing new.
-- `base-websocket` depends on neither `base-http` nor `base-scheduler`. Received data enters it as owned `Vec<u8>`, which every body in the workspace produces, so it needs no body trait. Mask keys come from the caller, so it needs no random source.
+- `base-http-websocket-wire` depends on neither `base-http` nor `base-scheduler`. Received data enters it as owned `Vec<u8>`, which every body in the workspace produces, so it needs no body trait. Mask keys come from the caller, so it needs no random source.
 - `base-http-websocket` takes its random source from `getrandom`, for mask keys and client keys only, and implements its base64 of 16 and 20 bytes directly rather than through a dependency.
 - Both crates forbid `unsafe` code, as `base-http` and `base-http-client` do.
-- The load balancer's [WebSocket layer](middleware.md#load-balancer-layers) uses `base-websocket`'s handshake computations, so the SHA-1 and key rules exist once.
+- The load balancer's [WebSocket layer](middleware.md#load-balancer-layers) uses `base-http-websocket-wire`'s handshake computations, so the SHA-1 and key rules exist once.
 
 ### Rationale
 
-The split is protocol-websocket's and async-websocket's, for the same reason: the framing is useful without Base's HTTP stack. A Tokio or hyper application can use `base-websocket` alone, and the codec can be fuzzed and benchmarked without a scheduler. One workspace, rather than a separate repository, because the integration's tests need the server, client and fixtures, and the handshake depends on the codecs' [protocol switching](protocol-switching.md), which changes with them. The [proxy](load-balancer.md#packages) is a sub-crate for the same reason. The codec is named `base-websocket` rather than `base-http-*` because nothing in it is HTTP. The [open questions](#open-questions) list the naming as a decision.
+The split is protocol-websocket's and async-websocket's, for the same reason, and the `-wire` suffix says so, as for `base-quic-wire`: a `-wire` crate is the protocol without I/O, decided by the user on 2026-11-24. the framing is useful without Base's HTTP stack. A Tokio or hyper application can use `base-http-websocket-wire` alone, and the codec can be fuzzed and benchmarked without a scheduler. One workspace, rather than a separate repository, because the integration's tests need the server, client and fixtures, and the handshake depends on the codecs' [protocol switching](protocol-switching.md), which changes with them. The [proxy](load-balancer.md#packages) is a sub-crate for the same reason. The codec is named `base-http-websocket-wire` rather than `base-http-*` because nothing in it is HTTP. The [open questions](#open-questions) list the naming as a decision.
 
 `sha1_smol` has no dependencies and is small; SHA-1 here is a handshake check, not a security primitive, but a maintained implementation tested against standard vectors is still preferable to a local one. `zlib-rs` is pure Rust and supports the window sizes that permessage-deflate negotiates, which `miniz_oxide` does not support for compression. `getrandom` is already in the lock file, through `ring` and `tempfile`.
 
@@ -78,7 +78,7 @@ The manifests of the two new crates and of the existing crates.
 
 ### Validation
 
-Inspect `cargo tree -e normal` for each existing crate before and after the change, with default and all features, for any difference. Inspect `cargo tree -e normal -p base-websocket` with default features for a dependency other than `sha1_smol`, and `-p base-http-websocket` without `client` for `base-http-client`. Inspect both crates for `#![forbid(unsafe_code)]`.
+Inspect `cargo tree -e normal` for each existing crate before and after the change, with default and all features, for any difference. Inspect `cargo tree -e normal -p base-http-websocket-wire` with default features for a dependency other than `sha1_smol`, and `-p base-http-websocket` without `client` for `base-http-client`. Inspect both crates for `#![forbid(unsafe_code)]`.
 
 ## Frame codec
 
@@ -105,7 +105,7 @@ Accepting non-minimal lengths follows tungstenite and fastwebsockets: RFC 6455 p
 
 ### Scope
 
-`base-websocket`'s decoder, encoder and limits.
+`base-http-websocket-wire`'s decoder, encoder and limits.
 
 ### Validation
 
@@ -166,7 +166,7 @@ The client's always-sent key follows from Base's client choosing the connection 
 
 ### Scope
 
-`accept` and its options, and the client's `connect`, in `base-http-websocket`; the handshake computations in `base-websocket`.
+`accept` and its options, and the client's `connect`, in `base-http-websocket`; the handshake computations in `base-http-websocket-wire`.
 
 ### Validation
 
@@ -252,7 +252,7 @@ Compression trades CPU and memory for bandwidth, and both Ruby gems offer and ac
 
 ### Scope
 
-The `deflate` feature of `base-websocket` and `base-http-websocket`.
+The `deflate` feature of `base-http-websocket-wire` and `base-http-websocket`.
 
 ### Validation
 
@@ -304,7 +304,7 @@ What this needs that is not built:
 
 A WebSocket milestone, called WS here, ordered after M6 and before M7, with its HTTP/2 and HTTP/3 parts added to M7 and M9:
 
-1. **Codec.** `base-websocket` with its unit tests, fuzzing and microbenchmark. Depends on nothing and can start at any time, as `base-quic-wire` can alongside M7.
+1. **Codec.** `base-http-websocket-wire` with its unit tests, fuzzing and microbenchmark. Depends on nothing and can start at any time, as `base-quic-wire` can alongside M7.
 2. **HTTP/1 server and client.** `base-http-websocket`, managed client tunnels and the direct writer change. The HTTP/1 server path exists; the client needs M6's version-neutral connections only in that its tunnel code should be written once against them. Exit evidence: Autobahn on both sides, HTTP/1 interoperability, the session tests in both placements, and the benchmark against tokio-tungstenite and fastwebsockets.
 3. **permessage-deflate.** The `deflate` feature, after step 2 passes Autobahn without it. Exit evidence: Autobahn cases 12 and 13 and the bound test.
 4. **HTTP/2**, in M7's exit evidence: the session suite and HTTP/2 interoperability over extended CONNECT.
@@ -314,7 +314,7 @@ Before M7 rather than after it, because managed client tunnels are needed by M11
 
 ## Open questions
 
-1. **Packaging and names.** Two crates, `base-websocket` (codec, `crates/websocket-codec`) and `base-http-websocket` (`crates/websocket`), or one crate with the codec as a module. Recommendation: two, as proposed, so the codec is usable and fuzzable alone; the codec could instead be named `base-http-websocket-codec` to match the workspace's prefix.
+1. **Packaging and names.** Decided by the user on 2026-11-24: two crates, `base-http-websocket-wire` at `crates/websocket-wire` and `base-http-websocket` at `crates/websocket`. The `-wire` suffix names the protocol without I/O, its mechanics exposed for any scheduler, blocking thread or other I/O model, as `protocol-websocket` is beside `async-websocket`.
 2. **The client key over HTTP/2 and HTTP/3.** Always send `Sec-WebSocket-Key` and check `Sec-WebSocket-Accept` only on HTTP/1 responses; or have the HTTP/2 and HTTP/3 client codecs drop it, which conflicts with protocol switching keeping handshake fields out of the codecs; or add a client API that reveals the connection's version before the request is built, as Async's `pool.acquire` does. Recommendation: always send it; it is 24 bytes, permitted by RFC 8441, and needs no API.
 3. **Where server sessions run.** Inside the response body, with the limit that the session pauses while its output waits for the peer; or a task per session in the spawned placement, which needs `ServerContext` to give handlers the server's scope; or a server that keeps polling the handler after it sends the switch through its context, lending it the connection's lanes, as hyper's `upgrade::on` does without the spawn. Recommendation: the response body now, measured by the full-duplex test and the benchmark; reconsider a scope in `ServerContext` if a workload needs reads to continue while writes wait.
 4. **A client through `Handler`.** A `connect` generic over any `Handler<ClientContext>`, so client middleware applies, with outgoing frames crossing a bounded queue to the client's driver. Recommendation: not now; the direct path first, and add this only with a measurement of its per-frame cost.
