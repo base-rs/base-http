@@ -13,7 +13,7 @@ In plain terms: once the handshake has switched an exchange, Base already treats
 - A server accepts a WebSocket through the shared `Handler` with one call that returns either a 101 response, a declining response, or the request back; the codecs map the 101 to 200 over HTTP/2 and HTTP/3 as [protocol switching](protocol-switching.md#requirement) requires.
 - The server's session runs inside its response body, as Async::HTTP's hijack body runs the `async-websocket` block in the connection's fiber, so it needs no task and runs where the connection runs.
 - A client opens a WebSocket through `base-http-client`'s direct path, so it writes frames from its own task with no queue.
-- One `WebSocket` type reads messages, writes messages and answers pings; `split` gives a reader and a writer for full duplex, sharing the output through a small lock so the reader can answer pings while the writer is idle.
+- One `WebSocket` type reads messages, writes messages and answers pings; for full duplex it runs as `Live`'s page does, a writer owning the output and draining a bounded queue, a keepalive and a reader joined in one task. A server session is a [streamable](duplex.md#streamable-switched-exchanges) response body that the connection drives after the switch.
 - Every operation takes a `Cancellation`; the closing handshake has a timeout; keepalive pings are optional.
 - permessage-deflate is a `deflate` feature, off by default, with decompressed size bounded.
 - Evidence: unit tests and fuzzing of the codec, Autobahn's fuzzingclient and fuzzingserver against both sides, independent peers on each version, the load balancer's echo scenarios, and an echo benchmark.
@@ -181,7 +181,7 @@ A `WebSocket` is generic over its input, a `ReadableBody` of received bytes, and
 - `read(&cancellation)` returns the next message, text as `&str` or binary as `&[u8]`, borrowed from the decoder until the next read, or the end, with the peer's close code and reason. `read_frame` returns pieces instead, for messages too large to assemble. A ping received while reading is answered by a pong, written before the read continues; for several pings before a pong can be written, only the latest is answered, as [§5.5.3](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.3) permits.
 - `write(message, &cancellation)` sends one message, waiting while the output is full, so the transport's backpressure reaches the writer; `write_fragment` sends a message in pieces, between which control frames can still be sent. `flush` waits until written frames have been handed to the transport; `send` is `write` then `flush`.
 - `close(code, reason, &cancellation)` starts the closing handshake: it sends a close frame, then reads, discarding data, until the peer's close arrives or the close timeout expires, and ends the output. Receiving a close first replies with the same code and ends the output. A server ends its side after the handshake; a client waits, up to the same timeout, for the server to end its side, as [§7.1.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-7.1.1) prefers. A protocol error sends the close code for it and ends both sides without waiting.
-- `split()` gives a `Reader` and a `Writer`, which can be used from two futures at once for full duplex. They share the output through a small asynchronous lock, held for one frame at a time. A reader that receives a ping writes the pong itself when the writer is between frames, and otherwise leaves it in a one-frame slot that the writer sends before its next frame, so answering pings never blocks reading and needs no callback. Dropping both halves, or reuniting them, ends the split.
+- For full duplex, a session runs as `Live`'s page does: a writer future owns the output and drains a bounded queue of outgoing frames, flushing when the queue is empty so that queued frames leave in one write; a keepalive enqueues pings; and a reader dispatches received messages to the application, which sends through the queue. Sending waits while the queue is full, so backpressure reaches the application. Pongs and close frames take a one-frame priority slot beside the queue, which the writer sends before queued data, so the reader never waits for queue space; only the latest ping is answered, as §5.5.3 permits. These are futures joined in one task, so reads continue while a write waits, and the output needs no lock.
 
 Timeouts and keepalive use `base-scheduler`'s `Clock`, which the session is given:
 
@@ -190,7 +190,7 @@ Timeouts and keepalive use `base-scheduler`'s `Clock`, which the session is give
 
 Cancellation follows the workspace's rules. A cancelled read loses nothing: the decoder keeps its position and the next read continues. A cancelled write that had not yet handed any part of its frame to the output leaves the writer usable; one cancelled within a frame poisons the writer, and the session ends both sides without a close frame, as a poisoned HTTP/1 output closes its connection.
 
-**Server sessions.** `Upgrade::run(clock, session)` takes the session as a function from the `WebSocket` to a future, and returns the accepting response. Its body owns the request body, the session's future and a bounded hand-off from the session's writer. The hand-off is a small queue in `base-http-websocket`, bounded like `BodyReader::bounded` but accepting a chunk larger than its byte limit when it is empty, which `BodyWriter` refuses with `ChunkTooLarge`; since the body polls the session itself, it needs no wake-up between them. Each read of the response body by the server polls the session until it has written a chunk or finished. The session therefore runs inside the connection, as Async::HTTP's [`Body::Hijack`](https://github.com/socketry/async-websocket/blob/6fac40a5d83226b6c421a3eaa720fc1f7e56d06c/lib/async/websocket/upgrade_response.rb#L27) runs async-websocket's block in the connection's fiber: interleaved with the server's other connections in the scoped placement, and as part of the connection's task in the spawned placement, with no spawn and no `'static` bound in either. Its body reports itself ready while the hand-off holds chunks, so the HTTP/1 writer batches consecutive small frames into one transport write and flushes when the session waits. The session's future is boxed, one allocation per session, because `Handler::Body` must name the body's type and stable Rust cannot name an `async` block's type there. The crate provides a body that is either a session or another body, so one handler can return both.
+**Server sessions.** A server session is a [streamable](duplex.md#streamable-switched-exchanges) response body: the handler returns the 101 with a body built from the request body and the application, and once the server has written the head it calls the body's `stream` with the connection's output and its parent, and polls it in the connection's task, as Async::HTTP calls async-websocket's block with the stream. The session runs in place when the server was given the scheduler and as part of the connection's task when given a scope; work it places follows the same parent. Its writer writes frames to the output directly, so consecutive small frames leave in one vectored write with no queue between the session and the transport.
 
 **Client sessions.** `connect` opens the request on the direct path and splits it, so the session's writer is the `RequestBodyWriter` and its reader the streaming response body. Both run in the caller's futures, with no queue or driver work between the application and the connection. Over HTTP/1, the connection stays charged to the pool while the session lasts and is retired after it, as [exchange completion](client-connection.md#exchange-completion-and-reuse) requires of tunnels; over HTTP/2 and HTTP/3 it is one stream.
 
@@ -198,29 +198,29 @@ Cancellation follows the workspace's rules. A cancelled read loses nothing: the 
 
 One type over two bodies is what makes the session independent of version and placement: HTTP/1 tunnels, HTTP/2 streams and HTTP/3 streams already present a switched exchange as bodies. It is protocol-websocket's `Connection` over a body pair instead of a stream.
 
-The shared lock in `split` is what fastwebsockets lacks: its read half cannot write, so it returns the pongs it owes to the caller. A lock held per frame costs one uncontended atomic operation on each side when no ping is pending.
+One writer owning the output is what fastwebsockets lacks: its read half cannot write, so it returns the pongs it owes to the caller. Here the reader hands its pong to the writer's priority slot, and no lock is needed, because only the writer writes.
 
-Running the server's session inside its response body follows the [duplex design](duplex.md#symmetric-application-interface)'s rule that bodies do not spawn tasks, and needs nothing from the server that it does not already do: the existing echo test returns a body that reads its input. It has one limit, which the documentation states. The server polls the response body only when it is ready for more output, so while a write waits for the peer to read, the session's reader does not run either. A peer that stops reading therefore also stops being read; the session resumes when output drains, and the server's write deadlines, a [prerequisite of M11](roadmap.md#m11-compose-the-load-balancer), bound how long it waits. This can deadlock only against a peer that writes without reading while its own output is blocked, which a sequential echo loop in any implementation, including async-websocket's, already risks. Browsers and Base's client read independently. The [open questions](#open-questions) list the alternatives: a task per session in the spawned placement, which needs the server to give handlers its scope, or a server that keeps polling the handler after the switch.
+Running the server's session as a streamable body, rather than as a body the server reads, is what lets its reader run while its output waits: a body the server reads is polled only when the server can write, so a peer that stopped reading would also stop being read. The user decided on 2026-11-24, after reviewing `Live`, which runs its writer, keepalive and reader as separate fibers; the alternatives considered, and why the streamable was chosen, are in [streamable switched exchanges](duplex.md#streamable-switched-exchanges).
 
 The client uses the direct path because `call` moves an upload unfinished at the response head to the client's driver, and a WebSocket's upload is never finished then: every outgoing frame would cross a queue and wake another task. The direct path writes from the caller's future, which the [middleware spike](middleware.md#shared-request-interface) measured at the direct writer's cost.
 
 ### Scope
 
-`WebSocket`, `Reader`, `Writer`, the session body and `connect` in `base-http-websocket`.
+`WebSocket`, its streamable session body and `connect` in `base-http-websocket`.
 
 ### Validation
 
 Tests over HTTP/1 now, and over HTTP/2 and HTTP/3 as they arrive, through the fixtures' placement parameter so each runs scoped and spawned:
 
 - echo of text and binary messages in single and fragmented frames;
-- full duplex: a split client and server each send 8 MiB while reading, and a server whose writer is idle answers pings;
+- full duplex: a client and a server each send 8 MiB while reading, a server whose peer stops reading still receives, and a server whose writer is idle answers pings;
 - pings answered during a fragmented outgoing message;
 - the closing handshake started by either side, a peer that never answers the close, failing at the timeout, and a protocol error closing at once with its code;
 - keepalive failing a silent peer with 1011;
 - a cancelled read resuming without loss; a write cancelled before its frame leaving the writer usable, and one cancelled within its frame ending the session;
 - a server session dropped by server shutdown releasing its connection; a client session releasing or retiring its pool use exactly once.
 
-Inspect the server's session body for allocations other than the boxed session and the hand-off.
+Inspect the server's session for allocations per frame, of which there should be none.
 
 ## Defaults
 
@@ -232,7 +232,7 @@ Proposed defaults, for the user to decide, as HTTP/2's [defaults](http2.md#defau
 | Close timeout | 10 seconds | Matches HTTP/2's timeouts. |
 | Keepalive ping interval | Off | An application or deployment choice; proxies that cut idle connections need it. |
 | Pong timeout, when keepalive is on | The ping interval | One missed interval. |
-| Server hand-off from the session's writer | 64 KiB and 32 chunks | Enough to batch small frames into one write; a larger payload is accepted alone when the hand-off is empty. |
+| Outgoing queue | 64 KiB and 32 frames | Enough to batch small frames into one write; a larger frame is accepted alone when the queue is empty. |
 | Subprotocols and extensions | None | Offered or accepted only when configured. |
 
 ## permessage-deflate
@@ -316,7 +316,7 @@ Before M7 rather than after it, because managed client tunnels are needed by M11
 
 1. **Packaging and names.** Decided by the user on 2026-11-24: two crates, `base-http-websocket-wire` at `crates/websocket-wire` and `base-http-websocket` at `crates/websocket`. The `-wire` suffix names the protocol without I/O, its mechanics exposed for any scheduler, blocking thread or other I/O model, as `protocol-websocket` is beside `async-websocket`.
 2. **The client key over HTTP/2 and HTTP/3.** Always send `Sec-WebSocket-Key` and check `Sec-WebSocket-Accept` only on HTTP/1 responses; or have the HTTP/2 and HTTP/3 client codecs drop it, which conflicts with protocol switching keeping handshake fields out of the codecs; or add a client API that reveals the connection's version before the request is built, as Async's `pool.acquire` does. Recommendation: always send it; it is 24 bytes, permitted by RFC 8441, and needs no API.
-3. **Where server sessions run.** Inside the response body, with the limit that the session pauses while its output waits for the peer; or a task per session in the spawned placement, which needs `ServerContext` to give handlers the server's scope; or a server that keeps polling the handler after it sends the switch through its context, lending it the connection's lanes, as hyper's `upgrade::on` does without the spawn. Recommendation: the response body now, measured by the full-duplex test and the benchmark; reconsider a scope in `ServerContext` if a workload needs reads to continue while writes wait.
+3. **Where server sessions run.** Decided by the user on 2026-11-24: as a [streamable](duplex.md#streamable-switched-exchanges) response body, driven by the connection with its output and its parent after the switch, in `Live`'s shape.
 4. **A client through `Handler`.** A `connect` generic over any `Handler<ClientContext>`, so client middleware applies, with outgoing frames crossing a bounded queue to the client's driver. Recommendation: not now; the direct path first, and add this only with a measurement of its per-frame cost.
 5. **Defaults.** The [defaults](#defaults) table, in particular the 1 MiB message limit and the 10 second close timeout. Recommendation: as proposed.
 6. **permessage-deflate.** Whether it is required before the milestone completes, and its default parameters when configured. Recommendation: required for the milestone as step 3, but not for releasing the HTTP/1 crates; when configured, context takeover and 15-bit windows, as browsers offer, with the memory cost documented.

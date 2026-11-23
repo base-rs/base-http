@@ -58,6 +58,61 @@ Ok(response)
 
 The client retains request transmission while the server transmits the returned response. The handler continues to return a semantic response; no mandatory response-plus-work return type is added. Upstream upload progress must continue when downstream response consumption pauses or reaches EOF. The server must also coordinate retained active request input before reuse or retirement; response serialization alone does not establish its completion.
 
+## Streamable switched exchanges
+
+Accepted 2026-11-24, not yet implemented.
+
+### Requirement
+
+After a protocol switch, a 101 to an accepted upgrade or a 2xx to CONNECT, the exchange carries no HTTP messages, only the switched protocol's bytes in both directions. A response body can then take over the connection's output, as protocol-http's [`Body::Streamable`](https://github.com/socketry/protocol-http/blob/dcbc0fe7ad6b9a55986f003d25c0c0023228db0b/lib/protocol/http/body/streamable.rb#L14) is called with the stream:
+
+```rust,ignore
+pub trait ReadableBody: Send {
+    // ...existing methods...
+
+    /// If this body streams itself, take it, so that the server streams it with the
+    /// connection's output once the switching head is written, instead of reading it.
+    fn take_streamable(&mut self) -> Option<impl Streamable + Send> {
+        None::<NotStreamable>
+    }
+}
+
+/// A switched exchange's body that writes to the connection itself: a WebSocket's
+/// frames, or a tunnel's bytes.
+pub trait Streamable: Send {
+    fn stream<'a, O, P>(self, output: O, parent: P) -> impl Future<Output = Result<(), Error>> + Send + 'a
+    where
+        O: WritableStream + 'a,
+        P: Parent<'a>;
+}
+```
+
+- The handler returns its switching response as any other, so middleware sees and may change its head. A body that streams itself is built with what it reads, such as the request body, whose input becomes the switched protocol's bytes after the switch.
+- The server consults `take_streamable` only when it writes a switching head; a streamable body on any other response is an error. Otherwise it reads the body, and the switched bytes, as now.
+- Having written the head, the server calls `stream` with the connection's output, raw over HTTP/1 and the stream's data over HTTP/2 and HTTP/3, and polls it in the connection's task until it finishes, then retires the exchange. The output is lent only for the call, so it cannot outlive it.
+- `stream` receives the connection's [parent](connection-placement.md): work it places runs in its own future when the server was given the scheduler, and as tasks of the scope when given a scope, which the server's shutdown also covers. A streamable that needs only concurrency joins futures, as async-websocket's sessions run fibers; one that needs parallel work places it.
+- Cancelling the connection cancels the streamable through the cancellation it was given; the [watched](https://github.com/base-rs/base-scheduler/blob/main/design/cancellation-watch.md) cancellation a connection holds makes its waits cost what `never` does.
+
+The default method is resolved at compile time for each body type: an ordinary body's `take_streamable` is an inlined `None`, so bodies that do not stream themselves cost nothing, and no body implementation changes.
+
+### Rationale
+
+Message bodies are pulled: the server reads a response body when it can write, as the [body interfaces](implementation.md#body-interfaces) have one pull abstraction. A switched exchange read that way stalls in both directions when the peer stops reading, because the body that produces its output is also what reads its input, and the server stops polling it while output waits. Async avoids this by handing the switched stream to code that runs in its own fibers, as `Live`'s page runs a writer draining a queue, a keepalive enqueueing pings and a reader dispatching to the application. A streamable runs those as futures in the connection's task: reads continue while writes wait, and its writer owns the output with no hand-off queue between it and the transport.
+
+The user chose this shape on 2026-11-24 over sending the switching head through `ServerContext`, which would have given handlers two ways to respond, hidden the head from middleware and needed a placeholder response; over handlers spawning sessions with their own spawner, which crosses tasks for every frame and leaves sessions outside the server's supervision; and over a response-body hand-off, which stalls as above. Returning `impl Streamable` from a provided method needs neither an associated type, which would need a default that stable Rust lacks and so a declaration in every body, nor a boxed `dyn` session; it is checked on Rust 1.92. Passing the parent makes child work follow the server's placement, as connections do.
+
+### Scope
+
+`ReadableBody::take_streamable`, `Streamable` and `NotStreamable` in `base-http`; the switch paths of `base-http-server` for HTTP/1 now, and HTTP/2 and HTTP/3 as they arrive; the client's tunnels, which may stream the same way once [protocol switching](protocol-switching.md) gives the client its switched output.
+
+### Validation
+
+- A streamable echo over HTTP/1, scoped and spawned: a client sending 8 MiB without reading while the server's streamable writes 8 MiB, both completing, which a pulled body cannot.
+- A streamable placing child work, run in place by a server given the scheduler and as scope tasks by one given a scope, joined before the exchange retires.
+- Server shutdown cancelling a streaming exchange and retiring its connection; a failed or panicking streamable counted as a failed connection.
+- A streamable body on a non-switching response failing the exchange; an ordinary body on a switching response read as now.
+- Inspect an ordinary response's path for any change in generated code or allocations.
+
 ## Protocol-specific progress owners
 
 HTTP/1 has one active exchange per connection. Its driver supervises independent request and response directions. The existing proxy test polls those futures together; the scoped high-level client now retains upload work across `call` completion. These directions can run in owned tasks or as separately polled futures within an owned driver.
