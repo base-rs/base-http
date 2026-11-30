@@ -344,26 +344,24 @@ impl<R: ReadableStream> ResponseReader<R> {
             return Err(Error::Invalid("response input is not reusable"));
         }
         let max_fields = self.input.options.max_fields;
-        let head = loop {
+        let (head, controls) = loop {
             self.input.poisoned = true;
-            let mut head = self
+            let (head, controls) = self
                 .input
                 .read_section(cancellation, "message head", |bytes| {
                     wire::response(bytes, max_fields)
+                        .map(|parsed| parsed.map(|(head, controls, end)| ((head, controls), end)))
                 })
                 .await?
                 .ok_or(Error::Truncated)?;
             if head.status.is_final() {
                 interim.finish();
-                break head;
+                break (head, controls);
             }
-            if head.fields.contains("content-length")
-                || head.fields.contains("transfer-encoding")
-                || head.version != Some(Version::Http11)
-            {
+            if controls.has_framing() || head.version != Some(Version::Http11) {
                 return Err(Error::Invalid("invalid interim framing"));
             }
-            head.fields = wire::application_fields(head.fields)?.0;
+            controls.trailer_options()?;
             interim
                 .send_interim_response(head, cancellation)
                 .await
@@ -375,13 +373,14 @@ impl<R: ReadableStream> ResponseReader<R> {
                     }
                 })?;
         };
-        self.response_body(request, head)
+        self.response_body(request, head, controls)
     }
 
     fn response_body(
         &mut self,
         request: &RequestMetadata,
         mut head: ResponseMetadata,
+        controls: wire::ResponseControls,
     ) -> Result<Response<IncomingBody<'_, R>>, Error> {
         let connect = request.method == Method::CONNECT && head.status.is_success();
         let upgrade = head.status == Status::SWITCHING_PROTOCOLS;
@@ -390,19 +389,17 @@ impl<R: ReadableStream> ResponseReader<R> {
         let (length, chunked) = if connect {
             (None, false)
         } else {
-            wire::framing(&head.fields)?
+            controls.framing()?
         };
         if chunked && head.version != Some(Version::Http11) {
             return Err(Error::Invalid("HTTP/1.0 transfer-encoding"));
         }
         if upgrade {
-            if length.is_some()
-                || chunked
-                || !wire::has_token(&head.fields, "connection", b"upgrade")
-            {
+            if length.is_some() || chunked || !controls.connection_upgrade {
                 return Err(Error::Invalid("invalid upgrade response"));
             }
-            let selected = wire::singleton(&head.fields, "upgrade")?
+            let selected = controls
+                .upgrade()?
                 .ok_or(Error::Invalid("missing selected protocol"))?;
             let selected = std::str::from_utf8(selected)
                 .map_err(|_| Error::Invalid("invalid selected protocol"))?;
@@ -442,12 +439,10 @@ impl<R: ReadableStream> ResponseReader<R> {
         } else {
             length
         };
-        let response_persistent = !wire::has_token(&head.fields, "connection", b"close")
-            && (head.version == Some(Version::Http11)
-                || wire::has_token(&head.fields, "connection", b"keep-alive"));
+        let response_persistent =
+            !controls.close && (head.version == Some(Version::Http11) || controls.keep_alive);
         head.content_length = length;
-        let (fields, trailer_options) = wire::application_fields(head.fields)?;
-        head.fields = fields;
+        let trailer_options = controls.trailer_options()?;
         let exchange = Exchange::new(request, trailer_options);
         let request_persistent = exchange.is_persistent();
         self.persistent = request_persistent && response_persistent && !raw;

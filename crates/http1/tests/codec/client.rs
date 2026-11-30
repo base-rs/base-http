@@ -177,6 +177,17 @@ fn invalid_request_heads_are_rejected_before_any_output() {
         ),
         (
             {
+                let mut request = request(Method::POST, b"");
+                request.fields = fields(&[
+                    ("Transfer-Encoding", b"chunked"),
+                    ("Transfer-Encoding", b"chunked"),
+                ]);
+                request
+            },
+            "duplicate singleton field",
+        ),
+        (
+            {
                 let mut request = request(Method::GET, b"");
                 request.authority = None;
                 request
