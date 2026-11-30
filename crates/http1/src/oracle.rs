@@ -325,8 +325,155 @@ fn compare_section<T: Debug>(bytes: &[u8], max_fields: usize, parser: Section<T>
     }
 }
 
+/// What the client reads from a response head: its application fields and,
+/// for each control, the value or error each place that reads it receives.
+#[derive(Debug)]
+#[expect(
+    dead_code,
+    reason = "the views are compared through their Debug output"
+)]
+struct ResponseView {
+    head: ResponseMetadata,
+    framing: Result<(Option<u64>, bool), Error>,
+    close: bool,
+    keep_alive: bool,
+    connection_upgrade: bool,
+    upgrade: Result<Option<Vec<u8>>, Error>,
+    trailer_options: Result<Vec<Vec<u8>>, Error>,
+    has_framing: bool,
+}
+
+/// The single-pass parser, which captures the controls while reading the fields.
+fn parsed_response(
+    bytes: &[u8],
+    max_fields: usize,
+) -> Result<Option<(ResponseView, usize)>, Error> {
+    Ok(
+        crate::wire::response(bytes, max_fields)?.map(|(head, controls, end)| {
+            let framing = controls.framing();
+            let upgrade = controls.upgrade().map(|value| value.map(<[u8]>::to_vec));
+            let (close, keep_alive, connection_upgrade, has_framing) = (
+                controls.close,
+                controls.keep_alive,
+                controls.connection_upgrade,
+                controls.has_framing(),
+            );
+            let trailer_options = controls.trailer_options();
+            let view = ResponseView {
+                head,
+                framing,
+                close,
+                keep_alive,
+                connection_upgrade,
+                upgrade,
+                trailer_options,
+                has_framing,
+            };
+            (view, end)
+        }),
+    )
+}
+
+/// The old pipeline: the old reader, then a pass over the stored fields for
+/// each control, then removing the controls and any fields `Connection` names.
+fn previous_response(
+    bytes: &[u8],
+    max_fields: usize,
+) -> Result<Option<(ResponseView, usize)>, Error> {
+    Ok(response(bytes, max_fields)?.map(|(mut head, end)| {
+        let fields = &head.fields;
+        let framing = framing(fields);
+        let upgrade = singleton(fields, "upgrade").map(|value| value.map(<[u8]>::to_vec));
+        let close = has_token(fields, "connection", b"close");
+        let keep_alive = has_token(fields, "connection", b"keep-alive");
+        let connection_upgrade = has_token(fields, "connection", b"upgrade");
+        let has_framing = fields.contains("content-length") || fields.contains("transfer-encoding");
+        let (application, trailer_options) = match application_fields(head.fields.clone()) {
+            Ok((application, options)) => (application, Ok(options)),
+            // The old client failed here, before using the fields; the parser
+            // has removed the controls and the fields the valid options name.
+            Err(error) => (
+                without_options(
+                    without_controls(head.fields.clone()),
+                    &valid_options(fields),
+                ),
+                Err(error),
+            ),
+        };
+        head.fields = application;
+        let view = ResponseView {
+            head,
+            framing,
+            close,
+            keep_alive,
+            connection_upgrade,
+            upgrade,
+            trailer_options,
+            has_framing,
+        };
+        (view, end)
+    }))
+}
+
+/// The response controls, removed by name; `Host` is an ordinary response field.
+const RESPONSE_CONTROLS: [&str; 7] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "content-length",
+    "upgrade",
+    "te",
+];
+
+fn without_controls(mut fields: Fields) -> Fields {
+    fields.retain(|field| {
+        !RESPONSE_CONTROLS
+            .iter()
+            .any(|control| field.name().eq_ignore_ascii_case(control))
+    });
+    fields
+}
+
+fn valid_options(fields: &Fields) -> Vec<Vec<u8>> {
+    fields
+        .values("connection")
+        .flat_map(|value| value.split(|b| *b == b','))
+        .map(trim)
+        .filter(|option| !option.is_empty() && token(option))
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+fn without_options(mut fields: Fields, options: &[Vec<u8>]) -> Fields {
+    fields.retain(|field| {
+        !options
+            .iter()
+            .any(|option| field.name().as_bytes().eq_ignore_ascii_case(option))
+    });
+    fields
+}
+
+/// The old removal of wire controls from a response, after a pass to collect
+/// the `Connection` options.
+fn application_fields(fields: Fields) -> Result<(Fields, Vec<Vec<u8>>), Error> {
+    let options: Vec<Vec<u8>> = fields
+        .values("connection")
+        .flat_map(|value| value.split(|b| *b == b','))
+        .map(trim)
+        .filter(|option| !option.is_empty())
+        .map(|option| {
+            if !token(option) {
+                return Err(Error::Invalid("invalid connection option"));
+            }
+            Ok(option.to_vec())
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((without_options(without_controls(fields), &options), options))
+}
+
 pub(crate) fn compare_response(bytes: &[u8], max_fields: usize) {
-    compare_section(bytes, max_fields, crate::wire::response, response);
+    compare_section(bytes, max_fields, parsed_response, previous_response);
 }
 
 pub(crate) fn compare_trailers(bytes: &[u8], max_fields: usize) {
@@ -692,6 +839,14 @@ mod tests {
         b"HTTP/1.1 100 \r\n\r\n",
         b"HTTP/1.1 503 Service \t Unavailable \x80\xff\r\nRetry-After: 5\r\nX-Spaces: \t a b \t\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nSet-Cookie: session=4f1c2a9e8b7d6c5e4f3a2b1c0d9e8f7a; Path=/; HttpOnly\r\nAccess-Control-Allow-Headers: x\r\nTransfer-Encoding: chunked\r\n\r\n",
+        // Connection names fields before and after itself, among other controls.
+        b"HTTP/1.1 200 OK\r\nX-Before: 1\r\nConnection: x-before, close, X-After\r\nKeep-Alive: timeout=5\r\nX-After: 2\r\nHost: example\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.0 200 OK\r\nConnection: keep-alive,, upgrade\r\nProxy-Connection: close\r\nTE: trailers\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nConnection: x-valid, @invalid\r\nX-Valid: 1\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: x\r\n\r\n",
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\nUpgrade: h2c\r\n\r\n",
     ];
 
     const TRAILERS: &[&[u8]] = &[

@@ -67,20 +67,22 @@ pub(crate) fn framing(fields: &Fields) -> Result<(Option<u64>, bool), Error> {
     )
 }
 
+fn content_length(bytes: &[u8]) -> Result<u64, &'static str> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return Err("invalid content-length");
+    }
+    std::str::from_utf8(bytes)
+        .unwrap()
+        .parse::<u64>()
+        .map_err(|_| "content-length overflow")
+}
+
 pub(crate) fn parse_framing(
     length: Option<&[u8]>,
     transfer: Option<&[u8]>,
 ) -> Result<(Option<u64>, bool), Error> {
     let length = length
-        .map(|bytes| {
-            if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
-                return Err(Error::Invalid("invalid content-length"));
-            }
-            std::str::from_utf8(bytes)
-                .unwrap()
-                .parse::<u64>()
-                .map_err(|_| Error::Invalid("content-length overflow"))
-        })
+        .map(|bytes| content_length(bytes).map_err(Error::Invalid))
         .transpose()?;
     if transfer.is_some() && length.is_some() {
         return Err(Error::Invalid("content-length with transfer-encoding"));
@@ -549,23 +551,159 @@ fn field_section(
     Ok(Some((fields, end)))
 }
 
-/// Parse a response head from the start of `bytes`, returning the metadata and
-/// head length. `Ok(None)` means the head is incomplete.
+/// A singleton control field of a response, as one pass over its fields finds
+/// it: absent, present once, or repeated, which is an error only where the
+/// field is read, so that a CONNECT response can ignore its framing.
+#[derive(Debug, Default)]
+enum Singleton<T> {
+    #[default]
+    Absent,
+    Once(T),
+    Repeated,
+}
+
+impl<T> Singleton<T> {
+    fn set(&mut self, value: T) {
+        *self = match self {
+            Singleton::Absent => Singleton::Once(value),
+            _ => Singleton::Repeated,
+        };
+    }
+
+    fn get(&self) -> Result<Option<&T>, Error> {
+        match self {
+            Singleton::Absent => Ok(None),
+            Singleton::Once(value) => Ok(Some(value)),
+            Singleton::Repeated => Err(Error::Invalid("duplicate singleton field")),
+        }
+    }
+
+    fn is_present(&self) -> bool {
+        !matches!(self, Singleton::Absent)
+    }
+}
+
+/// A response's HTTP/1 controls, captured while its fields are read and removed
+/// from its application fields. Their errors are reported where each is read,
+/// in the order the client reads them.
+#[derive(Debug, Default)]
+pub(crate) struct ResponseControls {
+    length: Singleton<Result<u64, &'static str>>,
+    // Whether the coding is `chunked`, the only one supported.
+    transfer: Singleton<bool>,
+    pub close: bool,
+    pub keep_alive: bool,
+    pub connection_upgrade: bool,
+    upgrade: Singleton<Box<[u8]>>,
+    options: Vec<Vec<u8>>,
+    invalid_option: bool,
+}
+
+impl ResponseControls {
+    /// Whether `Content-Length` or `Transfer-Encoding` was present.
+    pub fn has_framing(&self) -> bool {
+        self.length.is_present() || self.transfer.is_present()
+    }
+
+    /// The declared length and whether the body is chunked, as `framing` reads them.
+    pub fn framing(&self) -> Result<(Option<u64>, bool), Error> {
+        let length = self.length.get()?;
+        let transfer = self.transfer.get()?;
+        let length = length
+            .map(|length| length.map_err(Error::Invalid))
+            .transpose()?;
+        if transfer.is_some() && length.is_some() {
+            return Err(Error::Invalid("content-length with transfer-encoding"));
+        }
+        if transfer.is_some_and(|chunked| !chunked) {
+            return Err(Error::Invalid("unsupported transfer coding"));
+        }
+        Ok((length, transfer.is_some()))
+    }
+
+    /// The protocol a switching response selects, from its single `Upgrade` field.
+    pub fn upgrade(&self) -> Result<Option<&[u8]>, Error> {
+        Ok(self.upgrade.get()?.map(|value| &value[..]))
+    }
+
+    /// The `Connection` options, which name hop-by-hop trailers to remove.
+    pub fn trailer_options(self) -> Result<Vec<Vec<u8>>, Error> {
+        if self.invalid_option {
+            return Err(Error::Invalid("invalid connection option"));
+        }
+        Ok(self.options)
+    }
+}
+
+/// Parse a response head from the start of `bytes`, returning its metadata with
+/// application fields only, its controls and the head's length. Controls are
+/// captured while the fields are read, as for requests, rather than found by
+/// scanning the stored fields again. Unlike a request's, a response's `Host` is
+/// an ordinary field.
 pub(crate) fn response(
     bytes: &[u8],
     max_fields: usize,
-) -> Result<Option<(ResponseMetadata, usize)>, Error> {
+) -> Result<Option<(ResponseMetadata, ResponseControls, usize)>, Error> {
     let Some((line, at)) = parse::status_line(bytes)? else {
         return Ok(None);
     };
-    let Some((fields, end)) = field_section(bytes, at, max_fields)? else {
-        return Ok(None);
+    let mut lines = parse::Lines::new(bytes, at, max_fields);
+    let mut spans: SmallVec<[parse::Field; 16]> = SmallVec::new();
+    let end = loop {
+        match lines.next()? {
+            parse::Line::Field(field) => spans.push(field),
+            parse::Line::End(n) => break n,
+            parse::Line::Incomplete => return Ok(None),
+        }
     };
     let status = Status::new(line.code).map_err(|_| Error::Invalid("invalid status"))?;
+    // As for requests, one UTF-8 check provides every name as text.
+    let text = std::str::from_utf8(&bytes[..end]).ok();
     let mut head = ResponseMetadata::new(status);
     head.version = Some(line.version);
-    head.fields = fields;
-    Ok(Some((head, end)))
+    head.fields = Fields::with_capacity(spans.len());
+    let mut controls = ResponseControls::default();
+    for field in &spans {
+        let name = field.name.of(bytes);
+        let value = field.value.of(bytes);
+        match request_control(name) {
+            Some(Control::ContentLength) => controls.length.set(content_length(trim(value))),
+            Some(Control::TransferEncoding) => controls
+                .transfer
+                .set(trim(value).eq_ignore_ascii_case(b"chunked")),
+            Some(Control::Connection) => {
+                for option in value.split(|b| *b == b',').map(trim) {
+                    controls.close |= option.eq_ignore_ascii_case(b"close");
+                    controls.keep_alive |= option.eq_ignore_ascii_case(b"keep-alive");
+                    controls.connection_upgrade |= option.eq_ignore_ascii_case(b"upgrade");
+                    // RFC 9110 list recipients ignore empty elements within parser limits.
+                    if !option.is_empty() {
+                        if token(option) {
+                            controls.options.push(option.to_vec());
+                        } else {
+                            controls.invalid_option = true;
+                        }
+                    }
+                }
+            }
+            Some(Control::Upgrade) => controls.upgrade.set(trim(value).into()),
+            Some(Control::Removed) => {}
+            Some(Control::Host) | None => head
+                .fields
+                .add(field.name.ascii(text, bytes), value)
+                .expect("the parser accepts only token field names"),
+        }
+    }
+    // Connection may nominate fields before or after itself.
+    if !controls.options.is_empty() {
+        let options = &controls.options;
+        head.fields.retain(|field| {
+            !options
+                .iter()
+                .any(|option| field.name().as_bytes().eq_ignore_ascii_case(option))
+        });
+    }
+    Ok(Some((head, controls, end)))
 }
 
 /// Parse a trailer section from the start of `bytes`, returning the fields and
@@ -575,43 +713,6 @@ pub(crate) fn trailers(bytes: &[u8], max_fields: usize) -> Result<Option<(Fields
         Error::Limit("field count") => Error::Limit("trailer count"),
         error => error,
     })
-}
-
-/// Remove wire controls from a response after their values have been validated and captured.
-/// Scan Connection first, so nominated pairs are removed regardless of order. Requests classify
-/// the same controls, plus Host, with `request_control` while their fields are read.
-pub(crate) fn application_fields(mut fields: Fields) -> Result<(Fields, Vec<Vec<u8>>), Error> {
-    let options: Vec<Vec<u8>> = fields
-        .values("connection")
-        .flat_map(|value| value.split(|b| *b == b','))
-        .map(trim)
-        // RFC 9110 list recipients ignore empty elements within parser limits.
-        .filter(|option| !option.is_empty())
-        .map(|option| {
-            if !token(option) {
-                return Err(Error::Invalid("invalid connection option"));
-            }
-            Ok(option.to_vec())
-        })
-        .collect::<Result<_, _>>()?;
-    fields.retain(|field| {
-        let name = field.name();
-        !([
-            "connection",
-            "keep-alive",
-            "proxy-connection",
-            "transfer-encoding",
-            "content-length",
-            "upgrade",
-            "te",
-        ]
-        .iter()
-        .any(|control| name.eq_ignore_ascii_case(control))
-            || options
-                .iter()
-                .any(|option| name.as_bytes().eq_ignore_ascii_case(option)))
-    });
-    Ok((fields, options))
 }
 
 pub(crate) fn declared_length(typed: Option<u64>, raw: Option<u64>) -> Result<Option<u64>, Error> {

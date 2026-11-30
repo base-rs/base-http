@@ -1,0 +1,218 @@
+[
+  {
+    "tls": false,
+    "concurrency": 1,
+    "candidate": "base-open",
+    "baseline": "before-open",
+    "pairs": 7,
+    "throughput_change": {
+      "median": 0.013853423019690503,
+      "min": -0.014403147678266337,
+      "max": 0.33454855177127696
+    },
+    "cpu_change": {
+      "median": -0.015579017041307486,
+      "min": -0.26140581585130884,
+      "max": 0.004981407642598912
+    },
+    "improving": 5
+  },
+  {
+    "tls": false,
+    "concurrency": 1,
+    "candidate": "base-call",
+    "baseline": "before-call",
+    "pairs": 7,
+    "throughput_change": {
+      "median": 0.006057584264011151,
+      "min": -0.01191463513982638,
+      "max": 0.03448745132641018
+    },
+    "cpu_change": {
+      "median": 0.0007888336742953861,
+      "min": -0.03479954470500557,
+      "max": 0.019506537074530872
+    },
+    "improving": 5
+  },
+  {
+    "tls": false,
+    "concurrency": 1,
+    "candidate": "base-open",
+    "baseline": "hyper",
+    "pairs": 7,
+    "throughput_change": {
+      "median": 0.11592858093014247,
+      "min": 0.07584108787288324,
+      "max": 0.3253611749415628
+    },
+    "cpu_change": {
+      "median": 0.05928888546575317,
+      "min": -0.1624284093532019,
+      "max": 0.07054960854807302
+    },
+    "improving": 7
+  },
+  {
+    "tls": false,
+    "concurrency": 32,
+    "candidate": "base-open",
+    "baseline": "before-open",
+    "pairs": 7,
+    "throughput_change": {
+      "median": 0.02079654134008968,
+      "min": -0.016476063623703463,
+      "max": 0.07187515106491715
+    },
+    "cpu_change": {
+      "median": -0.02008616721341927,
+      "min": -0.05279472413780617,
+      "max": 0.014934915476167765
+    },
+    "improving": 5
+  },
+  {
+    "tls": false,
+    "concurrency": 32,
+    "candidate": "base-call",
+    "baseline": "before-call",
+    "pairs": 7,
+    "throughput_change": {
+      "median": 0.0907527009823279,
+      "min": -0.01996449330276351,
+      "max": 0.13676208615606478
+    },
+    "cpu_change": {
+      "median": -0.04558324025952076,
+      "min": -0.11041877657521448,
+      "max": 0.022219541990397218
+    },
+    "improving": 4
+  },
+  {
+    "tls": false,
+    "concurrency": 32,
+    "candidate": "base-open",
+    "baseline": "hyper",
+    "pairs": 7,
+    "throughput_change": {
+      "median": -0.1658915671946981,
+      "min": -0.1822103677790612,
+      "max": -0.13416087861198556
+    },
+    "cpu_change": {
+      "median": 0.14535804501732974,
+      "min": 0.114329672145701,
+      "max": 0.1682703407600057
+    },
+    "improving": 0
+  },
+  {
+    "tls": true,
+    "concurrency": 1,
+    "candidate": "base-open",
+    "baseline": "before-open",
+    "pairs": 7,
+    "throughput_change": {
+      "median": 0.014928250577185054,
+      "min": -0.0031645581011349178,
+      "max": 0.45381979097649205
+    },
+    "cpu_change": {
+      "median": -0.002860798912372897,
+      "min": -0.29869990907271526,
+      "max": 0.001399412040574033
+    },
+    "improving": 6
+  },
+  {
+    "tls": true,
+    "concurrency": 1,
+    "candidate": "base-call",
+    "baseline": "before-call",
+    "pairs": 7,
+    "throughput_change": {
+      "median": 0.0031386558391373054,
+      "min": -0.02288990133905422,
+      "max": 0.013876328732802534
+    },
+    "cpu_change": {
+      "median": 0.0009147870813566161,
+      "min": -0.021930748770995878,
+      "max": 0.0095662042342195
+    },
+    "improving": 5
+  },
+  {
+    "tls": true,
+    "concurrency": 1,
+    "candidate": "base-open",
+    "baseline": "hyper",
+    "pairs": 7,
+    "throughput_change": {
+      "median": 0.06223556624545412,
+      "min": 0.05410404286481474,
+      "max": 0.2835559275975488
+    },
+    "cpu_change": {
+      "median": 0.09779791473471855,
+      "min": -0.08814339325028586,
+      "max": 0.10752994469072008
+    },
+    "improving": 7
+  },
+  {
+    "tls": true,
+    "concurrency": 32,
+    "candidate": "base-open",
+    "baseline": "before-open",
+    "pairs": 7,
+    "throughput_change": {
+      "median": 0.021115050652539935,
+      "min": -0.03646369805750149,
+      "max": 0.06390897000522844
+    },
+    "cpu_change": {
+      "median": -0.03207831016129359,
+      "min": -0.07775952615240767,
+      "max": 0.04637690321482024
+    },
+    "improving": 5
+  },
+  {
+    "tls": true,
+    "concurrency": 32,
+    "candidate": "base-call",
+    "baseline": "before-call",
+    "pairs": 7,
+    "throughput_change": {
+      "median": 0.028456021488453942,
+      "min": -0.013524884838444495,
+      "max": 0.07679361829442155
+    },
+    "cpu_change": {
+      "median": -0.03052297440634122,
+      "min": -0.07256988866087188,
+      "max": 0.009074775551753067
+    },
+    "improving": 6
+  },
+  {
+    "tls": true,
+    "concurrency": 32,
+    "candidate": "base-open",
+    "baseline": "hyper",
+    "pairs": 7,
+    "throughput_change": {
+      "median": -0.2874070473164064,
+      "min": -0.31455737621944657,
+      "max": -0.2831961866937942
+    },
+    "cpu_change": {
+      "median": 0.33233098717419685,
+      "min": 0.3215330994205514,
+      "max": 0.3927542165676272
+    },
+    "improving": 0
+  }
+]
