@@ -149,7 +149,11 @@ The `base-call` rows are in the [summary](results/client-gap-20261124/formal/sum
 
 2. **A watched-signal fast path in base-endpoint's TLS duplex, then a watched exchange cancellation in base-http.** `EncryptedSocketStreamReader::read_into` and the duplex's waits would use `Cancellation::poll_watched` for watched and never signals, as the selector does. The exchange's reads and writes would then borrow one watched signal. This targets most of the 5.8% of TLS cycles spent in event listeners. Measure it in base-endpoint first.
 
+   The first part was released in base-endpoint 0.4.1, cutting client CPU per response over HTTPS by 0.4–3.0%. The second was not needed: over HTTPS an exchange waits on its cancellation only once, and its writes never wait.
+
 3. **Classify response fields in one pass**, as the request reader's `request_control` already does for requests. Response-head parsing is 8.3% of the client's cycles inclusive, while Hyper's `parse` and `httparse` take 2.4% of its cycles, plus some header-map work. This belongs in base-http and is the next candidate.
+
+   Done, saving about 1,000 user instructions per response; see [response heads parsed in one pass](response-parse-20261130.md).
 
 4. **Shrink the state each exchange touches.** The L1d misses come from per-connection futures and buffers, and no single type dominates. A useful first step is to measure which cache lines one exchange touches, before changing any future's layout. The scheduled and spawned modes measured alike in [M6](connection-placement-20261123.md), so task placement is not the lever here.
 
