@@ -1,0 +1,38 @@
+base-open: base 0x55e40725f000
+    43.9/response  .rodata  distinct lines 58
+    31.8/response  .got  distinct lines 40
+    10.7/response  .data.rel.ro  distinct lines 17
+     1.3/response  .tbss  distinct lines 1
+     1.0/response  .data  distinct lines 1
+     0.3/response  .bss  distinct lines 1
+     0.0/response  .rela.dyn  distinct lines 1
+    6.7  .rodata       <base_http1::parse::Lines>::next
+    3.9  .rodata       libc?
+    3.5  .rodata       <base_scheduler_selector::readiness_socket_stream_reader::ReadinessSocketStreamReader as base_scheduler::socket_stream_reader::SocketStreamReader>::re
+    3.4  .got          <base_scheduler_selector::readiness_socket_stream_reader::Receive<<base_scheduler_selector::readiness_socket_stream_reader::ReadinessSocketStreamReade
+    3.3  .rodata       <base_http_client::driver::Checked<base_http_client::writable::factory<base_scheduler_selector::readiness_socket_stream_reader::ReadinessSocketStreamR
+    2.0  .got          <base_pool::multiplex::MultiplexUse<base_http_client::connection::Connection>>::complete
+    1.8  .got          <base_http_client_benchmark::Base as base_http_client_benchmark::BenchClient>::request::{closure#0}
+    1.8  .rodata       <base_http::fields::Fields>::add::<&str, &[u8]>
+    1.7  .data.rel.ro  <base_http1::input::RequestReader<base_scheduler_selector::readiness_socket_stream_reader::ReadinessSocketStreamReader>>::probe_idle
+    1.7  .rodata       <futures_util::stream::futures_unordered::FuturesUnordered<base_http_client_benchmark::lane<base_http_client_benchmark::Base>::{closure#0}> as futures
+    1.6  .rodata       base_http1::parse::status_line
+    1.6  .got          base_http1::wire::response
+    1.6  .rodata       <base_http_client::reuse::Entry<async_stream::async_stream::AsyncStream<core::result::Result<base_http_client::writable::ResponseEvent, base_http_clie
+    1.6  .got          <socket2::socket::Socket>::recv_with_flags
+    1.6  .got          <base_http_client::writable::ExchangeCompletion>::returned
+    1.6  .rodata       <base_scheduler_selector::readiness_socket_stream_writer::ReadinessSocketStreamWriter<base_scheduler::buffer_lease::BufferLease> as base_scheduler::so
+    1.4  .rodata       core::ptr::drop_glue::<base_http_client::error::Error>
+    1.3  .got          <base_pool::multiplex::MultiplexReservation<base_http_client::connection::Connection>>::activate
+    1.3  .rodata       <core::pin::Pin<&mut <base_scheduler_selector::readiness_socket_stream_reader::ReadinessSocketStreamReader>::read_with<<base_scheduler_selector::readi
+    1.3  .got          core::ptr::drop_glue::<base_http_client::writable::Return<base_http1::client::ResponseReader<base_scheduler_selector::readiness_socket_stream_reader::
+    1.2  .data.rel.ro  <futures_util::sink::feed::Feed<base_http_client::reuse::Reused<dyn base_http_client::writable::Push<Error = base_http_client::error::Error> + core::m
+    1.2  .data.rel.ro  <base_http_client::connection::Http1Connection<base_scheduler_selector::readiness_socket_stream_reader::ReadinessSocketStreamReader, base_scheduler_se
+    1.1  .rodata       base_http1::wire::response
+    1.1  .rodata       <base_http1::input::RequestReader<base_scheduler_selector::readiness_socket_stream_reader::ReadinessSocketStreamReader>>::fill::{closure#0}
+    1.1  .rodata       base_http1::wire::request_control
+    1.1  .got          <base_http_client::reuse::Entry<async_stream::async_stream::AsyncStream<core::result::Result<base_http_client::writable::ResponseEvent, base_http_clie
+    1.1  .got          base_http_client_benchmark::check_data
+    1.1  .got          <base_http1::client::ResponseReader<base_scheduler_selector::readiness_socket_stream_reader::ReadinessSocketStreamReader>>::response_body
+    1.0  .got          __rustc::__rdl_alloc
+    1.0  .got          base_http1::wire::has_token

@@ -1,0 +1,18 @@
+# hyper: retired loads that missed L1 and that hit the fill buffer, each sampled every 2003, by mapping of the data address; 433687 server requests
+# Samples: 33K of event 'mem_load_retired.l1_miss:upp'
+     3.55%          1191  libc.so.6                 
+     0.13%            44  ld-linux-x86-64.so.2      
+    31.36%         10533  base-http-client-benchmark
+     3.03%          1019  anon                      
+     0.21%            69  [vvar]                    
+     5.45%          1831  [stack]                   
+    56.27%         18897  [heap]                    
+# Samples: 36K of event 'mem_load_retired.fb_hit:upp'
+     0.00%             1  libgcc_s.so.1             
+     0.91%           330  libc.so.6                 
+     0.07%            24  ld-linux-x86-64.so.2      
+    13.66%          4963  base-http-client-benchmark
+     0.55%           199  anon                      
+     0.23%            83  [vvar]                    
+    15.92%          5786  [stack]                   
+    68.66%         24948  [heap]                    

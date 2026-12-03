@@ -1,0 +1,16 @@
+# base-open: retired loads that missed L1 and that hit the fill buffer, each sampled every 2003, by mapping of the data address; 366366 server requests
+# Samples: 35K of event 'mem_load_retired.l1_miss:upp'
+     0.01%             2  [unknown]                 
+     0.00%             1  libm.so.6                 
+     1.90%           682  libc.so.6                 
+     0.75%           268  ld-linux-x86-64.so.2      
+    45.29%         16291  base-http-client-benchmark
+    46.90%         16872  anon                      
+     1.00%           358  [vvar]                    
+     4.17%          1499  [heap]                    
+# Samples: 29K of event 'mem_load_retired.fb_hit:upp'
+     0.64%           190  libc.so.6                 
+    12.06%          3558  base-http-client-benchmark
+    83.76%         24704  anon                      
+     0.78%           231  [vvar]                    
+     2.75%           812  [heap]                    

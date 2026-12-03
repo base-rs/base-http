@@ -1,0 +1,59 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 33K of event 'mem_load_retired.l1_miss:upp'
+# Event count (approx.): 67268752
+#
+# Overhead  Data Type
+# ........  .........
+#
+    47.32%  (unknown)
+    18.03%  (stack operation)
+     2.25%  struct Conn<hyper_rustls::stream::MaybeHttpsStream<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>>, bytes::bytes::Bytes, hyper::proto::h1::role::Client>
+     1.98%  struct Block<hyper::client::dispatch::Envelope<http::request::Request<http_body_util::empty::Empty<bytes::bytes::Bytes>>, http::response::Response<hyper::body::incoming::Incoming>>>
+     1.82%  struct ScheduledIo
+     1.75%  struct Dispatcher<hyper::proto::h1::dispatch::Client<http_body_util::empty::Empty<bytes::bytes::Bytes>>, http_body_util::empty::Empty<bytes::bytes::Bytes>, hyper_rustls::stream::MaybeHttpsStream<hyper_util::r
+     1.56%  u8       
+     1.54%  struct Option<http_body_util::empty::Empty<bytes::bytes::Bytes>>
+     1.45%  struct AtomicUsize
+     1.44%  struct Atomic<usize>
+     1.36%  struct Uri
+     1.36%  struct Context
+     1.33%  struct Pos
+     1.22%  struct Histogram<u64>
+     1.18%  struct Client<hyper_rustls::connector::HttpsConnector<hyper_util::client::legacy::connect::http::HttpConnector<hyper_util::client::legacy::connect::dns::GaiResolver>>, http_body_util::empty::Empty<bytes::byte
+     1.10%  struct TcpStream
+     1.04%  struct Storage<tokio::runtime::context::Context>
+# Samples: 36K of event 'mem_load_retired.fb_hit:upp'
+# Event count (approx.): 72777002
+#
+# Overhead  Data Type
+# ........  .........
+#
+    36.12%  (unknown)
+     9.65%  (stack operation)
+     5.56%  struct Uri
+     3.46%  struct Dispatcher<hyper::proto::h1::dispatch::Client<http_body_util::empty::Empty<bytes::bytes::Bytes>>, http_body_util::empty::Empty<bytes::bytes::Bytes>, hyper_rustls::stream::MaybeHttpsStream<hyper_util::r
+     3.09%  struct AtomicWaker
+     2.84%  struct State
+     2.73%  struct ScheduledIo
+     2.58%  struct Buffered<hyper_rustls::stream::MaybeHttpsStream<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>>, hyper::proto::h1::encode::EncodedBuf<bytes::bytes::Bytes>>
+     2.05%  struct Rx<hyper::client::dispatch::Envelope<http::request::Request<http_body_util::empty::Empty<bytes::bytes::Bytes>>, http::response::Response<hyper::body::incoming::Incoming>>>
+     2.03%  struct HttpsConnector<hyper_util::client::legacy::connect::http::HttpConnector<hyper_util::client::legacy::connect::dns::GaiResolver>>
+     1.85%  struct Context
+     1.77%  struct Pin<&mut futures_util::future::future::map::Map<futures_util::future::try_future::into_future::IntoFuture<hyper::client::conn::http1::upgrades::UpgradeableConnection<hyper_rustls::stream::MaybeHttpsStr
+     1.70%  struct Client<hyper_rustls::connector::HttpsConnector<hyper_util::client::legacy::connect::http::HttpConnector<hyper_util::client::legacy::connect::dns::GaiResolver>>, http_body_util::empty::Empty<bytes::byte
+     1.65%  struct Conn<hyper_rustls::stream::MaybeHttpsStream<hyper_util::rt::tokio::TokioIo<tokio::net::tcp::stream::TcpStream>>, bytes::bytes::Bytes, hyper::proto::h1::role::Client>
+     1.61%  struct Pin<&mut tokio::sync::oneshot::Receiver<core::result::Result<http::response::Response<hyper::body::incoming::Incoming>, hyper::client::dispatch::TrySendError<http::request::Request<http_body_util::empt
+     1.61%  struct (http::uri::scheme::Scheme, http::uri::authority::Authority)
+     1.56%  struct Task
+     1.47%  struct Atomic<usize>
+     1.33%  struct Registration
+     1.05%  struct Histogram<u64>
+     1.02%  struct Block<hyper::client::dispatch::Envelope<http::request::Request<http_body_util::empty::Empty<bytes::bytes::Bytes>>, http::response::Response<hyper::body::incoming::Incoming>>>
+     1.01%  struct Core
+#
+# (Tip: For memory address profiling, try: perf mem record / perf mem report)
+#

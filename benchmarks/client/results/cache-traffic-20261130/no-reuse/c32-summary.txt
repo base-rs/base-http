@@ -1,0 +1,36 @@
+main-r1: 99903 req/s, 8.06 us/req, requests=299821 warm=98681 server_requests=398502 conns=32
+noreuse-r1: 90927 req/s, 9.02 us/req, requests=272879 warm=89141 server_requests=362020 conns=32
+hyper-r1: 120812 req/s, 7.07 us/req, requests=362528 warm=117297 server_requests=479825 conns=32
+main-r2: 99320 req/s, 8.19 us/req, requests=298068 warm=98346 server_requests=396414 conns=32
+noreuse-r2: 92003 req/s, 8.98 us/req, requests=276097 warm=89100 server_requests=365197 conns=32
+hyper-r2: 121501 req/s, 7.08 us/req, requests=364602 warm=116719 server_requests=481321 conns=32
+main-r3: 95533 req/s, 8.42 us/req, requests=286702 warm=95132 server_requests=381834 conns=32
+noreuse-r3: 90901 req/s, 9.12 us/req, requests=272795 warm=88736 server_requests=361531 conns=32
+hyper-r3: 120089 req/s, 7.14 us/req, requests=360354 warm=115734 server_requests=476088 conns=32
+main-r4: 99294 req/s, 8.12 us/req, requests=297996 warm=96238 server_requests=394234 conns=32
+noreuse-r4: 92259 req/s, 8.87 us/req, requests=276868 warm=90678 server_requests=367546 conns=32
+hyper-r4: 120758 req/s, 7.10 us/req, requests=362423 warm=118049 server_requests=480472 conns=32
+main-r5: 101924 req/s, 7.93 us/req, requests=305880 warm=99294 server_requests=405174 conns=32
+noreuse-r5: 92704 req/s, 8.71 us/req, requests=278204 warm=88933 server_requests=367137 conns=32
+hyper-r5: 122741 req/s, 6.99 us/req, requests=368314 warm=119258 server_requests=487572 conns=32
+main-r6: 104802 req/s, 7.80 us/req, requests=314519 warm=102608 server_requests=417127 conns=32
+noreuse-r6: 92077 req/s, 8.83 us/req, requests=276328 warm=89271 server_requests=365599 conns=32
+hyper-r6: 121533 req/s, 7.06 us/req, requests=364736 warm=119492 server_requests=484228 conns=32
+                                                   hyper                      main                   noreuse
+requests_per_second             121501.367 [1.201e+05-1.227e+05]   99902.564 [9.553e+04-1.048e+05]   92076.921 [9.09e+04-9.27e+04]
+client_cpu_us_per_request            7.076 [6.994-7.144]       8.120 [7.804-8.417]       8.983 [8.711-9.117]
+client_user_us_per_request           4.355 [4.182-4.474]       4.219 [4.138-4.537]       4.954 [4.736-5.092]
+client_system_us_per_request         2.744 [2.602-2.892]        3.880 [3.63-3.982]        4.071 [3.794-4.17]
+client_voluntary_switches_per_request       0.000 [0-2.775e-06]       0.000 [0-3.179e-06]       0.000 [0-3.666e-06]
+client_involuntary_switches_per_request       0.000 [3.885e-05-5.483e-05]       0.000 [3.923e-05-8.72e-05]       0.000 [5.497e-05-7.968e-05]
+server_voluntary_switches_per_request       0.133 [0.129-0.1355]       0.403 [0.3239-0.4594]       0.487 [0.4817-0.4945]
+server_involuntary_switches_per_request       0.000 [1.457e-05-0.0002184]       0.000 [2.095e-05-8.03e-05]       0.000 [2.724e-05-8.839e-05]
+client:task-clock:u                    8.321 [8.213-8.4]      10.093 [9.597-10.48]       10.968 [10.9-11.08]
+client:instructions:u            26477.990 [2.646e+04-2.654e+04]   18121.048 [1.811e+04-1.813e+04]   20773.920 [2.073e+04-2.08e+04]
+client:cycles:u                  16406.474 [1.614e+04-1.656e+04]   17097.449 [1.628e+04-1.811e+04]   19941.967 [1.936e+04-2.065e+04]
+client:L1-dcache-load-misses:u     346.228 [335.1-351.8]     581.924 [580.3-587.6]     633.628 [630.6-641.8]
+client:l2_rqsts.all_rfo:u            86.552 [85.9-88.31]     210.333 [206.8-219.8]     240.007 [236.4-241.8]
+client:branch-misses:u              27.022 [22.87-32.21]        30.603 [21.7-34.5]      32.621 [27.64-38.85]
+server:task-clock:u                  7.452 [7.255-7.717]        8.741 [8.48-8.866]        9.248 [9.16-9.308]
+server:instructions:u               7778.065 [7767-7803]      8737.638 [8732-8741]      8740.052 [8708-8742]
+server:cycles:u                     7275.035 [7031-7929]      8015.934 [7756-8312]      8612.934 [8243-8867]

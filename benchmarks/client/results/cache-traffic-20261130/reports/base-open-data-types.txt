@@ -1,0 +1,46 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 35K of event 'mem_load_retired.l1_miss:upp'
+# Event count (approx.): 72053919
+#
+# Overhead  Data Type
+# ........  .........
+#
+    51.24%  (unknown)
+    19.43%  (stack operation)
+     2.27%  struct Atomic<bool>
+     2.13%  struct Cancellation
+     1.90%  struct Task<base_http_client_benchmark::lane::{async_fn_env#0}<base_http_client_benchmark::Base>>
+     1.54%  u8       
+     1.22%  struct Pin<&mut base_http_client::reuse::Entry<async_stream::async_stream::AsyncStream<core::result::Result<base_http_client::writable::ResponseEvent, base_http_client::error::Error>, base_http_client::writab
+     1.13%  struct Http1Connection<base_scheduler_selector::readiness_socket_stream_reader::ReadinessSocketStreamReader<false>, base_scheduler_selector::readiness_socket_stream_writer::ReadinessSocketStreamWriter<base_sc
+     1.06%  struct Atomic<usize>
+     1.05%  struct RequestMetadata
+# Samples: 29K of event 'mem_load_retired.fb_hit:upp'
+# Event count (approx.): 59078485
+#
+# Overhead  Data Type
+# ........  .........
+#
+    54.90%  (unknown)
+     5.14%  (stack operation)
+     2.57%  struct MultiSlot<base_http_client::connection::Connection>
+     2.50%  struct Inner<()>
+     2.36%  struct Mutex<base_http_client::driver::State>
+     2.01%  struct Flag
+     1.92%  struct Task<base_http_client_benchmark::lane::{async_fn_env#0}<base_http_client_benchmark::Base>>
+     1.75%  struct RequestMetadata
+     1.64%  struct ExchangeState
+     1.56%  struct Pin<&mut base_http_client::driver::Checked<base_http_client::writable::factory::{closure#0}::{closure#1}::{async_block#0}::{async_block_env#0}<base_scheduler_selector::readiness_socket_stream_reader::R
+     1.41%  struct FuturesUnordered<base_http_client_benchmark::lane::{async_fn_env#0}<base_http_client_benchmark::Base>>
+     1.16%  struct Result<core::option::Option<(base_http::response::ResponseMetadata, base_http1::wire::ResponseControls, usize)>, base_http1::error::Error>
+     1.15%  struct Histogram<u64>
+     1.14%  struct WritableRequest
+     1.08%  struct Receive<base_scheduler_selector::readiness_socket_stream_reader::{impl#2}::read_into::{async_fn#0}::{closure_env#0}<false>, false>
+     1.04%  struct NodeRef<alloc::collections::btree::node::marker::Immut, base_pool::ResourceId, base_pool::multiplex::MultiSlot<base_http_client::connection::Connection>, alloc::collections::btree::node::marker::LeafOr
+#
+# (Tip: To browse sample contexts use perf report --sample 10 and select in context menu)
+#
