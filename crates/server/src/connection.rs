@@ -41,7 +41,7 @@ impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
         self,
         handler: &H,
         peer: &Arc<Peer>,
-        cancellation: &Cancellation,
+        signals: Signals<'_>,
         count: &mut u64,
         scheme: &Scheme,
     ) -> Result<(), Error>
@@ -52,11 +52,20 @@ impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
         match self {
             Self::Http1(connection) => {
                 connection
-                    .serve(handler, peer, cancellation, count, scheme)
+                    .serve(handler, peer, signals, count, scheme)
                     .await
             }
         }
     }
+}
+
+/// A connection's signals. A stop request through `stop` ends its wait for
+/// another request, while `io`, a deferred child of `stop`, governs the exchange
+/// in progress and its handler until the stop is forced.
+#[derive(Clone, Copy)]
+pub(crate) struct Signals<'a> {
+    pub stop: &'a Cancellation,
+    pub io: &'a Cancellation,
 }
 
 /// An HTTP/1 connection: its request input, lent to each request body, and its
@@ -72,7 +81,7 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
         mut self,
         handler: &H,
         peer: &Arc<Peer>,
-        cancellation: &Cancellation,
+        signals: Signals<'_>,
         count: &mut u64,
         scheme: &Scheme,
     ) -> Result<(), Error>
@@ -81,12 +90,12 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
         H: Handler<'scope, ServerContext>,
     {
         let Self { input, output } = &mut self;
-        let result = exchanges(input, output, handler, peer, cancellation, count, scheme).await;
+        let result = exchanges(input, output, handler, peer, signals, count, scheme).await;
         // After a normal end, wait for the last request body before retiring input,
         // so work still reading it, such as a forwarded upload, can finish.
         // Cancellation, or any failure, takes the input back from the body at once.
         if result.is_ok() {
-            let _ = input.returned(cancellation).await;
+            let _ = input.returned(signals.io).await;
         }
         // Both cleanups run regardless of the exchange or the other cleanup result.
         let input_closed = input.close().await;
@@ -103,7 +112,7 @@ async fn exchanges<'scope, R, W, H>(
     output: &mut ResponseWriter<W>,
     handler: &H,
     peer: &Arc<Peer>,
-    cancellation: &Cancellation,
+    signals: Signals<'_>,
     count: &mut u64,
     scheme: &Scheme,
 ) -> Result<(), Error>
@@ -112,11 +121,16 @@ where
     W: WritableStream,
     H: Handler<'scope, ServerContext>,
 {
+    let Signals { stop, io } = signals;
     let relay = InterimRelay::new();
     loop {
-        let (mut request, exchange) = match input.read_request(cancellation).await {
+        // A stop ends the wait for the next request, but not one the client has begun sending.
+        let (mut request, exchange) = match input.read_request_with_idle(stop, io).await {
             Ok(Some(pair)) => pair,
             Ok(None) => return Ok(()),
+            // A stop that ends the wait for another request closes the
+            // connection cleanly, which over TLS sends close_notify.
+            Err(base_http1::Error::Cancelled) if !io.is_cancelled() => return Ok(()),
             Err(error) => {
                 if !matches!(error, base_http1::Error::Cancelled) {
                     let status = if matches!(error, base_http1::Error::Limit(_)) {
@@ -125,7 +139,7 @@ where
                         Status::BAD_REQUEST
                     };
                     // A bad request cannot be reused even if rejection succeeds.
-                    let _ = output.reject(status, cancellation).await;
+                    let _ = output.reject(status, io).await;
                 }
                 return Err(error.into());
             }
@@ -133,7 +147,7 @@ where
         request.scheme.get_or_insert_with(|| scheme.clone());
         let result = {
             let mut context = ServerContext::new(peer.clone(), relay.sender());
-            let mut called = pin!(handler.call(request, &mut context, cancellation));
+            let mut called = pin!(handler.call(request, &mut context, io));
             // Write each interim response the handler hands over while still
             // polling the handler, which waits for it. Each wait is cancellable
             // on its own, rather than as one block, so that the interim writer,
@@ -141,16 +155,14 @@ where
             // moved with the block for every request.
             let result = loop {
                 let response =
-                    match cancellable(select(called.as_mut(), pin!(relay.next())), cancellation)
-                        .await
-                    {
+                    match cancellable(select(called.as_mut(), pin!(relay.next())), io).await {
                         Ok(Either::Left((result, _))) => break Ok(result),
                         Ok(Either::Right((response, _))) => response,
                         Err(error) => break Err(error),
                     };
                 let mut writer = output.interim(exchange.version());
-                let written = pin!(writer.on_interim_response(response, cancellation));
-                match cancellable(select(written, called.as_mut()), cancellation).await {
+                let written = pin!(writer.on_interim_response(response, io));
+                match cancellable(select(written, called.as_mut()), io).await {
                     Ok(Either::Left((written, _))) => relay.complete(written),
                     // The handler abandoned its send; dropping the write
                     // poisons output if it had started.
@@ -168,7 +180,7 @@ where
                 Err(error) => error,
             };
             // Cancellation can arrive between polling the outer signal and polling a handler which propagates a cancelled body operation.
-            if cancellation.is_cancelled() {
+            if io.is_cancelled() {
                 return Err(Error::Cancelled);
             }
             // No final head has been written, so the peer can still learn of the failure: failed request input means the request was bad, and anything else is a server error. The input position may be unknown and unread input may remain, so the connection always closes afterwards; output already out of sync refuses the response and just closes. The input is taken back from a request body that outlived the handler, whose later reads fail.
@@ -178,20 +190,20 @@ where
             } else {
                 Status::INTERNAL_SERVER_ERROR
             };
-            let _ = output.reject(status, cancellation).await;
+            let _ = output.reject(status, io).await;
             return Err(error);
         };
-        let written = output
-            .write_response(&exchange, &mut response, cancellation)
-            .await;
+        // A connection asked to stop closes after this exchange, and says so if it still can.
+        if stop.is_cancelled() {
+            response.persistent = Some(false);
+        }
+        let written = output.write_response(&exchange, &mut response, io).await;
         drop(response);
         let persistent = match written {
             Ok(persistent) => persistent,
             // Usable output means the writer refused the response before writing any of it, so the peer can still learn of the failure; the request may be unfinished, so the connection closes afterwards.
             Err(error) if output.is_usable() && !matches!(error, base_http1::Error::Cancelled) => {
-                let _ = output
-                    .reject(Status::INTERNAL_SERVER_ERROR, cancellation)
-                    .await;
+                let _ = output.reject(Status::INTERNAL_SERVER_ERROR, io).await;
                 return Err(Error::Response(error.into()));
             }
             Err(error) => return Err(error.into()),
@@ -202,7 +214,7 @@ where
         }
         // The request body may outlive its handler, such as one a client is
         // still forwarding; the next request waits until it ends or is dropped.
-        input.returned(cancellation).await?;
+        input.returned(io).await?;
         if !input.is_reusable() {
             return Ok(());
         }

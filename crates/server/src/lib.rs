@@ -17,7 +17,7 @@ use base_scheduler::{
     SocketSetOption, SocketStreamReading, SocketStreamWriting, SocketType, SpawnError, TaskError,
     TcpNoDelay,
 };
-use connection::ServerConnection;
+use connection::{ServerConnection, Signals};
 use futures_util::{
     future::{Either, select},
     stream::{FuturesUnordered, StreamExt},
@@ -133,6 +133,16 @@ impl From<base_scheduler::OperationError> for Error {
     }
 }
 
+// A connection's I/O signal: `never` for a connection that can never be
+// stopped, which keeps its waits on the path for `never`.
+fn deferred(cancellation: &Cancellation) -> Cancellation {
+    if cancellation.is_never() {
+        Cancellation::never()
+    } else {
+        cancellation.deferred_child()
+    }
+}
+
 pub(crate) async fn cancellable<F: Future>(
     future: F,
     cancellation: &Cancellation,
@@ -155,7 +165,11 @@ pub(crate) async fn cancellable<F: Future>(
 /// Own one accepted socket through request admission, handler execution, output,
 /// uncancellable lane retirement, and finally exclusive socket closure. The
 /// engine is `options.protocols`'s plaintext selection. Await completion after
-/// cooperative cancellation; dropping this future is not a join.
+/// cooperative cancellation; dropping this future is not a join. A graceful stop
+/// of `cancellation`, requested with [`Cancellation::cancel_by`], ends the wait
+/// for another request at once, while an exchange in progress, including a
+/// request whose first bytes have arrived, finishes with `Connection: close`
+/// until the stop is forced.
 pub fn serve_connection<'scope, S, H>(
     scheduler: &'scope S,
     socket: S::Socket,
@@ -220,8 +234,11 @@ where
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
 {
-    // The connection's waits share one registration with its cancellation.
-    let cancellation = &cancellation.watch();
+    // A stop ends the connection's wait for another request, while its I/O, a
+    // deferred child, finishes the exchange in progress until the stop is
+    // forced. Each is watched, so that its waits share one registration.
+    let stop = &cancellation.watch();
+    let io = &deferred(cancellation).watch();
     let mut requests = 0;
     // The outer owner closes the socket even when capability construction fails.
     let result = async {
@@ -242,7 +259,13 @@ where
             scheduler.socket_local_address(&socket).ok(),
         ));
         ServerConnection::new(protocol, reader, writer, options)
-            .serve(handler, &peer, cancellation, &mut requests, &Scheme::HTTP)
+            .serve(
+                handler,
+                &peer,
+                Signals { stop, io },
+                &mut requests,
+                &Scheme::HTTP,
+            )
             .await
     }
     .await;
@@ -261,6 +284,11 @@ pub struct Statistics {
     /// Transient accept failures which the listener survived, such as a peer
     /// aborting before acceptance or descriptor exhaustion.
     pub accept_errors: u64,
+    /// Connections still open when a stop was forced, at its deadline or by
+    /// [`Cancellation::cancel`], whose exchanges in progress were cut off. They
+    /// are not counted as failed. A count above zero suggests a grace period
+    /// too short for the work in progress.
+    pub forced_connections: u64,
 }
 
 /// How long acceptance pauses after a resource-exhaustion failure. The pending
@@ -468,7 +496,17 @@ impl<'h, H, Socket> Server<'h, H, Socket> {
     /// Serve the endpoint until cancelled, with bounded concurrent connections.
     /// Cancellation stops acceptance, closes the owned listener, then cancels
     /// active exchanges and joins every connection's retirement, including
-    /// spawned ones. Individual peer and handler failures are counted without
+    /// spawned ones.
+    ///
+    /// A graceful stop, requested with [`Cancellation::cancel_by`], also stops
+    /// acceptance and closes the listener, and ends idle connections at once,
+    /// but lets each exchange in progress finish, with `Connection: close`,
+    /// including a request whose first bytes have arrived. A handler that never
+    /// finishes by itself, such as a streamed response, learns of the stop
+    /// through its cancellation's [`stop_requested`](Cancellation::stop_requested).
+    /// This future forces the connections at the stop's deadline, or when the
+    /// stop is forced with [`Cancellation::cancel`], and counts those it cuts
+    /// off in [`Statistics::forced_connections`]. Individual peer and handler failures are counted without
     /// stopping other peers; a spawned connection that panics is counted as a
     /// failed connection.
     ///
@@ -669,8 +707,34 @@ where
     // Close the listener first, so new peers are refused rather than left
     // queued in a backlog which nothing accepts while connections retire.
     let closed = scheduler.socket_close(listener).await;
-    connections_cancel.cancel();
-    while let Some(result) = connections.next().await {
+    // A stop lets connections finish their exchanges until it is forced at its
+    // deadline; any other end of serving forces them at once.
+    let stopped = matches!(result, Err(Error::Cancelled));
+    if !stopped {
+        connections_cancel.cancel();
+    }
+    // This owner forces the connections' signal at the stop's deadline, and
+    // counts the connections the forcing, its own or the caller's, cuts off.
+    let mut enforcing = pin!(connections_cancel.enforce_deadline(scheduler));
+    let mut enforced = !stopped;
+    loop {
+        let next = if enforced {
+            connections.next().await
+        } else {
+            let finished = match select(enforcing.as_mut(), connections.next()).await {
+                Either::Left(_) => None,
+                Either::Right((next, _)) => Some(next),
+            };
+            let Some(next) = finished else {
+                enforced = true;
+                statistics.forced_connections += connections.len() as u64;
+                continue;
+            };
+            next
+        };
+        let Some(result) = next else {
+            break;
+        };
         record(&mut statistics, result);
     }
     // The failure which ended serving explains a consequent close failure.
@@ -766,8 +830,11 @@ where
     H: Handler<'scope, ServerContext>,
 {
     use base_endpoint::tls::TlsSession;
-    // The connection's waits share one registration with its cancellation.
-    let cancellation = &cancellation.watch();
+    // A stop ends the connection's wait for another request, while its I/O, a
+    // deferred child, finishes the exchange in progress until the stop is
+    // forced. Each is watched, so that its waits share one registration.
+    let stop = &cancellation.watch();
+    let io = &deferred(cancellation).watch();
     let selected = connection.negotiated_protocol().map(<[u8]>::to_vec);
     let socket = connection.socket();
     let peer = Arc::new(
@@ -779,11 +846,17 @@ where
     );
     let mut requests = 0;
     let result = connection
-        .with_duplex(scheduler, cancellation, |reader, writer| async {
+        .with_duplex(scheduler, io, |reader, writer| async {
             options.http1.validate()?;
             let protocol = options.protocols.negotiated(selected.as_deref())?;
             ServerConnection::new(protocol, reader, writer, options)
-                .serve(handler, &peer, cancellation, &mut requests, &Scheme::HTTPS)
+                .serve(
+                    handler,
+                    &peer,
+                    Signals { stop, io },
+                    &mut requests,
+                    &Scheme::HTTPS,
+                )
                 .await
         })
         .await;

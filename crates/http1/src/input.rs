@@ -332,7 +332,8 @@ impl<R: ReadableStream> RequestReader<R> {
         &mut self,
         cancellation: &Cancellation,
     ) -> Result<Option<(Request<IncomingBody<'_, R>>, Exchange)>, Error> {
-        let Some((head, exchange, framing, length)) = self.read_request_head(cancellation).await?
+        let Some((head, exchange, framing, length)) =
+            self.read_request_head(cancellation, cancellation).await?
         else {
             return Ok(None);
         };
@@ -342,11 +343,17 @@ impl<R: ReadableStream> RequestReader<R> {
 
     /// Read and validate one request head, recording its exchange. Returns
     /// the head, its exchange, the body framing and the known body length.
+    /// `idle` governs only the wait for the head's first byte: once any of it
+    /// is buffered, `cancellation` governs the rest.
     pub(crate) async fn read_request_head(
         &mut self,
+        idle: &Cancellation,
         cancellation: &Cancellation,
     ) -> Result<Option<(RequestMetadata, Exchange, Framing, Option<u64>)>, Error> {
         cancellation.check()?;
+        if self.available().is_empty() {
+            idle.check()?;
+        }
         if !self.is_reusable() {
             return Err(Error::Invalid("request input is not reusable"));
         }
@@ -376,7 +383,12 @@ impl<R: ReadableStream> RequestReader<R> {
             if !available.is_empty() {
                 scanned = Some(available.len().saturating_sub(3));
             }
-            if !self.fill(cancellation).await? {
+            let waiting = if available.is_empty() {
+                idle
+            } else {
+                cancellation
+            };
+            if !self.fill(waiting).await? {
                 if self.available().is_empty() {
                     self.poisoned = false;
                     return Ok(None);
