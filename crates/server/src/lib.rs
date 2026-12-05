@@ -209,7 +209,15 @@ where
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
 {
-    let outcome = connection_outcome(scheduler, socket, handler, options, cancellation).await;
+    let outcome = connection_outcome(
+        scheduler,
+        socket,
+        handler,
+        options,
+        cancellation,
+        &deferred(cancellation),
+    )
+    .await;
     outcome.result.map(|()| outcome.requests)
 }
 
@@ -223,7 +231,8 @@ async fn connection_outcome<'scope, S, H>(
     socket: S::Socket,
     handler: &H,
     options: &Options,
-    cancellation: &Cancellation,
+    stop: &Cancellation,
+    io: &Cancellation,
 ) -> Outcome
 where
     S: SocketStreamReading
@@ -235,10 +244,10 @@ where
     H: Handler<'scope, ServerContext>,
 {
     // A stop ends the connection's wait for another request, while its I/O, a
-    // deferred child, finishes the exchange in progress until the stop is
-    // forced. Each is watched, so that its waits share one registration.
-    let stop = &cancellation.watch();
-    let io = &deferred(cancellation).watch();
+    // deferred child of the stop, finishes the exchange in progress until the
+    // stop is forced. Each is watched, so that its waits share one registration.
+    let stop = &stop.watch();
+    let io = &io.watch();
     let mut requests = 0;
     // The outer owner closes the socket even when capability construction fails.
     let result = async {
@@ -586,18 +595,14 @@ where
             endpoint.listener,
             options,
             cancellation,
-            move |socket, cancellation| {
+            move |socket, stop, io| {
                 let acceptor = Arc::clone(&acceptor);
                 async move {
-                    nodelay(scheduler, &socket, options, &cancellation).await;
-                    match acceptor.accept(scheduler, socket, &cancellation).await {
+                    nodelay(scheduler, &socket, options, &stop).await;
+                    match acceptor.accept(scheduler, socket, &stop).await {
                         Ok(connection) => {
                             tls_connection_outcome(
-                                scheduler,
-                                connection,
-                                handler,
-                                options,
-                                &cancellation,
+                                scheduler, connection, handler, options, &stop, &io,
                             )
                             .await
                         }
@@ -616,9 +621,9 @@ where
         endpoint.listener,
         options,
         cancellation,
-        move |socket, cancellation| async move {
-            nodelay(scheduler, &socket, options, &cancellation).await;
-            connection_outcome(scheduler, socket, handler, options, &cancellation).await
+        move |socket, stop, io| async move {
+            nodelay(scheduler, &socket, options, &stop).await;
+            connection_outcome(scheduler, socket, handler, options, &stop, &io).await
         },
     )
     .await
@@ -648,11 +653,14 @@ async fn serve_with<'p, P, S, F, Fut>(
 where
     P: Parent<'p, Scheduler = S>,
     S: SocketAccept + Clock + SocketClose + 'p,
-    F: Fn(S::Socket, Cancellation) -> Fut,
+    F: Fn(S::Socket, Cancellation, Cancellation) -> Fut,
     Fut: Future<Output = Outcome> + Send + 'p,
 {
     let scheduler = parent.scheduler();
     let connections_cancel = cancellation.child();
+    // Connections are only ever forced together, so they share one deferred
+    // I/O signal rather than each allocating its own.
+    let connections_io = deferred(&connections_cancel);
     let mut connections = FuturesUnordered::new();
     let mut statistics = Statistics::default();
     // Counted apart from `statistics`, which completions update while an accept is pending.
@@ -699,7 +707,11 @@ where
             let socket = accepted.map_err(base_http1::Error::from)?;
             statistics.connections += 1;
             // A connection owns everything it uses but what outlives the parent, so a scope can run it as a task.
-            connections.push(parent.place(connection(socket, connections_cancel.clone()))?);
+            connections.push(parent.place(connection(
+                socket,
+                connections_cancel.clone(),
+                connections_io.clone(),
+            ))?);
         }
     }
     .await;
@@ -807,8 +819,15 @@ where
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
 {
-    let outcome =
-        tls_connection_outcome(scheduler, connection, handler, options, cancellation).await;
+    let outcome = tls_connection_outcome(
+        scheduler,
+        connection,
+        handler,
+        options,
+        cancellation,
+        &deferred(cancellation),
+    )
+    .await;
     outcome.result.map(|()| outcome.requests)
 }
 
@@ -818,7 +837,8 @@ async fn tls_connection_outcome<'scope, S, H>(
     connection: base_endpoint::tls::rustls::RustlsConnection<S::Socket>,
     handler: &H,
     options: &Options,
-    cancellation: &Cancellation,
+    stop: &Cancellation,
+    io: &Cancellation,
 ) -> Outcome
 where
     S: SocketStreamReading
@@ -831,10 +851,10 @@ where
 {
     use base_endpoint::tls::TlsSession;
     // A stop ends the connection's wait for another request, while its I/O, a
-    // deferred child, finishes the exchange in progress until the stop is
-    // forced. Each is watched, so that its waits share one registration.
-    let stop = &cancellation.watch();
-    let io = &deferred(cancellation).watch();
+    // deferred child of the stop, finishes the exchange in progress until the
+    // stop is forced. Each is watched, so that its waits share one registration.
+    let stop = &stop.watch();
+    let io = &io.watch();
     let selected = connection.negotiated_protocol().map(<[u8]>::to_vec);
     let socket = connection.socket();
     let peer = Arc::new(
