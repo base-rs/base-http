@@ -26,7 +26,7 @@ Each connection watches both signals, so that its waits share one registration w
 
 - An idle connection waits for the first byte of the next request with the stop signal, and ends at once on a stop request and closes. Once any byte of a request has arrived, the connection reads the rest of its head and serves it under the I/O signal, with `Connection: close` if the stop has been requested, so a stop never interrupts a request the client has started sending. Requests pipelined behind it go unanswered when the connection closes, and clients retry them, as RFC 9112 expects.
 - An exchange in progress finishes under the I/O signal. If its response head has not been written when the stop is requested, the response carries `Connection: close`. In either case, the connection closes after the exchange instead of reading another request.
-- The handler receives the I/O signal as its cancellation, so ordinary handlers finish their response unaffected. A handler that never finishes by itself, such as a streamed response or a long poll, waits on `cancellation.stop_requested()` to wind down, and can bound its closing with `cancellation.deadline()`.
+- The handler receives the I/O signal as its cancellation, so ordinary handlers finish their response unaffected. A handler that never finishes by itself, such as a streamed response or a long poll, waits on `cancellation.stop_requested()` to wind down, or wraps its work in `defer_cancel`, whose callback now runs at the stop request; forcing at the deadline bounds whatever winding down remains.
 - After the last exchange, the connection waits for its request body to be returned under the I/O signal, as after a normal end today, then closes its directions. Over TLS that includes `close_notify`.
 - When the deadline passes, the owner forces the stop, the I/O signal is cancelled, and the exchange's operations end with `Cancelled`, as cancellation ends them today.
 
@@ -36,7 +36,7 @@ On a stop request, a connection sends GOAWAY with the last stream it accepted, r
 
 ### WebSocket sessions
 
-A server session runs as a streamable response body. `Streamable::stream` receives the exchange's watched I/O signal from the connection, as body reads receive theirs, rather than one the handler captured, so the session's waits take the watched path and a stop reaches it without the handler's involvement. Over HTTP/2 and HTTP/3, the connection passes each stream's own signal. The session's writer waits on `stop_requested()` as one more arm of its select, beside its queue and keepalive. When the stop is requested, it queues a close frame with status 1001, Going Away, and waits for the peer's close frame, bounded by `deadline()` and by forcing. A client session does the same under its connection's I/O signal.
+A server session runs as a streamable response body. `Streamable::stream` receives the exchange's watched I/O signal from the connection, as body reads receive theirs, rather than one the handler captured, so the session's waits take the watched path and a stop reaches it without the handler's involvement. Over HTTP/2 and HTTP/3, the connection passes each stream's own signal. The session's writer waits on `stop_requested()` as one more arm of its select, beside its queue and keepalive. When the stop is requested, it queues a close frame with status 1001, Going Away, and waits for the peer's close frame, bounded by its close timeout and by forcing at the stop's deadline. A client session does the same under its connection's I/O signal.
 
 ### Client
 
