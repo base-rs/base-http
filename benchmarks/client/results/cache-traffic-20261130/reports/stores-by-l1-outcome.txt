@@ -1,0 +1,6 @@
+# base-open: retired stores sampled every 1009, by whether they hit L1; 323266 server requests
+  4595.0 per response      99.70%       1472142    99.7%  L1 hit                                 
+    13.8 per response       0.30%          4406     0.3%  L1 miss                                
+# hyper: retired stores sampled every 1009, by whether they hit L1; 354554 server requests
+  5839.9 per response      99.10%       2052082    99.1%  L1 hit                                 
+    53.2 per response       0.90%         18695     0.9%  L1 miss                                

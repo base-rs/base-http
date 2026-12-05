@@ -1,0 +1,11 @@
+--- a/crates/client/src/reuse.rs	2026-12-04 01:02:14.246056516 +1300
++++ b/crates/client/src/reuse.rs	2026-12-04 01:02:14.246521286 +1300
+@@ -78,7 +78,7 @@
+         // the allocation. An idle entry must never retain an exchange or form
+         // a connection -> cache -> operation -> connection ownership cycle.
+         self.as_mut().project().work.project_replace(Slot::Empty);
+-        if let Some(cache) = self.cache.upgrade() {
++        if let Some(cache) = self.cache.upgrade().filter(|_| false) {
+             // Keep at most one empty allocation; overlapping returns may
+             // replace an earlier one. Drop displaced storage outside the cell.
+             drop(cache.idle.swap(Some(self)));

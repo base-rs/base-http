@@ -1,0 +1,37 @@
+hyper: base 0x562160c44000
+    26.4/response  .got  distinct lines 60
+    15.0/response  .rodata  distinct lines 54
+     6.5/response  .data.rel.ro  distinct lines 22
+     0.7/response  .bss  distinct lines 2
+     0.1/response  .data  distinct lines 1
+     0.0/response  .rela.dyn  distinct lines 1
+    5.1  .got          <tokio::sync::mpsc::chan::Rx<hyper::client::dispatch::Envelope<http::request::Request<http_body_util::empty::Empty<bytes::bytes::Bytes>>, http::respon
+    1.9  .rodata       libc?
+    1.7  .got          <http::header::name::HeaderName>::from_bytes
+    1.4  .rodata       <hyper_util::client::legacy::client::Client<hyper_rustls::connector::HttpsConnector<hyper_util::client::legacy::connect::http::HttpConnector>, http_bo
+    1.4  .got          <hyper::proto::h1::role::Client as hyper::proto::h1::Http1Transaction>::encode
+    1.4  .rodata       hyper::headers::connection_any_close
+    1.2  .data.rel.ro  <http::header::name::StandardHeader>::as_str
+    1.2  .got          <hyper::client::dispatch::Callback<http::request::Request<http_body_util::empty::Empty<bytes::bytes::Bytes>>, http::response::Response<hyper::body::in
+    1.2  .data.rel.ro  <http::header::map::HeaderMap>::clear
+    1.1  .rodata       <tokio::runtime::task::harness::Harness<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future<Output = ()> + core::marker::Send>>, alloc::
+    1.0  .rodata       <http::header::name::StandardHeader>::from_bytes
+    1.0  .rodata       hyper::headers::content_length_parse_all
+    0.9  .got          <http::request::Builder>::header::<&str, &str>
+    0.9  .got          <tokio::runtime::io::registration::Registration>::poll_io::<usize, <tokio::io::poll_evented::PollEvented<mio::net::tcp::stream::TcpStream>>::poll_writ
+    0.9  .rodata       <tokio::runtime::task::harness::Harness<<base_http_client_benchmark::Hyper as base_http_client_benchmark::BenchClient>::phase::{closure#0}::{closure#0
+    0.8  .got          <http::uri::port::Port<&str> as core::fmt::Display>::fmt
+    0.8  .data.rel.ro  core::ptr::drop_glue::<http::uri::Uri>
+    0.7  .got          <hyper::proto::h1::dispatch::Dispatcher<hyper::proto::h1::dispatch::Client<http_body_util::empty::Empty<bytes::bytes::Bytes>>, http_body_util::empty::
+    0.7  .got          hyper_util::client::legacy::client::origin_form
+    0.7  .got          <http::uri::Uri as core::fmt::Display>::fmt
+    0.7  .got          <&std::net::tcp::TcpStream as alloc::io::read::Read>::read
+    0.7  .got          <hyper::body::chan::Receiver>::poll_next
+    0.6  .rodata       <u16 as core::fmt::Display>::fmt
+    0.6  .data.rel.ro  <http::extensions::Extensions>::insert::<hyper_util::client::legacy::connect::http::HttpInfo>
+    0.6  .rodata       <http::header::name::HeaderName>::from_bytes
+    0.6  .rodata       core::ptr::drop_glue::<<hyper_util::client::legacy::client::Client<hyper_rustls::connector::HttpsConnector<hyper_util::client::legacy::connect::http::
+    0.6  .got          <hyper_util::client::legacy::client::Client<hyper_rustls::connector::HttpsConnector<hyper_util::client::legacy::connect::http::HttpConnector>, http_bo
+    0.6  .got          <&std::net::tcp::TcpStream as core::io::write::Write>::write_vectored
+    0.6  .got          <hyper::proto::h1::role::Client as hyper::proto::h1::Http1Transaction>::parse
+    0.6  .rodata       <hyper::proto::h1::role::Client as hyper::proto::h1::Http1Transaction>::encode

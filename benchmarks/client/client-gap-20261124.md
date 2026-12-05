@@ -157,6 +157,8 @@ The `base-call` rows are in the [summary](results/client-gap-20261124/formal/sum
 
 4. **Shrink the state each exchange touches.** The L1d misses come from per-connection futures and buffers, and no single type dominates. A useful first step is to measure which cache lines one exchange touches, before changing any future's layout. The scheduled and spawned modes measured alike in [M6](connection-placement-20261123.md), so task placement is not the lever here.
 
+   Investigated on 30 November 2026 and parked for later; see the [cache traffic results](results/cache-traffic-20261130/). Base executes fewer loads and stores than Hyper but fills 558 L1 lines per response against 360. The largest identified share is writes to lines no longer in L1, mostly from the exchange's futures and its child `Cancellation`. Allocating fresh storage instead of reusing it made things worse, so the remaining lever is how much each exchange writes.
+
 ## Reproduce
 
 Use one checkout per revision on the measuring host, each built with `cargo build --locked --release` in `benchmarks/client`. The scripts are in the [results](results/client-gap-20261124/scripts/), with the server always taken from main's executable. `locked.sh` holds the host lock, `final-stat.sh` runs the counter comparisons, and `formal.sh` runs:

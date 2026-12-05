@@ -1,0 +1,10 @@
+# started on Mon Nov 30 23:42:41 2026
+
+222490099,,l1d.replacement:u,2001740458,49.00,,
+2234080962,,mem_inst_retired.all_loads:u,2001725925,49.00,,
+1850898275,,mem_inst_retired.all_stores:u,2002020849,49.00,,
+88325068,,mem_load_retired.l1_miss:u,2002785110,50.00,,
+92520301,,mem_load_retired.fb_hit:u,2003834324,50.00,,
+76220295,,l2_rqsts.all_rfo:u,2003848857,50.00,,
+118083229,,l2_rqsts.all_demand_data_rd:u,2003553933,50.00,,
+319794352,,l2_rqsts.all_pf:u,2002789672,50.00,,

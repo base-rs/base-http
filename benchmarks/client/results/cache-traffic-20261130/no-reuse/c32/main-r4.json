@@ -1,0 +1,31 @@
+{
+  "client_cpu_seconds": 2.4196280000000003,
+  "client_cpu_us_per_request": 8.119666035785716,
+  "client_involuntary_switches_per_request": 5.033624612410905e-05,
+  "client_system_us_per_request": 3.981801769151264,
+  "client_user_us_per_request": 4.137864266634452,
+  "client_voluntary_switches_per_request": 0.0,
+  "concurrency": 32,
+  "elapsed_seconds": 3.001155965,
+  "fresh": false,
+  "implementation": "base-open",
+  "latency_us": {
+    "max": 3340.287,
+    "mean": 321.9287992590501,
+    "p50": 318.463,
+    "p90": 336.639,
+    "p99": 385.535
+  },
+  "requests": 297996,
+  "requests_per_second": 99293.73997062494,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 96238,
+  "server": {
+    "connections": 32,
+    "failures": 0,
+    "requests": 394234
+  },
+  "server_voluntary_switches_per_request": 0.40928737754734495,
+  "server_involuntary_switches_per_request": 4.0585033254361625e-05
+}
