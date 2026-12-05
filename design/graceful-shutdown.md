@@ -1,0 +1,83 @@
+# Graceful shutdown
+
+Proposed 2026-12-05. It builds on base-scheduler's [graceful cancellation](https://github.com/base-rs/base-scheduler/blob/main/design/graceful-cancellation.md), planned for `base-scheduler` 0.6.5. Designing it found four points of friction, which the user resolved: deferred work can observe a stop request through `stop_requested()`, each owner enforces the deadline on the signals it owns, the client driver creates its lifetime as a child of its caller's cancellation, and `Streamable::stream` receives the connection's cancellation, as `ReadableBody::read` does. The [open questions](#open-questions) are not yet decided.
+
+## Requirement
+
+A server or client asked to stop gracefully stops taking new work at once, closes what is idle, lets the exchanges in progress finish, and forces whatever remains when the stop's deadline passes. The caller asks once, with `cancel_by(Some(deadline))` on the cancellation it gave `Server::run` or `Driver::run`, and awaits the same future as today. `cancel()` keeps today's meaning, stop now, so existing callers see no change.
+
+### Signals
+
+Each connection, on either side, works with two signals:
+
+- **Stop**, an ordinary signal that follows the stop request. Waits that only look for new work take it: accepting, waiting idle for the next request on a server connection, waiting for the next call on a client connection. A stop request ends them at once.
+- **I/O**, a deferred child of the stop signal, made once per connection. Everything that finishes the exchange in progress takes it: the TLS duplex's lanes, request and response reads and writes, the handler, and the wait for the last request body. It stays active until the stop is forced.
+
+Each connection watches both signals, so that its waits share one registration with each, as connections watch their single signal today.
+
+### Server
+
+- `Server::run` keeps its signature. Its accept loop and backoff take the caller's cancellation, so a stop request ends acceptance, and the listener is closed first, as today.
+- The connections' signal, which `Server::run` already makes as a child of the caller's cancellation, is the connections' stop signal. On a stop request, `Server::run` no longer cancels it at once. Instead it waits for its connections to finish, while enforcing the deadline on that child with `enforce_deadline`, as revised rule 6 asks of each owner. A caller that calls `cancel()`, or a fatal accept error, still forces every connection at once.
+- Each connection makes its deferred I/O signal with `stop.deferred_child()`.
+
+### HTTP/1 server connections
+
+- An idle connection, waiting for the next request with the stop signal, ends at once on a stop request and closes.
+- An exchange in progress finishes under the I/O signal. If its response head has not been written when the stop is requested, the response carries `Connection: close`. In either case, the connection closes after the exchange instead of reading another request.
+- The handler receives the I/O signal as its cancellation, so ordinary handlers finish their response unaffected. A handler that never finishes by itself, such as a streamed response or a long poll, waits on `cancellation.stop_requested()` to wind down, and can bound its closing with `cancellation.deadline()`.
+- After the last exchange, the connection waits for its request body to be returned under the I/O signal, as after a normal end today, then closes its directions. Over TLS that includes `close_notify`.
+- When the deadline passes, the owner forces the stop, the I/O signal is cancelled, and the exchange's operations end with `Cancelled`, as cancellation ends them today.
+
+### HTTP/2 and HTTP/3
+
+On a stop request, a connection sends GOAWAY with the last stream it accepted, refuses new streams, and closes when its streams have finished under the I/O signal or the stop is forced. This arrives with HTTP/2 in M7 and HTTP/3 after it.
+
+### WebSocket sessions
+
+A server session runs as a streamable response body. `Streamable::stream` receives the exchange's watched I/O signal from the connection, as body reads receive theirs, rather than one the handler captured, so the session's waits take the watched path and a stop reaches it without the handler's involvement. Over HTTP/2 and HTTP/3, the connection passes each stream's own signal. The session's writer waits on `stop_requested()` as one more arm of its select, beside its queue and keepalive. When the stop is requested, it queues a close frame with status 1001, Going Away, and waits for the peer's close frame, bounded by `deadline()` and by forcing. A client session does the same under its connection's I/O signal.
+
+### Client
+
+- `Driver::run` keeps its signature. It creates the driver's lifetime as a child of the caller's cancellation, and stores it in the client's shared context, from which each connection reads it when it starts. Connections are placed and polled only by the running driver, so the lifetime always exists by then. This replaces the lifetime that `make` creates when the client is built, which `drive` cancels by hand when the caller's cancellation fires.
+- On a stop request, the driver ends its queue, so new calls report that the client is closed, and begins closing its pool, so no new connection is reserved.
+- An idle connection, waiting for its next call with the lifetime, closes at once. A call in progress finishes under its connection's I/O signal, a deferred child of the lifetime, including a response body the application is still reading.
+- The driver enforces the deadline on its lifetime. When the deadline passes, the lifetime is cancelled, and the calls still in progress end with `Cancelled`.
+- `Client::new` now requires its scheduler to implement `Clock`, for the deadline. Every scheduler implements it. This is a breaking change, listed among 0.5.0's unreleased breaking changes.
+
+### Efficiency
+
+Requests cost the same as today. A connection makes one more signal, its deferred I/O child, and one more watch, when it starts. Per request, the idle wait for the next request uses the stop signal's watch and the exchange's waits use the I/O signal's watch, so each still takes the watched path.
+
+## Rationale
+
+### Two signals per connection, from one family
+
+The stop and I/O signals divide a connection's waits by what a stop should do to them, and the scheduler propagates both steps to each. A connection needs no shutdown state of its own, and the handler and the layers below it receive one signal whose meaning is "finish what you started".
+
+### Owners enforce, callers only ask
+
+The server and the client driver each own the child signal for their connections, so each enforces the deadline on it. An application stops a server with one call and awaits the server's future, which returns when the server has drained or the deadline has forced it.
+
+### Semantics compared with Async
+
+`Async::HTTP` stops a server by stopping its task, which interrupts connections unless their work is deferred. Here the stop request reaches idle waits and acceptance, while exchanges finish as if in a deferred block, until the owner forces them at the deadline. The comparison is of semantics only.
+
+## Open questions
+
+1. **A request that has begun arriving when the stop is requested.** If the stop interrupts reading a request head, a client that has sent part of a request sees the connection close with no response. It can retry an idempotent request, but not others. Recommendation: wait for the first byte of the next request with the stop signal, then read the head and serve the request under the I/O signal, with `Connection: close`. Requests pipelined behind it go unanswered, and clients retry them, as RFC 9112 expects when a connection closes.
+2. **Counting forced connections.** Recommendation: add `Statistics::forced_connections`, the connections still open when the deadline forced them, so that operators can tell whether their grace period is long enough.
+
+## Scope
+
+- `base-http-server`: `Server::run`'s graceful stop and its enforcement of the deadline, and HTTP/1 server connections.
+- `base-http-client`: the driver's lifetime, its graceful stop and its enforcement of the deadline, and HTTP/1 client connections.
+- The WebSocket and HTTP/2 behaviour above, delivered with those features.
+- Not here: process signals, which remain the application's, and deciding the deadline, which the caller chooses.
+
+## Validation
+
+- Server: a stop request closes the listener and idle connections at once; an exchange in progress completes, with `Connection: close` if its head was not yet written; the connection then closes, over TLS with `close_notify`; a handler waiting on `stop_requested()` is woken; the deadline forces an exchange that does not finish; `cancel()` still stops at once; a deadline brought forward is enforced at the earlier time.
+- Client: after a stop request, new calls report the client closed; calls in progress, including their response bodies, complete; idle connections close; the deadline forces a call that does not finish.
+- Both with a paused clock, so that deadlines are deterministic.
+- The hello benchmark, and the client benchmark's reused and fresh connections, against the release before the change, to confirm that requests cost the same and that the extra signal per connection is within noise.
