@@ -80,7 +80,12 @@ pub trait ReadableBody: Send {
 /// A switched exchange's body that writes to the connection itself: a WebSocket's
 /// frames, or a tunnel's bytes.
 pub trait Streamable: Send {
-    fn stream<'a, O, P>(self, output: O, parent: P) -> impl Future<Output = Result<(), Error>> + Send + 'a
+    fn stream<'a, O, P>(
+        self,
+        output: O,
+        parent: P,
+        cancellation: &'a Cancellation,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'a
     where
         O: WritableStream + 'a,
         P: Parent<'a>;
@@ -91,7 +96,7 @@ pub trait Streamable: Send {
 - The server consults `take_streamable` only when it writes a switching head; a streamable body on any other response is an error. Otherwise it reads the body, and the switched bytes, as now.
 - Having written the head, the server calls `stream` with the connection's output, raw over HTTP/1 and the stream's data over HTTP/2 and HTTP/3, and polls it in the connection's task until it finishes, then retires the exchange. The output is lent only for the call, so it cannot outlive it.
 - `stream` receives the connection's [parent](connection-placement.md): work it places runs in its own future when the server was given the scheduler, and as tasks of the scope when given a scope, which the server's shutdown also covers. A streamable that needs only concurrency joins futures, as async-websocket's sessions run fibers; one that needs parallel work places it.
-- Cancelling the connection cancels the streamable through the cancellation it was given; the [watched](https://github.com/base-rs/base-scheduler/blob/main/design/cancellation-watch.md) cancellation a connection holds makes its waits cost what `never` does.
+- `stream` receives the exchange's cancellation from the connection, as `ReadableBody::read` does, rather than one the handler captured: the user decided this on 2026-12-05, while designing [graceful shutdown](graceful-shutdown.md). The connection passes its [watched](https://github.com/base-rs/base-scheduler/blob/main/design/cancellation-watch.md) I/O signal, so the streamable's waits cost what `never` does without watching again, and over HTTP/2 and HTTP/3 each stream's own signal. A graceful stop reaches the streamable through that signal's `stop_requested()`, and forcing the stop cancels it.
 
 The default method is resolved at compile time for each body type: an ordinary body's `take_streamable` is an inlined `None`, so bodies that do not stream themselves cost nothing, and no body implementation changes.
 
