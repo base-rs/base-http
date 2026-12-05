@@ -1,6 +1,6 @@
 # Graceful shutdown
 
-Proposed 2026-12-05. It builds on base-scheduler's [graceful cancellation](https://github.com/base-rs/base-scheduler/blob/main/design/graceful-cancellation.md), planned for `base-scheduler` 0.6.5. Designing it found four points of friction, which the user resolved: deferred work can observe a stop request through `stop_requested()`, each owner enforces the deadline on the signals it owns, the client driver creates its lifetime as a child of its caller's cancellation, and `Streamable::stream` receives the connection's cancellation, as `ReadableBody::read` does. The [open questions](#open-questions) are not yet decided.
+Accepted 2026-12-05. It builds on base-scheduler's [graceful cancellation](https://github.com/base-rs/base-scheduler/blob/main/design/graceful-cancellation.md), planned for `base-scheduler` 0.6.5. Designing it found four points of friction, which the user resolved: deferred work can observe a stop request through `stop_requested()`, each owner enforces the deadline on the signals it owns, the client driver creates its lifetime as a child of its caller's cancellation, and `Streamable::stream` receives the connection's cancellation, as `ReadableBody::read` does. The user then decided its [two questions](#decisions) as recommended.
 
 ## Requirement
 
@@ -19,11 +19,12 @@ Each connection watches both signals, so that its waits share one registration w
 
 - `Server::run` keeps its signature. Its accept loop and backoff take the caller's cancellation, so a stop request ends acceptance, and the listener is closed first, as today.
 - The connections' signal, which `Server::run` already makes as a child of the caller's cancellation, is the connections' stop signal. On a stop request, `Server::run` no longer cancels it at once. Instead it waits for its connections to finish, while enforcing the deadline on that child with `enforce_deadline`, as revised rule 6 asks of each owner. A caller that calls `cancel()`, or a fatal accept error, still forces every connection at once.
+- `Statistics::forced_connections` counts the connections still open when the stop was forced, at the deadline or by `cancel()`, so that operators can tell whether their grace period is long enough. A forced connection is not counted as failed. Adding the field breaks code that builds `Statistics` with a struct literal, so it joins 0.5.0's unreleased breaking changes.
 - Each connection makes its deferred I/O signal with `stop.deferred_child()`.
 
 ### HTTP/1 server connections
 
-- An idle connection, waiting for the next request with the stop signal, ends at once on a stop request and closes.
+- An idle connection waits for the first byte of the next request with the stop signal, and ends at once on a stop request and closes. Once any byte of a request has arrived, the connection reads the rest of its head and serves it under the I/O signal, with `Connection: close` if the stop has been requested, so a stop never interrupts a request the client has started sending. Requests pipelined behind it go unanswered when the connection closes, and clients retry them, as RFC 9112 expects.
 - An exchange in progress finishes under the I/O signal. If its response head has not been written when the stop is requested, the response carries `Connection: close`. In either case, the connection closes after the exchange instead of reading another request.
 - The handler receives the I/O signal as its cancellation, so ordinary handlers finish their response unaffected. A handler that never finishes by itself, such as a streamed response or a long poll, waits on `cancellation.stop_requested()` to wind down, and can bound its closing with `cancellation.deadline()`.
 - After the last exchange, the connection waits for its request body to be returned under the I/O signal, as after a normal end today, then closes its directions. Over TLS that includes `close_notify`.
@@ -63,10 +64,12 @@ The server and the client driver each own the child signal for their connections
 
 `Async::HTTP` stops a server by stopping its task, which interrupts connections unless their work is deferred. Here the stop request reaches idle waits and acceptance, while exchanges finish as if in a deferred block, until the owner forces them at the deadline. The comparison is of semantics only.
 
-## Open questions
+## Decisions
 
-1. **A request that has begun arriving when the stop is requested.** If the stop interrupts reading a request head, a client that has sent part of a request sees the connection close with no response. It can retry an idempotent request, but not others. Recommendation: wait for the first byte of the next request with the stop signal, then read the head and serve the request under the I/O signal, with `Connection: close`. Requests pipelined behind it go unanswered, and clients retry them, as RFC 9112 expects when a connection closes.
-2. **Counting forced connections.** Recommendation: add `Statistics::forced_connections`, the connections still open when the deadline forced them, so that operators can tell whether their grace period is long enough.
+The user decided both questions as recommended on 2026-12-05.
+
+1. **A request that has begun arriving is served.** Reading a whole request head with the stop signal would close a connection on a client that had already started sending, which it can retry only if the request is idempotent. Waiting for the first byte with the stop signal and reading the rest under the I/O signal costs a buffer check and one wait, and nothing per request when no stop is requested. Serving every buffered pipelined request instead would let a client keep a stopping connection open.
+2. **Forced connections are counted,** in `Statistics::forced_connections`, one counter incremented at shutdown. Reporting drained connections or the drain's duration as well was not chosen: the caller can time `Server::run` itself.
 
 ## Scope
 
@@ -77,7 +80,7 @@ The server and the client driver each own the child signal for their connections
 
 ## Validation
 
-- Server: a stop request closes the listener and idle connections at once; an exchange in progress completes, with `Connection: close` if its head was not yet written; the connection then closes, over TLS with `close_notify`; a handler waiting on `stop_requested()` is woken; the deadline forces an exchange that does not finish; `cancel()` still stops at once; a deadline brought forward is enforced at the earlier time.
+- Server: a stop request closes the listener and idle connections at once; a request whose first bytes arrived before the stop is served with `Connection: close`, and one pipelined behind it is not; `forced_connections` counts the connections the deadline forced; an exchange in progress completes, with `Connection: close` if its head was not yet written; the connection then closes, over TLS with `close_notify`; a handler waiting on `stop_requested()` is woken; the deadline forces an exchange that does not finish; `cancel()` still stops at once; a deadline brought forward is enforced at the earlier time.
 - Client: after a stop request, new calls report the client closed; calls in progress, including their response bodies, complete; idle connections close; the deadline forces a call that does not finish.
 - Both with a paused clock, so that deadlines are deterministic.
 - The hello benchmark, and the client benchmark's reused and fresh connections, against the release before the change, to confirm that requests cost the same and that the extra signal per connection is within noise.
