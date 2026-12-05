@@ -17,7 +17,7 @@ use base_scheduler::{
     SocketSetOption, SocketStreamReading, SocketStreamWriting, SocketType, SpawnError, TaskError,
     TcpNoDelay,
 };
-use connection::{ServerConnection, Signals};
+use connection::{Progress, ServerConnection, Signals};
 use futures_util::{
     future::{Either, select},
     stream::{FuturesUnordered, StreamExt},
@@ -165,11 +165,16 @@ pub(crate) async fn cancellable<F: Future>(
 /// Own one accepted socket through request admission, handler execution, output,
 /// uncancellable lane retirement, and finally exclusive socket closure. The
 /// engine is `options.protocols`'s plaintext selection. Await completion after
-/// cooperative cancellation; dropping this future is not a join. A graceful stop
-/// of `cancellation`, requested with [`Cancellation::cancel_by`], ends the wait
-/// for another request at once, while an exchange in progress, including a
-/// request whose first bytes have arrived, finishes with `Connection: close`
-/// until the stop is forced.
+/// cooperative cancellation; dropping this future is not a join.
+///
+/// A graceful stop of `cancellation`, requested with
+/// [`Cancellation::cancel_by`], ends the wait for another request at once,
+/// while an exchange in progress, including a request already sent, finishes
+/// with `Connection: close` until the stop is forced. The caller owns the
+/// signal, so it forces the stop at its deadline, with
+/// [`Cancellation::enforce_deadline`] or [`Cancellation::cancel`]. Each call
+/// makes its own deferred signal for the exchange; [`Server::run`] shares one
+/// between its connections.
 pub fn serve_connection<'scope, S, H>(
     scheduler: &'scope S,
     socket: S::Socket,
@@ -223,7 +228,29 @@ where
 
 struct Outcome {
     requests: u64,
+    // Whether forcing a stop cut off an exchange in progress.
+    forced: bool,
     result: Result<(), Error>,
+}
+
+impl Outcome {
+    fn new(progress: Progress, io: &Cancellation, result: Result<(), Error>) -> Self {
+        Self {
+            requests: progress.requests,
+            forced: progress.exchanging
+                && io.is_cancelled()
+                && matches!(result, Err(Error::Cancelled)),
+            result,
+        }
+    }
+
+    fn failed(result: Result<(), Error>) -> Self {
+        Self {
+            requests: 0,
+            forced: false,
+            result,
+        }
+    }
 }
 
 async fn connection_outcome<'scope, S, H>(
@@ -248,7 +275,7 @@ where
     // stop is forced. Each is watched, so that its waits share one registration.
     let stop = &stop.watch();
     let io = &io.watch();
-    let mut requests = 0;
+    let mut progress = Progress::default();
     // The outer owner closes the socket even when capability construction fails.
     let result = async {
         options.http1.validate()?;
@@ -272,17 +299,14 @@ where
                 handler,
                 &peer,
                 Signals { stop, io },
-                &mut requests,
+                &mut progress,
                 &Scheme::HTTP,
             )
             .await
     }
     .await;
     let closed = scheduler.socket_close(socket).await;
-    Outcome {
-        requests,
-        result: result.and_then(|()| Ok(closed?)),
-    }
+    Outcome::new(progress, io, result.and_then(|()| Ok(closed?)))
 }
 
 #[derive(Default, Debug)]
@@ -293,10 +317,11 @@ pub struct Statistics {
     /// Transient accept failures which the listener survived, such as a peer
     /// aborting before acceptance or descriptor exhaustion.
     pub accept_errors: u64,
-    /// Connections still open when a stop was forced, at its deadline or by
-    /// [`Cancellation::cancel`], whose exchanges in progress were cut off. They
-    /// are not counted as failed. A count above zero suggests a grace period
-    /// too short for the work in progress.
+    /// Connections whose exchange in progress, from its request head until its
+    /// response was written and its request body returned, was cut off when a
+    /// stop was forced, at its deadline or by [`Cancellation::cancel`]. Idle
+    /// connections are not counted, and these are not counted as failed. A count
+    /// above zero suggests a grace period too short for the work in progress.
     pub forced_connections: u64,
 }
 
@@ -513,9 +538,13 @@ impl<'h, H, Socket> Server<'h, H, Socket> {
     /// including a request whose first bytes have arrived. A handler that never
     /// finishes by itself, such as a streamed response, learns of the stop
     /// through its cancellation's [`stop_requested`](Cancellation::stop_requested).
-    /// This future forces the connections at the stop's deadline, or when the
-    /// stop is forced with [`Cancellation::cancel`], and counts those it cuts
-    /// off in [`Statistics::forced_connections`]. Individual peer and handler failures are counted without
+    /// TLS handshakes still in progress are abandoned. This future forces the
+    /// remaining connections at the stop's deadline, and a caller's
+    /// [`Cancellation::cancel`] forces them at once; either way, connections cut
+    /// off mid-exchange are counted in [`Statistics::forced_connections`]. A
+    /// stop without a deadline waits for every exchange in progress to finish,
+    /// however long it takes, so give it a deadline unless every handler is
+    /// known to finish. Individual peer and handler failures are counted without
     /// stopping other peers; a spawned connection that panics is counted as a
     /// failed connection.
     ///
@@ -606,10 +635,7 @@ where
                             )
                             .await
                         }
-                        Err(error) => Outcome {
-                            requests: 0,
-                            result: Err(error.into()),
-                        },
+                        Err(error) => Outcome::failed(Err(error.into())),
                     }
                 }
             },
@@ -725,8 +751,8 @@ where
     if !stopped {
         connections_cancel.cancel();
     }
-    // This owner forces the connections' signal at the stop's deadline, and
-    // counts the connections the forcing, its own or the caller's, cuts off.
+    // This owner forces the connections' signal at the stop's deadline, while
+    // they finish. Each connection reports whether forcing cut it off.
     let mut enforcing = pin!(connections_cancel.enforce_deadline(scheduler));
     let mut enforced = !stopped;
     loop {
@@ -739,7 +765,6 @@ where
             };
             let Some(next) = finished else {
                 enforced = true;
-                statistics.forced_connections += connections.len() as u64;
                 continue;
             };
             next
@@ -761,14 +786,14 @@ where
 
 // A placed connection's outcome, or the panic or destruction of its task.
 fn record(statistics: &mut Statistics, placed: Result<Outcome, TaskError>) {
-    let outcome = placed.unwrap_or_else(|error| Outcome {
-        requests: 0,
-        result: Err(match error {
+    let outcome = placed.unwrap_or_else(|error| {
+        Outcome::failed(Err(match error {
             TaskError::Cancelled => Error::Cancelled,
             TaskError::Panicked(_) => Error::Panicked,
-        }),
+        }))
     });
     statistics.requests += outcome.requests;
+    statistics.forced_connections += u64::from(outcome.forced);
     match outcome.result {
         Ok(()) => {}
         Err(Error::Cancelled) => {}
@@ -777,7 +802,9 @@ fn record(statistics: &mut Statistics, placed: Result<Outcome, TaskError>) {
 }
 
 /// Serve HTTP/1 over an already authenticated TLS connection. ALPN is
-/// interpreted by HTTP before any request is admitted.
+/// interpreted by HTTP before any request is admitted. A graceful stop behaves
+/// as for [`serve_connection`], and a connection it ends closes with
+/// `close_notify`.
 #[cfg(feature = "rustls")]
 pub fn serve_tls_connection<'scope, S, H>(
     scheduler: &'scope S,
@@ -864,7 +891,7 @@ where
         )
         .encrypted(selected.as_deref()),
     );
-    let mut requests = 0;
+    let mut progress = Progress::default();
     let result = connection
         .with_duplex(scheduler, io, |reader, writer| async {
             options.http1.validate()?;
@@ -874,13 +901,13 @@ where
                     handler,
                     &peer,
                     Signals { stop, io },
-                    &mut requests,
+                    &mut progress,
                     &Scheme::HTTPS,
                 )
                 .await
         })
         .await;
-    Outcome { requests, result }
+    Outcome::new(progress, io, result)
 }
 
 impl From<base_http_protocol::NegotiationError> for Error {

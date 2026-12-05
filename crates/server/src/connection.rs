@@ -42,7 +42,7 @@ impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
         handler: &H,
         peer: &Arc<Peer>,
         signals: Signals<'_>,
-        count: &mut u64,
+        progress: &mut Progress,
         scheme: &Scheme,
     ) -> Result<(), Error>
     where
@@ -52,11 +52,21 @@ impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
         match self {
             Self::Http1(connection) => {
                 connection
-                    .serve(handler, peer, signals, count, scheme)
+                    .serve(handler, peer, signals, progress, scheme)
                     .await
             }
         }
     }
+}
+
+/// What a connection's exchanges have done, known however serving ends.
+#[derive(Default)]
+pub(crate) struct Progress {
+    /// Requests answered.
+    pub requests: u64,
+    /// Whether an exchange is in progress, from its request head until its
+    /// response is written and its request body returned.
+    pub exchanging: bool,
 }
 
 /// A connection's signals. A stop request through `stop` ends its wait for
@@ -82,7 +92,7 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
         handler: &H,
         peer: &Arc<Peer>,
         signals: Signals<'_>,
-        count: &mut u64,
+        progress: &mut Progress,
         scheme: &Scheme,
     ) -> Result<(), Error>
     where
@@ -90,7 +100,7 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
         H: Handler<'scope, ServerContext>,
     {
         let Self { input, output } = &mut self;
-        let result = exchanges(input, output, handler, peer, signals, count, scheme).await;
+        let result = exchanges(input, output, handler, peer, signals, progress, scheme).await;
         // After a normal end, wait for the last request body before retiring input,
         // so work still reading it, such as a forwarded upload, can finish.
         // Cancellation, or any failure, takes the input back from the body at once.
@@ -113,7 +123,7 @@ async fn exchanges<'scope, R, W, H>(
     handler: &H,
     peer: &Arc<Peer>,
     signals: Signals<'_>,
-    count: &mut u64,
+    progress: &mut Progress,
     scheme: &Scheme,
 ) -> Result<(), Error>
 where
@@ -130,7 +140,9 @@ where
             Ok(None) => return Ok(()),
             // A stop that ends the wait for another request closes the
             // connection cleanly, which over TLS sends close_notify.
-            Err(base_http1::Error::Cancelled) if !io.is_cancelled() => return Ok(()),
+            Err(base_http1::Error::Cancelled) if stop.is_cancelled() && !io.is_cancelled() => {
+                return Ok(());
+            }
             Err(error) => {
                 if !matches!(error, base_http1::Error::Cancelled) {
                     let status = if matches!(error, base_http1::Error::Limit(_)) {
@@ -144,6 +156,7 @@ where
                 return Err(error.into());
             }
         };
+        progress.exchanging = true;
         request.scheme.get_or_insert_with(|| scheme.clone());
         let result = {
             let mut context = ServerContext::new(peer.clone(), relay.sender());
@@ -208,13 +221,14 @@ where
             }
             Err(error) => return Err(error.into()),
         };
-        *count += 1;
+        progress.requests += 1;
         if !persistent {
             return Ok(());
         }
         // The request body may outlive its handler, such as one a client is
         // still forwarding; the next request waits until it ends or is dropped.
         input.returned(io).await?;
+        progress.exchanging = false;
         if !input.is_reusable() {
             return Ok(());
         }

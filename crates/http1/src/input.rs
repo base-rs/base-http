@@ -234,6 +234,19 @@ impl<R: ReadableStream> RequestReader<R> {
         Ok(n != 0)
     }
 
+    // Take input the transport already holds without waiting, reporting
+    // whether any arrived. EOF, an error or `WouldBlock` all report none.
+    fn try_fill(&mut self) -> bool {
+        let spare = self.spare();
+        match self.reader.try_read_into(&mut self.buffer[spare]) {
+            Ok(n) => {
+                self.end += n;
+                n != 0
+            }
+            Err(_) => false,
+        }
+    }
+
     // Compact unread input to the front and return the initialized spare
     // storage for one read. Only a successful read count advances `end`.
     fn spare(&mut self) -> std::ops::Range<usize> {
@@ -351,8 +364,10 @@ impl<R: ReadableStream> RequestReader<R> {
         cancellation: &Cancellation,
     ) -> Result<Option<(RequestMetadata, Exchange, Framing, Option<u64>)>, Error> {
         cancellation.check()?;
-        if self.available().is_empty() {
-            idle.check()?;
+        // A request already in the transport when a stop arrives is not idle,
+        // so take what is there without waiting before giving up.
+        if self.available().is_empty() && idle.is_cancelled() && !self.try_fill() {
+            return Err(Error::Cancelled);
         }
         if !self.is_reusable() {
             return Err(Error::Invalid("request input is not reusable"));
@@ -383,12 +398,19 @@ impl<R: ReadableStream> RequestReader<R> {
             if !available.is_empty() {
                 scanned = Some(available.len().saturating_sub(3));
             }
-            let waiting = if available.is_empty() {
-                idle
+            let filled = if available.is_empty() {
+                match self.fill(idle).await {
+                    // As on entry, a stop arriving during the wait still lets a
+                    // request already in the transport be read.
+                    Err(Error::Cancelled) if !cancellation.is_cancelled() && self.try_fill() => {
+                        true
+                    }
+                    filled => filled?,
+                }
             } else {
-                cancellation
+                self.fill(cancellation).await?
             };
-            if !self.fill(waiting).await? {
+            if !filled {
                 if self.available().is_empty() {
                     self.poisoned = false;
                     return Ok(None);

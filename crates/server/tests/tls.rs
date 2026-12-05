@@ -325,7 +325,6 @@ impl<'h> Handler<'h, ServerContext> for Gated {
     }
 }
 
-// The stop's deadline forces the server if the peer fails, so a failure ends the test.
 #[test]
 fn a_stop_finishes_an_https_exchange_in_progress_and_closes_idle_connections_with_close_notify() {
     let scheduler = scheduler();
@@ -340,21 +339,29 @@ fn a_stop_finishes_an_https_exchange_in_progress_and_closes_idle_connections_wit
         let peer = {
             let (cancellation, release) = (cancellation.clone(), handler.release.clone());
             std::thread::spawn(move || {
-                let alpn = HttpProtocols::default().alpn_protocols();
-                let mut idle = handshake(address, alpn.clone());
-                let mut slow = handshake(address, alpn);
-                slow.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                    .unwrap();
-                started_receiver.recv().unwrap();
-                assert!(cancellation.cancel_by(Some(Instant::now() + Duration::from_secs(10))));
-                // A clean close, with close_notify, reads as the end of the stream.
-                assert_eq!(idle.read(&mut [0]).unwrap(), 0);
-                release.cancel();
-                let mut slow = BufReader::new(slow);
-                let response = head(&mut slow);
-                assert_eq!(response.get("connection"), Some("close"));
-                assert_eq!(body(&mut slow, &response).0, b"done");
-                assert_eq!(slow.read(&mut [0]).unwrap(), 0);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let alpn = HttpProtocols::default().alpn_protocols();
+                    let mut idle = handshake(address, alpn.clone());
+                    let mut slow = handshake(address, alpn);
+                    slow.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .unwrap();
+                    started_receiver.recv().unwrap();
+                    assert!(cancellation.cancel_by(Some(Instant::now() + Duration::from_secs(10))));
+                    // A clean close, with close_notify, reads as the end of the stream.
+                    assert_eq!(idle.read(&mut [0]).unwrap(), 0);
+                    release.cancel();
+                    let mut slow = BufReader::new(slow);
+                    let response = head(&mut slow);
+                    assert_eq!(response.get("connection"), Some("close"));
+                    assert_eq!(body(&mut slow, &response).0, b"done");
+                    assert_eq!(slow.read(&mut [0]).unwrap(), 0);
+                }));
+                // A failing peer forces the server and releases the handler, so the test fails rather than waits.
+                if result.is_err() {
+                    cancellation.cancel();
+                    release.cancel();
+                }
+                result
             })
         };
         let options = Options::default();
@@ -366,7 +373,9 @@ fn a_stop_finishes_an_https_exchange_in_progress_and_closes_idle_connections_wit
         .run(&scheduler, &cancellation)
         .await
         .unwrap();
-        peer.join().unwrap();
+        peer.join()
+            .unwrap()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         assert_eq!(statistics.requests, 1);
         assert_eq!(statistics.failed_connections, 0);
         assert_eq!(statistics.forced_connections, 0);
