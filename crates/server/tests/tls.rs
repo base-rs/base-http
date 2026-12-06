@@ -19,6 +19,7 @@ use std::{
     io::{self, BufReader, Read, Write},
     net::TcpStream,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 mod support;
@@ -296,6 +297,133 @@ fn listener_counts_a_connection_without_required_alpn_as_failed() {
         assert_eq!(statistics.connections, 2);
         assert_eq!(statistics.requests, 1);
         assert_eq!(statistics.failed_connections, 1);
+    });
+    block_on(scheduler.shutdown());
+}
+
+// Reports that a request has started, then answers once `release` is cancelled.
+struct Gated {
+    started: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    release: Cancellation,
+}
+
+impl<'h> Handler<'h, ServerContext> for Gated {
+    type Error = io::Error;
+    type Body<B: ReadableBody + 'h> = BufferedBody;
+    async fn call<B: ReadableBody + 'h>(
+        &self,
+        _: Request<B>,
+        _: &mut ServerContext,
+        _: &Cancellation,
+    ) -> Result<Response<BufferedBody>, io::Error> {
+        self.started.lock().unwrap().send(()).unwrap();
+        self.release.cancelled().await;
+        Ok(Response::new(
+            Status::OK,
+            BufferedBody::from(b"done".to_vec()),
+        ))
+    }
+}
+
+#[test]
+fn a_stop_finishes_an_https_exchange_in_progress_and_closes_idle_connections_with_close_notify() {
+    let scheduler = scheduler();
+    let (started, started_receiver) = std::sync::mpsc::channel();
+    let handler = Gated {
+        started: std::sync::Mutex::new(started),
+        release: Cancellation::new(),
+    };
+    block_on(async {
+        let (listener, address) = listener(&scheduler).await;
+        let cancellation = Cancellation::new();
+        let peer = {
+            let (cancellation, release) = (cancellation.clone(), handler.release.clone());
+            std::thread::spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let alpn = HttpProtocols::default().alpn_protocols();
+                    let mut idle = handshake(address, alpn.clone());
+                    let mut slow = handshake(address, alpn);
+                    slow.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .unwrap();
+                    started_receiver.recv().unwrap();
+                    assert!(cancellation.cancel_by(Some(Instant::now() + Duration::from_secs(10))));
+                    // A clean close, with close_notify, reads as the end of the stream.
+                    assert_eq!(idle.read(&mut [0]).unwrap(), 0);
+                    release.cancel();
+                    let mut slow = BufReader::new(slow);
+                    let response = head(&mut slow);
+                    assert_eq!(response.get("connection"), Some("close"));
+                    assert_eq!(body(&mut slow, &response).0, b"done");
+                    assert_eq!(slow.read(&mut [0]).unwrap(), 0);
+                }));
+                // A failing peer forces the server and releases the handler, so the test fails rather than waits.
+                if result.is_err() {
+                    cancellation.cancel();
+                    release.cancel();
+                }
+                result
+            })
+        };
+        let options = Options::default();
+        let statistics = base_http_server::Server::new(
+            &handler,
+            base_http_server::Endpoint::new(listener).with_tls(server_config(Vec::new())),
+            &options,
+        )
+        .run(&scheduler, &cancellation)
+        .await
+        .unwrap();
+        peer.join()
+            .unwrap()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        assert_eq!(statistics.requests, 1);
+        assert_eq!(statistics.failed_connections, 0);
+        assert_eq!(statistics.forced_connections, 0);
+    });
+    block_on(scheduler.shutdown());
+}
+
+#[test]
+fn a_request_already_sent_over_tls_when_the_stop_arrives_is_served() {
+    let scheduler = scheduler();
+    block_on(async {
+        let (listener, address) = listener(&scheduler).await;
+        let (sent, sent_receiver) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let mut peer = handshake(address, HttpProtocols::default().alpn_protocols());
+            peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            sent.send(()).unwrap();
+            let mut peer = BufReader::new(peer);
+            let response = head(&mut peer);
+            assert_eq!(response.get("connection"), Some("close"));
+            assert_eq!(body(&mut peer, &response).0, b"https");
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        });
+        let never = Cancellation::never();
+        let (socket, _) = scheduler.socket_accept(&listener, &never).await.unwrap();
+        scheduler.socket_close(listener).await.unwrap();
+        let connection =
+            RustlsAcceptor::new(server_config(HttpProtocols::default().alpn_protocols()))
+                .accept(&scheduler, socket, &never)
+                .await
+                .unwrap();
+        sent_receiver.recv().unwrap();
+        // Loopback delivers a write before it returns; the pause only guards a loaded host.
+        std::thread::sleep(Duration::from_millis(20));
+        // The request is in the transport, unread, when the stop is requested.
+        let cancellation = Cancellation::new();
+        cancellation.cancel_by(None);
+        let served = base_http_server::serve_tls_connection(
+            &scheduler,
+            connection,
+            &Hello,
+            &Options::default(),
+            &cancellation,
+        )
+        .await;
+        assert_eq!(served.unwrap(), 1);
+        peer.join().unwrap();
     });
     block_on(scheduler.shutdown());
 }

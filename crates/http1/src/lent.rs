@@ -106,6 +106,21 @@ impl<R: ReadableStream> LentInput<R> {
         &mut self,
         cancellation: &Cancellation,
     ) -> Result<Option<(Request<LentBody<R>>, Exchange)>, Error> {
+        self.read_request_with_idle(cancellation, cancellation)
+            .await
+    }
+
+    /// Read the next request as [`read_request`](Self::read_request) does, but
+    /// wait for its first byte with `idle`, and for the rest of it, and the
+    /// previous body's return, with `cancellation`. A server stopping
+    /// gracefully passes its connection's stop signal as `idle`, so that an
+    /// idle connection ends at once while a request the client has begun
+    /// sending, or has already sent behind another, is still read.
+    pub async fn read_request_with_idle(
+        &mut self,
+        idle: &Cancellation,
+        cancellation: &Cancellation,
+    ) -> Result<Option<(Request<LentBody<R>>, Exchange)>, Error> {
         self.returned(cancellation).await?;
         if self.reclaimed {
             return Err(Error::Invalid("request input was taken back"));
@@ -115,7 +130,7 @@ impl<R: ReadableStream> LentInput<R> {
             .as_mut()
             .expect("returned input rests with the connection");
         let Some((head, exchange, framing, length)) =
-            reader.read_request_head(cancellation).await?
+            reader.read_request_head(idle, cancellation).await?
         else {
             return Ok(None);
         };
@@ -520,5 +535,74 @@ mod tests {
         let next = block_on(input.read_request(&cancelled)).err().unwrap();
         assert_eq!(next.to_string(), Error::Cancelled.to_string());
         assert!(!input.is_reusable());
+    }
+
+    #[test]
+    fn an_idle_signal_ends_only_the_wait_for_a_requests_first_byte() {
+        let stopped = Cancellation::new();
+        stopped.cancel();
+        let never = Cancellation::never();
+        // With nothing buffered, the idle signal ends the wait for the next request.
+        let mut input = LentInput::new(RequestReader::new(Bytes(b""), Options::default()).unwrap());
+        let error = block_on(input.read_request_with_idle(&stopped, &never))
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), Error::Cancelled.to_string());
+
+        // A request whose bytes have arrived is read despite it.
+        let mut input = LentInput::new(
+            RequestReader::new(
+                Bytes(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n"),
+                Options::default(),
+            )
+            .unwrap(),
+        );
+        block_on(input.read_request(&never)).unwrap().unwrap();
+        let (request, _) = block_on(input.read_request_with_idle(&stopped, &never))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.path.as_deref(), Some("/b"));
+    }
+
+    // Waits on every read until cancelled, though input can be taken at once.
+    struct Waiting(&'static [u8]);
+    impl ReadableStream for Waiting {
+        async fn read_into(
+            &mut self,
+            _: &mut [u8],
+            cancellation: &Cancellation,
+        ) -> OperationResult<usize> {
+            cancellation.cancelled().await;
+            Err(base_scheduler::Cancelled.into())
+        }
+        fn try_read_into(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            Bytes(self.0)
+                .try_read_into(buffer)
+                .inspect(|n| self.0 = &self.0[*n..])
+        }
+        async fn close(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stop_during_the_wait_still_reads_a_request_already_in_the_transport() {
+        let idle = Cancellation::new();
+        let never = Cancellation::never();
+        let mut input = LentInput::new(
+            RequestReader::new(
+                Waiting(b"GET /c HTTP/1.1\r\nHost: x\r\n\r\n"),
+                Options::default(),
+            )
+            .unwrap(),
+        );
+        let request = {
+            let mut read = std::pin::pin!(input.read_request_with_idle(&idle, &never));
+            assert!(block_on(poll_once(read.as_mut())).is_none());
+            idle.cancel();
+            block_on(read).unwrap().unwrap().0
+        };
+        assert_eq!(request.path.as_deref(), Some("/c"));
+        block_on(input.close()).unwrap();
     }
 }
