@@ -1,6 +1,6 @@
 # Lingering close
 
-Proposed 2026-12-07. The user decided on 2026-12-07 to fix the reset that can truncate a response when a server closes with client input unread, for every server-initiated HTTP/1 close, as a following change to [graceful shutdown](graceful-shutdown.md), and to give streams a half-close for it, rather than handle each transport separately. The [open questions](#open-questions) are not yet decided.
+Accepted 2026-12-07, not yet implemented. The user decided on 2026-12-07 to fix the reset that can truncate a response when a server closes with client input unread, for every server-initiated HTTP/1 close, as a following change to [graceful shutdown](graceful-shutdown.md), and to give streams a half-close for it, rather than handle each transport separately, then [decided its four questions](#decisions).
 
 ## Requirement
 
@@ -48,12 +48,14 @@ Requests that keep the connection open are unaffected. Each server-initiated clo
 
 The policy belongs to HTTP, and the mechanism to the transport. With `finish` on the stream, the HTTP server lingers the same way over plain TCP and TLS, and over any stream a user provides, while each transport ends its output in its own way. Handling each transport separately would write the same policy twice, in base-http for plain sockets and in base-endpoint's TLS teardown, and give other streams nothing.
 
-## Open questions
+## Decisions
 
-1. **Names.** Recommendation: `shutdown_write` in base-scheduler, after the operating system's operation and its existing `Shutdown::Write`, and `finish` in base-endpoint, as base-http's request writers already end their output with `finish`.
-2. **Limits and their defaults.** nginx lingers up to 30 seconds in all and 5 seconds between reads; Apache up to 2 seconds per read and 30 in all. Recommendation: a linger time of 2 seconds and a byte limit of 64 KiB, as `Options::linger_time` and `Options::linger_limit`, with zero time disabling lingering.
-3. **The client.** A client closing an HTTP/1 connection has normally read the whole response, so it has nothing to lose. Recommendation: no lingering on the client side.
-4. **Releases.** Recommendation: `base-scheduler` 0.6.6 and `base-endpoint` 0.4.2, both additive, then the server change in base-http's unreleased 0.5.0.
+The user decided each question as recommended on 2026-12-07.
+
+1. **Names: `shutdown_write` in base-scheduler and `finish` in base-endpoint.** `shutdown_write` follows the operating system's operation and base-scheduler's `Shutdown::Write`; `finish` follows base-http's request writers, which end their output with `finish`, and covers TLS, where it sends `close_notify` as well. `close_write` at both layers, Ruby's name, was considered: Base's readers and writers are separate objects, so a writer would have both `close` and `close_write`, which sound alike but differ in whether the peer is told and the socket's reader keeps working. Redefining writers' `close` to end output was also considered, and not chosen, since it would change an existing operation every transport and caller relies on.
+2. **Limits: 2 seconds and 64 KiB,** as `Options::linger_time` and `Options::linger_limit`, with a zero linger time disabling lingering. A client that reads `Connection: close` or the end of the stream closes within a round trip, so the limits bound only clients that do not, without holding a connection slot as long as nginx's 30 seconds would. Forcing a stop ends lingering at once.
+3. **No lingering on the client side.** A client closing a connection has normally sent its request and read its response, so a reset loses nothing it needs, and immediate closes keep its pool from holding connections that are ending.
+4. **Releases in order:** `base-scheduler` 0.6.6, then `base-endpoint` 0.4.2, each additive, then the server change in base-http's unreleased 0.5.0, where the new `Options` fields are breaking for code that builds `Options` with a struct literal.
 
 ## Scope
 
