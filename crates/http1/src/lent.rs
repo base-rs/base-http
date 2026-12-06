@@ -563,4 +563,46 @@ mod tests {
             .unwrap();
         assert_eq!(request.path.as_deref(), Some("/b"));
     }
+
+    // Waits on every read until cancelled, though input can be taken at once.
+    struct Waiting(&'static [u8]);
+    impl ReadableStream for Waiting {
+        async fn read_into(
+            &mut self,
+            _: &mut [u8],
+            cancellation: &Cancellation,
+        ) -> OperationResult<usize> {
+            cancellation.cancelled().await;
+            Err(base_scheduler::Cancelled.into())
+        }
+        fn try_read_into(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            Bytes(self.0)
+                .try_read_into(buffer)
+                .inspect(|n| self.0 = &self.0[*n..])
+        }
+        async fn close(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stop_during_the_wait_still_reads_a_request_already_in_the_transport() {
+        let idle = Cancellation::new();
+        let never = Cancellation::never();
+        let mut input = LentInput::new(
+            RequestReader::new(
+                Waiting(b"GET /c HTTP/1.1\r\nHost: x\r\n\r\n"),
+                Options::default(),
+            )
+            .unwrap(),
+        );
+        let request = {
+            let mut read = std::pin::pin!(input.read_request_with_idle(&idle, &never));
+            assert!(block_on(poll_once(read.as_mut())).is_none());
+            idle.cancel();
+            block_on(read).unwrap().unwrap().0
+        };
+        assert_eq!(request.path.as_deref(), Some("/c"));
+        block_on(input.close()).unwrap();
+    }
 }
