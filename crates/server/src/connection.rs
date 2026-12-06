@@ -64,8 +64,8 @@ impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
 pub(crate) struct Progress {
     /// Requests answered.
     pub requests: u64,
-    /// Whether an exchange is in progress, from its request head until its
-    /// response is written and its request body returned.
+    /// Whether an exchange is in progress, from a complete request head until
+    /// its response is written and its request body returned.
     pub exchanging: bool,
 }
 
@@ -104,9 +104,16 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
         // After a normal end, wait for the last request body before retiring input,
         // so work still reading it, such as a forwarded upload, can finish.
         // Cancellation, or any failure, takes the input back from the body at once.
-        if result.is_ok() {
-            let _ = input.returned(signals.io).await;
-        }
+        // A stop forced during that wait cuts the last exchange off.
+        let result = match result {
+            Ok(()) => match input.returned(signals.io).await {
+                Err(base_http1::Error::Cancelled) if signals.io.is_cancelled() => {
+                    Err(Error::Cancelled)
+                }
+                _ => Ok(()),
+            },
+            error => error,
+        };
         // Both cleanups run regardless of the exchange or the other cleanup result.
         let input_closed = input.close().await;
         let output_closed = output.close().await;

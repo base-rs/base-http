@@ -431,3 +431,21 @@ fn a_body_dropped_unread_after_its_response_closes_the_connection() {
     assert_eq!(served.unwrap(), 1);
     assert!(reads.is_empty());
 }
+
+#[test]
+fn forcing_a_stop_while_a_held_body_is_awaited_reports_the_connection_cancelled() {
+    let (served, (), _) = run(Mode::Respond, false, |mut peer, cancellation, gate| {
+        peer.get_mut()
+            .write_all(
+                b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhe",
+            )
+            .unwrap();
+        assert_eq!(response(&mut peer), 200);
+        // The connection now waits for the held body, which the stop's forcing cuts off.
+        assert!(cancellation.cancel_by(None));
+        assert!(cancellation.cancel());
+        gate.release();
+        gate.wait_finished();
+    });
+    assert!(matches!(served, Err(Error::Cancelled)), "{served:?}");
+}

@@ -364,13 +364,13 @@ impl<R: ReadableStream> RequestReader<R> {
         cancellation: &Cancellation,
     ) -> Result<Option<(RequestMetadata, Exchange, Framing, Option<u64>)>, Error> {
         cancellation.check()?;
+        if !self.is_reusable() {
+            return Err(Error::Invalid("request input is not reusable"));
+        }
         // A request already in the transport when a stop arrives is not idle,
         // so take what is there without waiting before giving up.
         if self.available().is_empty() && idle.is_cancelled() && !self.try_fill() {
             return Err(Error::Cancelled);
-        }
-        if !self.is_reusable() {
-            return Err(Error::Invalid("request input is not reusable"));
         }
         // Parse the first input available, which is usually a complete head.
         // A head that is still incomplete is parsed again only once its

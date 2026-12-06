@@ -382,3 +382,48 @@ fn a_stop_finishes_an_https_exchange_in_progress_and_closes_idle_connections_wit
     });
     block_on(scheduler.shutdown());
 }
+
+#[test]
+fn a_request_already_sent_over_tls_when_the_stop_arrives_is_served() {
+    let scheduler = scheduler();
+    block_on(async {
+        let (listener, address) = listener(&scheduler).await;
+        let (sent, sent_receiver) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let mut peer = handshake(address, HttpProtocols::default().alpn_protocols());
+            peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            sent.send(()).unwrap();
+            let mut peer = BufReader::new(peer);
+            let response = head(&mut peer);
+            assert_eq!(response.get("connection"), Some("close"));
+            assert_eq!(body(&mut peer, &response).0, b"https");
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        });
+        let never = Cancellation::never();
+        let (socket, _) = scheduler.socket_accept(&listener, &never).await.unwrap();
+        scheduler.socket_close(listener).await.unwrap();
+        let connection =
+            RustlsAcceptor::new(server_config(HttpProtocols::default().alpn_protocols()))
+                .accept(&scheduler, socket, &never)
+                .await
+                .unwrap();
+        sent_receiver.recv().unwrap();
+        // Loopback delivers a write before it returns; the pause only guards a loaded host.
+        std::thread::sleep(Duration::from_millis(20));
+        // The request is in the transport, unread, when the stop is requested.
+        let cancellation = Cancellation::new();
+        cancellation.cancel_by(None);
+        let served = base_http_server::serve_tls_connection(
+            &scheduler,
+            connection,
+            &Hello,
+            &Options::default(),
+            &cancellation,
+        )
+        .await;
+        assert_eq!(served.unwrap(), 1);
+        peer.join().unwrap();
+    });
+    block_on(scheduler.shutdown());
+}

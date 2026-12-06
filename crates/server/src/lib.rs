@@ -317,8 +317,8 @@ pub struct Statistics {
     /// Transient accept failures which the listener survived, such as a peer
     /// aborting before acceptance or descriptor exhaustion.
     pub accept_errors: u64,
-    /// Connections whose exchange in progress, from its request head until its
-    /// response was written and its request body returned, was cut off when a
+    /// Connections whose exchange in progress, from a complete request head
+    /// until its response was written and its request body returned, was cut off when a
     /// stop was forced, at its deadline or by [`Cancellation::cancel`]. Idle
     /// connections are not counted, and these are not counted as failed. A count
     /// above zero suggests a grace period too short for the work in progress.
@@ -535,7 +535,7 @@ impl<'h, H, Socket> Server<'h, H, Socket> {
     /// A graceful stop, requested with [`Cancellation::cancel_by`], also stops
     /// acceptance and closes the listener, and ends idle connections at once,
     /// but lets each exchange in progress finish, with `Connection: close`,
-    /// including a request whose first bytes have arrived. A handler that never
+    /// including a request already sent. A handler that never
     /// finishes by itself, such as a streamed response, learns of the stop
     /// through its cancellation's [`stop_requested`](Cancellation::stop_requested).
     /// TLS handshakes still in progress are abandoned. This future forces the

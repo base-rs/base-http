@@ -256,6 +256,8 @@ fn a_request_already_sent_when_the_stop_arrives_is_served() {
         let (socket, _) = scheduler.socket_accept(&listener, &never).await.unwrap();
         scheduler.socket_close(listener).await.unwrap();
         sent_receiver.recv().unwrap();
+        // Loopback delivers a write before it returns; the pause only guards a loaded host.
+        std::thread::sleep(Duration::from_millis(20));
         // The request is in the transport, unread, when the stop is requested.
         let cancellation = Cancellation::new();
         cancellation.cancel_by(None);
