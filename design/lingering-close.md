@@ -47,7 +47,12 @@ A connection does not linger:
 
 ### Efficiency
 
-Requests that keep the connection open are unaffected. Each server-initiated close adds a `finish`, a system call over plain TCP, and, when the client closes promptly as clients that read `Connection: close` do, one more read that returns the end of the stream.
+Requests that keep the connection open are unaffected but for bookkeeping. Each server-initiated close adds a `finish`, a system call over plain TCP, a timer for the linger time, and, when the client closes promptly as clients that read `Connection: close` do, one more read that returns the end of the stream.
+
+On hana, the hello benchmark's `base-native` server at 64 connections, with `instructions.sh` against `main` at `0eb07eb`:
+
+- With every request sending `Connection: close`, 8 interleaved rounds: about 5,560 more user instructions per request (+29%), higher in every round, while CPU per request fell 2.1% and throughput rose 47%, both in every round. wrk reported no socket errors from either build, and the cause of the throughput change was not established, so it is not claimed.
+- With persistent connections, 12 interleaved rounds with Hyper's server, unchanged, as a control: about 33 more user instructions per request (+0.53%), higher in every round, while cycles, CPU and throughput moved within noise and the control's instructions did not move. A build of `main` with only the dependency updates accounts for about 2 of them; the rest, about 0.4%, comes from the per-response bookkeeping and the code generation around it.
 
 ## Rationale
 
