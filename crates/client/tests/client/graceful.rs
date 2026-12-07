@@ -227,12 +227,16 @@ fn a_stop_while_a_connection_is_being_established_closes_it() {
                 let (result, ()) = zip(call, stopping).await;
                 // A stop before the request is sent closes the call; one after
                 // finds it in progress, forced at the deadline, since this peer
-                // never responds. Neither panics.
+                // never responds. Neither panics, and either way the connection
+                // leaves the pool, abandoned or retired.
                 let error = result.err().unwrap();
                 assert!(
                     matches!(error, Error::Closed | Error::Cancelled),
                     "{error:?}"
                 );
+                while client.pool_stats().total() != 0 {
+                    yield_now().await;
+                }
             });
             result.unwrap();
         }
@@ -269,4 +273,48 @@ fn closing_the_client_before_the_driver_runs_finishes_accepted_calls() {
     });
     block_on(scheduler.shutdown());
     peer.join().unwrap();
+}
+
+#[cfg(feature = "rustls")]
+#[test]
+fn a_stop_lets_a_tls_response_finish_then_closes_its_connection() {
+    use base_http_fixtures::{ServerFixture, protocol::App};
+    ServerFixture::new()
+        .handler(App::new())
+        .tls()
+        .run(async |context| {
+            let scheduler = context.scheduler();
+            let (client, driver) =
+                Client::new(scheduler, context.endpoint().clone(), Options::default()).unwrap();
+            let lifetime = Cancellation::new();
+            let started = Instant::now();
+            let application = async {
+                let never = Cancellation::never();
+                // The response's trailer waits until the test releases it.
+                let mut response = client
+                    .call(
+                        context.request(Method::GET, "/response-trailer", EmptyBody),
+                        &never,
+                    )
+                    .await
+                    .unwrap();
+                assert!(lifetime.cancel_by(Some(Instant::now() + Duration::from_secs(10))));
+                let refused = client
+                    .call(context.request(Method::GET, "/", EmptyBody), &never)
+                    .await;
+                let error = refused.err().unwrap();
+                assert!(matches!(error, Error::Closed), "{error:?}");
+                // The response in progress finishes after the stop.
+                context.handler().release_response();
+                let body = collect(&mut response.body, &never).await.unwrap();
+                assert_eq!(body.data, b"response trailer");
+                assert!(body.trailers.is_some());
+            };
+            let (result, ()) = zip(driver.run(scheduler, &lifetime), application).await;
+            result.unwrap();
+            // The connection, idle once the response finished, closed at once
+            // rather than when the deadline forced it.
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert_eq!(client.pool_stats().total(), 0);
+        });
 }

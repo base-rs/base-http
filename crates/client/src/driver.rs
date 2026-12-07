@@ -303,19 +303,17 @@ async fn drive<'scope, P: Parent<'scope>>(
     driver.queue.changed.notify(usize::MAX);
     let mut work = pin!(run(driver.queue.clone(), driver.context.clone(), parent));
     // This owner forces its stop at the stop's deadline. The enforcer is
-    // polled once to register, then only once a stop is requested, since its
-    // registration wakes this task when one is; polling it on every wake of
-    // the driver would lock its registration each time.
+    // polled only once a stop is requested: polling it on every wake of the
+    // driver would lock its registration each time. Nothing is missed before
+    // then, because `run` waits on `stop.cancelled()` with every poll's waker,
+    // so a stop, or forcing, wakes this future and polls the enforcer.
     let mut enforcing = Some((driver.context.enforcer)(stop.clone()));
-    let mut registered = false;
     poll_fn(|cx| {
         if let Some(enforce) = &mut enforcing
-            && (!registered || stop.is_cancelled())
+            && stop.is_cancelled()
+            && enforce.as_mut().poll(cx).is_ready()
         {
-            registered = true;
-            if enforce.as_mut().poll(cx).is_ready() {
-                enforcing = None;
-            }
+            enforcing = None;
         }
         work.as_mut().poll(cx)
     })

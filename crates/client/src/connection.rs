@@ -502,19 +502,22 @@ where
     // rather than wait for the call that opened it to notice the stop and
     // cancel its construction. The pool can also close between that check and
     // the commit, in which case the connection enters retirement, as a late
-    // commit does; both end the same way.
-    let build = build.take().unwrap();
+    // commit does. Either way the stop is not a failure of the connection, so
+    // the session ends normally, and `run` reports the client closed to the
+    // waiting call. Construction stays charged until `run` drops the permit.
     let registration = if stop.is_cancelled() {
         None
     } else {
         build
+            .take()
+            .unwrap()
             .commit(owner.connection.clone(), Admission::concurrent(0))
             .ok()
     };
     let Some(registration) = registration else {
         let _ = input.close().await;
         let _ = output.close().await;
-        return Err(Error::Closed);
+        return Ok(());
     };
     owner.registration = Some(registration.clone());
     let state = Arc::new(Http1Connection {
