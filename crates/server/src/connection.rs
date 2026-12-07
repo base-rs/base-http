@@ -146,7 +146,9 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
                 }
             };
             // The linger time bounds ending the output as well as discarding
-            // input, since a client that stops reading can hold either.
+            // input, since a client that stops reading can hold either. A time
+            // the clock cannot represent means no bound but the I/O signal;
+            // `timeout` would instead fail at once and end lingering.
             if clock.now().checked_add(*linger_time).is_some() {
                 let _ = clock.timeout(*linger_time, lingering).await;
             } else {

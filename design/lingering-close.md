@@ -26,7 +26,7 @@ Each layer gains the half-close of the one below it:
 When an HTTP/1 server connection ends and the server, not the client, is closing it:
 
 1. It writes what remains and calls `finish`, so the client reads the whole response and then the end of the stream; over TLS, `close_notify` then the end of the stream.
-2. It reads and discards input until the client ends its input or the linger time passes. The linger time bounds the first step too, since a client that stops reading can hold delivery of the response.
+2. It reads and discards input until the client ends its input or the linger time passes. Over plain TCP the linger time bounds the first step too, since a client that stops reading can hold delivery of the response. Over TLS, the duplex's teardown still waits for `close_notify` to be delivered, as it did before lingering, so a client that has stopped reading holds the connection until the stop is forced; bounding that wait belongs to base-endpoint.
 3. It closes both directions and the socket, as now.
 
 A connection does not linger:
@@ -49,7 +49,7 @@ A connection does not linger:
 
 Requests that keep the connection open are unaffected but for bookkeeping. Each server-initiated close adds a `finish`, a system call over plain TCP, a timer for the linger time, and, when the client closes promptly as clients that read `Connection: close` do, one more read that returns the end of the stream.
 
-On hana, the hello benchmark's `base-native` server at 64 connections, with `instructions.sh` against `main` at `0eb07eb`:
+On hana, the hello benchmark's `base-native` server at 64 connections, with `instructions.sh` against `main` at `0eb07eb`, measured at `6ad323e`, before review replaced the byte limit and the sleep with a timeout around the whole linger, which adds a clock read per close:
 
 - With every request sending `Connection: close`, 8 interleaved rounds: about 5,560 more user instructions per request (+29%), higher in every round, while CPU per request fell 2.1% and throughput rose 47%, both in every round. wrk reported no socket errors from either build, and the cause of the throughput change was not established, so it is not claimed.
 - With persistent connections, 12 interleaved rounds with Hyper's server, unchanged, as a control: about 33 more user instructions per request (+0.53%), higher in every round, while cycles, CPU and throughput moved within noise and the control's instructions did not move. A build of `main` with only the dependency updates accounts for about 2 of them; the rest, about 0.4%, comes from the per-response bookkeeping and the code generation around it.
@@ -67,7 +67,7 @@ The user decided each question as recommended on 2026-12-07.
 1. **Names: `shutdown_write` in base-scheduler and `finish` in base-endpoint.** `shutdown_write` follows the operating system's operation and base-scheduler's `Shutdown::Write`; `finish` follows base-http's request writers, which end their output with `finish`, and covers TLS, where it sends `close_notify` as well. `close_write` at both layers, Ruby's name, was considered: Base's readers and writers are separate objects, so a writer would have both `close` and `close_write`, which sound alike but differ in whether the peer is told and the socket's reader keeps working. Redefining writers' `close` to end output was also considered, and not chosen, since it would change an existing operation every transport and caller relies on.
 2. **Limit: 2 seconds, by time only,** as `Options::linger_time`, with zero disabling lingering and a time too large for the scheduler's clock lingering until the client closes. A client that reads `Connection: close` or the end of the stream closes within a round trip, so the limit bounds only clients that do not, without holding a connection slot as long as nginx's 30 seconds would. Forcing a stop ends lingering at once. First decided as 2 seconds and 64 KiB, with `Options::linger_limit`; review found that a client still uploading a body the handler did not read, the main case RFC 9112 §9.6 describes, fills 64 KiB at once, so the server closed with input unread and the reset returned: a client received 6.98 of 8.39 MiB. The user then chose time as the only bound on 2026-12-07, as Apache and nginx bound lingering; discarding costs CPU but no memory, since input is discarded as it is read.
 3. **No lingering on the client side.** A client closing a connection has normally sent its request and read its response, so a reset loses nothing it needs, and immediate closes keep its pool from holding connections that are ending.
-4. **Releases in order:** `base-scheduler` 0.6.6, then `base-endpoint` 0.4.2, each additive, then the server change in base-http's unreleased 0.5.0, where the new `Options` fields are breaking for code that builds `Options` with a struct literal.
+4. **Releases in order:** `base-scheduler` 0.6.6, then `base-endpoint` 0.4.2, each additive, then the server change in base-http's unreleased 0.5.0, where the new `Options` field is breaking for code that builds `Options` with a struct literal.
 
 ## Scope
 

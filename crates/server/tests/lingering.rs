@@ -100,7 +100,8 @@ fn a_closing_server_delivers_its_whole_response_despite_unread_input() {
 
 #[test]
 fn an_unread_upload_is_discarded_so_the_whole_response_arrives() {
-    const UPLOAD: usize = 4 * 1024 * 1024;
+    // Far more than the response, so most of it remains to discard.
+    const UPLOAD: usize = 32 * 1024 * 1024;
     let (served, _, received) = serve(Options::default(), Cancellation::new(), |address| {
         let mut peer = connect(address);
         peer.get_mut()
@@ -138,12 +139,13 @@ fn lingering_ends_at_the_linger_time() {
         peer.read_exact(&mut body).unwrap();
         // The end of the response arrives at once, before the server closes.
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-        // This peer does not close in time, so the server closes once lingering times out.
-        std::thread::sleep(Duration::from_millis(500));
+        // This peer holds the connection long after the linger time, so the
+        // server closes when lingering times out, not when the peer closes.
+        std::thread::sleep(Duration::from_secs(3));
     });
     assert_eq!(served.unwrap(), 1);
     assert!(elapsed >= Duration::from_millis(100), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
 }
 
 #[test]
@@ -357,9 +359,10 @@ fn a_stop_with_the_next_request_already_sent_delivers_both_responses_whole() {
 #[test]
 fn a_lingering_connection_is_not_counted_as_forced() {
     let scheduler = scheduler();
-    let statistics = block_on(async {
+    let (statistics, elapsed) = block_on(async {
         let (listener, address) = listener(&scheduler).await;
         let cancellation = Cancellation::new();
+        let started = Instant::now();
         let peer = {
             let cancellation = cancellation.clone();
             std::thread::spawn(move || {
@@ -384,10 +387,13 @@ fn a_lingering_connection_is_not_counted_as_forced() {
         .run(&scheduler, &cancellation)
         .await
         .unwrap();
+        let elapsed = started.elapsed();
         peer.join().unwrap();
-        statistics
+        (statistics, elapsed)
     });
     block_on(scheduler.shutdown());
+    // The deadline cut off a connection that was lingering.
+    assert!(elapsed >= Duration::from_millis(100), "{elapsed:?}");
     assert_eq!(statistics.requests, 1);
     assert_eq!(statistics.forced_connections, 0);
     assert_eq!(statistics.failed_connections, 0);

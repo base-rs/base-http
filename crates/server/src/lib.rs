@@ -53,8 +53,10 @@ pub struct Options {
     /// that unread input, such as a request body the handler did not read,
     /// cannot make the transport reset the connection and discard the end of
     /// the last response, as RFC 9112 §9.6 describes. Time is the only bound,
-    /// covering both ending the output and discarding input, so an upload of
-    /// any size is discarded until it ends or the time passes.
+    /// so an upload of any size is discarded until it ends or the time passes.
+    /// Over plain TCP it bounds ending the output too; over TLS, delivering
+    /// `close_notify` to a client that has stopped reading waits, as it did
+    /// before lingering, until the stop is forced.
     ///
     /// A lingering connection still holds its place in `max_connections`, and
     /// a graceful stop lets connections linger too, so a stop without a
@@ -552,9 +554,9 @@ impl<'h, H, Socket> Server<'h, H, Socket> {
     /// spawned ones.
     ///
     /// A graceful stop, requested with [`Cancellation::cancel_by`], also stops
-    /// acceptance and closes the listener, and ends idle connections, which
-    /// linger for their client as any connection the server closes does, for
-    /// up to [`Options::linger_time`], but lets each exchange in progress finish, with `Connection: close`,
+    /// acceptance and closes the listener, and closes idle connections, each
+    /// lingering for its client as any connection the server closes does. It
+    /// lets each exchange in progress finish, with `Connection: close`,
     /// including a request already sent. A handler that never
     /// finishes by itself, such as a streamed response, learns of the stop
     /// through its cancellation's [`stop_requested`](Cancellation::stop_requested).
