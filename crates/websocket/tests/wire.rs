@@ -1,0 +1,614 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! The `wire` codec: every rule of RFC 6455's framing that the decoder enforces,
+//! at every split of its input between chunks, and the encoder's output.
+use base_http::body::Chunk;
+use base_http_websocket::wire::{
+    CloseCode, ClosePayload, ControlKind, Data, Decoder, Encoder, Event, MAX_CONTROL_PAYLOAD,
+    Message, MessageKind, Payload, ProtocolError, Role, apply_mask,
+};
+
+const KEY: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
+
+const FIN: u8 = 0x80;
+const CONTINUATION: u8 = 0x0;
+const TEXT: u8 = 0x1;
+const BINARY: u8 = 0x2;
+const CLOSE: u8 = 0x8;
+const PING: u8 = 0x9;
+const PONG: u8 = 0xa;
+
+// A frame with first byte `first`, masked with `mask` if given.
+fn raw(first: u8, payload: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
+    let mut frame = vec![first];
+    let masked = if mask.is_some() { 0x80 } else { 0 };
+    match payload.len() {
+        length if length < 126 => frame.push(masked | length as u8),
+        length if length <= 0xffff => {
+            frame.push(masked | 126);
+            frame.extend((length as u16).to_be_bytes());
+        }
+        length => {
+            frame.push(masked | 127);
+            frame.extend((length as u64).to_be_bytes());
+        }
+    }
+    let mut payload = payload.to_vec();
+    if let Some(key) = mask {
+        frame.extend(key);
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte ^= key[index % 4];
+        }
+    }
+    frame.extend(payload);
+    frame
+}
+
+// A frame as the peer of `role` sends it: masked by a client, to a server.
+fn sent_to(role: Role, first: u8, payload: &[u8]) -> Vec<u8> {
+    raw(first, payload, (role == Role::Server).then_some(KEY))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Got {
+    Text(String),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(Option<(u16, String)>),
+}
+
+fn close(close: Option<base_http_websocket::wire::CloseFrame<'_>>) -> Got {
+    Got::Close(close.map(|close| (close.code.get(), close.reason.to_owned())))
+}
+
+// Decode `chunks` piece by piece, joining pieces into messages.
+fn by_events(role: Role, chunks: &[Vec<u8>]) -> Result<Vec<Got>, ProtocolError> {
+    let mut decoder = Decoder::new(role);
+    let mut got = Vec::new();
+    let (mut text, mut bytes) = (String::new(), Vec::new());
+    for chunk in chunks {
+        decoder.push(chunk.clone());
+        while let Some(event) = decoder.next_event()? {
+            match event {
+                Event::Data(data) => {
+                    match data.payload {
+                        Payload::Text(piece) => text.push_str(piece),
+                        Payload::Binary(piece) => bytes.extend_from_slice(piece),
+                    }
+                    if data.message_end {
+                        got.push(match data.payload.kind() {
+                            MessageKind::Text => Got::Text(std::mem::take(&mut text)),
+                            MessageKind::Binary => Got::Binary(std::mem::take(&mut bytes)),
+                        });
+                    }
+                }
+                Event::Ping(payload) => got.push(Got::Ping(payload.to_vec())),
+                Event::Pong(payload) => got.push(Got::Pong(payload.to_vec())),
+                Event::Close(frame) => got.push(close(frame)),
+            }
+        }
+        assert!(decoder.needs_input() || decoder.is_closed());
+    }
+    Ok(got)
+}
+
+// Decode `chunks` message by message.
+fn by_messages(role: Role, chunks: &[Vec<u8>]) -> Result<Vec<Got>, ProtocolError> {
+    let mut decoder = Decoder::new(role);
+    let mut got = Vec::new();
+    for chunk in chunks {
+        decoder.push(chunk.clone());
+        while let Some(message) = decoder.next_message()? {
+            got.push(match message {
+                Message::Text(text) => Got::Text(text.to_owned()),
+                Message::Binary(bytes) => Got::Binary(bytes.to_vec()),
+                Message::Ping(payload) => Got::Ping(payload.to_vec()),
+                Message::Pong(payload) => Got::Pong(payload.to_vec()),
+                Message::Close(frame) => close(frame),
+            });
+        }
+    }
+    Ok(got)
+}
+
+fn both(role: Role, chunks: &[Vec<u8>]) -> Result<Vec<Got>, ProtocolError> {
+    let events = by_events(role, chunks);
+    let messages = by_messages(role, chunks);
+    assert_eq!(events, messages, "events and messages disagree");
+    events
+}
+
+// The protocol error decoding `bytes` reports, both ways, whole and a byte at a time.
+fn error(role: Role, bytes: &[u8]) -> ProtocolError {
+    let whole = both(role, &[bytes.to_vec()]).unwrap_err();
+    let split: Vec<Vec<u8>> = bytes.iter().map(|byte| vec![*byte]).collect();
+    assert_eq!(both(role, &split).unwrap_err(), whole);
+    whole
+}
+
+// A stream of every kind of frame, as the peer of `role` sends it, and the
+// messages it holds.
+fn conversation(role: Role) -> (Vec<u8>, Vec<Got>) {
+    let euro = "€".as_bytes();
+    let mut stream = Vec::new();
+    // Text in three fragments, a character split between the first two and a
+    // ping between them.
+    stream.extend(sent_to(role, TEXT, &[b'a', euro[0]]));
+    stream.extend(sent_to(role, FIN | PING, b"are you there"));
+    stream.extend(sent_to(role, CONTINUATION, &[euro[1], euro[2], b'b']));
+    stream.extend(sent_to(role, FIN | CONTINUATION, "ü".as_bytes()));
+    // A binary message needing a 16-bit length.
+    let large: Vec<u8> = (0..300).map(|index| index as u8).collect();
+    stream.extend(sent_to(role, FIN | BINARY, &large));
+    // Empty messages and controls.
+    stream.extend(sent_to(role, FIN | TEXT, b""));
+    stream.extend(sent_to(role, FIN | BINARY, b""));
+    stream.extend(sent_to(role, FIN | PONG, b""));
+    stream.extend(sent_to(role, FIN | PING, b""));
+    stream.extend(sent_to(role, FIN | TEXT, "😀 ok".as_bytes()));
+    stream.extend(sent_to(role, FIN | CLOSE, b"\x03\xe8bye"));
+    // Ignored after the close.
+    stream.extend(sent_to(role, FIN | TEXT, b"late"));
+    let expected = vec![
+        Got::Ping(b"are you there".to_vec()),
+        Got::Text("a€bü".to_owned()),
+        Got::Binary(large),
+        Got::Text(String::new()),
+        Got::Binary(Vec::new()),
+        Got::Pong(Vec::new()),
+        Got::Ping(Vec::new()),
+        Got::Text("😀 ok".to_owned()),
+        Got::Close(Some((1000, "bye".to_owned()))),
+    ];
+    (stream, expected)
+}
+
+#[test]
+fn every_split_of_the_input_decodes_the_same() {
+    for role in [Role::Server, Role::Client] {
+        let (stream, expected) = conversation(role);
+        assert_eq!(both(role, std::slice::from_ref(&stream)).unwrap(), expected);
+        for split in 0..=stream.len() {
+            let chunks = [stream[..split].to_vec(), stream[split..].to_vec()];
+            assert_eq!(both(role, &chunks).unwrap(), expected, "split at {split}");
+        }
+        let bytes: Vec<Vec<u8>> = stream.iter().map(|byte| vec![*byte]).collect();
+        assert_eq!(both(role, &bytes).unwrap(), expected);
+        // Uneven chunk sizes.
+        let mut chunks = Vec::new();
+        let (mut start, mut size) = (0, 1);
+        while start < stream.len() {
+            let end = (start + size).min(stream.len());
+            chunks.push(stream[start..end].to_vec());
+            start = end;
+            size = size * 7 % 23 + 1;
+        }
+        assert_eq!(both(role, &chunks).unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_header_with_a_64_bit_length_decodes_at_every_split() {
+    let payload = vec![7; 0x1_0001];
+    let frame = raw(FIN | BINARY, &payload, Some(KEY));
+    assert_eq!(&frame[1..10], &[0xff, 0, 0, 0, 0, 0, 1, 0, 1]);
+    for split in 0..=14 {
+        let chunks = [frame[..split].to_vec(), frame[split..].to_vec()];
+        assert_eq!(
+            both(Role::Server, &chunks).unwrap(),
+            [Got::Binary(payload.clone())]
+        );
+    }
+}
+
+#[test]
+fn a_message_within_one_chunk_is_borrowed_from_it() {
+    let mut decoder = Decoder::new(Role::Server);
+    let chunk = raw(FIN | BINARY, b"hello", Some(KEY));
+    let range = chunk.as_ptr_range();
+    decoder.push(chunk);
+    let Some(Message::Binary(bytes)) = decoder.next_message().unwrap() else {
+        panic!("a binary message");
+    };
+    assert_eq!(bytes, b"hello");
+    assert!(range.contains(&bytes.as_ptr()));
+}
+
+#[test]
+fn text_is_checked_as_each_piece_arrives() {
+    // Invalid text in a first fragment fails before the message ends.
+    let mut decoder = Decoder::new(Role::Client);
+    decoder.push(raw(TEXT, b"ok\xff", None));
+    let failure = decoder.next_event().unwrap_err();
+    assert_eq!(failure.code(), CloseCode::INVALID_DATA);
+    // And every call after reports it again, ignoring further input.
+    assert_eq!(decoder.next_event().unwrap_err(), failure);
+    assert_eq!(decoder.next_message().unwrap_err(), failure);
+    decoder.push(raw(FIN | CONTINUATION, b"!", None));
+    assert_eq!(decoder.next_event().unwrap_err(), failure);
+    // A character no continuation can complete fails at once, mid-frame.
+    let mut decoder = Decoder::new(Role::Client);
+    let frame = raw(FIN | TEXT, b"a\xe0\x80bcd", None);
+    decoder.push(frame[..5].to_vec());
+    assert_eq!(
+        decoder.next_event().unwrap_err().code(),
+        CloseCode::INVALID_DATA
+    );
+}
+
+#[test]
+fn text_ending_within_a_character_fails() {
+    for role in [Role::Server, Role::Client] {
+        // The message ends within a character.
+        let code = error(role, &sent_to(role, FIN | TEXT, b"a\xe2\x82")).code();
+        assert_eq!(code, CloseCode::INVALID_DATA);
+        // The last fragment ends within the character the first began.
+        let mut bytes = sent_to(role, TEXT, b"\xe2");
+        bytes.extend(sent_to(role, FIN | CONTINUATION, b"\x82"));
+        assert_eq!(error(role, &bytes).code(), CloseCode::INVALID_DATA);
+        // A character begun validly that does not continue validly.
+        let mut bytes = sent_to(role, TEXT, b"\xf0");
+        bytes.extend(sent_to(role, FIN | CONTINUATION, b"\x80\x80\x80"));
+        assert_eq!(error(role, &bytes).code(), CloseCode::INVALID_DATA);
+        let mut bytes = sent_to(role, TEXT, b"\xf0");
+        bytes.extend(sent_to(role, FIN | CONTINUATION, b"\x80"));
+        assert_eq!(error(role, &bytes).code(), CloseCode::INVALID_DATA);
+    }
+}
+
+#[test]
+fn a_character_can_span_three_frames() {
+    let mut bytes = raw(TEXT, b"a\xe2", None);
+    bytes.extend(raw(CONTINUATION, b"\x82", None));
+    bytes.extend(raw(CONTINUATION, b"", None));
+    bytes.extend(raw(FIN | CONTINUATION, b"\xac", None));
+    assert_eq!(
+        both(Role::Client, &[bytes]).unwrap(),
+        [Got::Text("a€".to_owned())]
+    );
+}
+
+#[test]
+fn frames_breaking_the_rules_fail_with_1002() {
+    let protocol = |role: Role, bytes: &[u8]| {
+        assert_eq!(
+            error(role, bytes).code(),
+            CloseCode::PROTOCOL_ERROR,
+            "{bytes:?}"
+        );
+    };
+    // Reserved bits without an extension.
+    for bits in [0x40, 0x20, 0x10] {
+        protocol(Role::Client, &raw(FIN | bits | TEXT, b"a", None));
+    }
+    // Reserved opcodes.
+    for opcode in (3..=7).chain(0xb..=0xf) {
+        protocol(Role::Client, &raw(FIN | opcode, b"", None));
+    }
+    // Control frames fragmented or too long.
+    protocol(Role::Client, &raw(PING, b"", None));
+    protocol(Role::Client, &raw(FIN | PONG, &[0; 126], None));
+    // A 64-bit length with its top bit set.
+    protocol(
+        Role::Client,
+        &[FIN | BINARY, 127, 0x80, 0, 0, 0, 0, 0, 0, 1],
+    );
+    // Masking the wrong way for the receiver.
+    protocol(Role::Server, &raw(FIN | TEXT, b"a", None));
+    protocol(Role::Client, &raw(FIN | TEXT, b"a", Some(KEY)));
+    // A continuation with no message, and a message within another.
+    protocol(Role::Client, &raw(FIN | CONTINUATION, b"a", None));
+    let mut bytes = raw(TEXT, b"a", None);
+    bytes.extend(raw(FIN | BINARY, b"b", None));
+    protocol(Role::Client, &bytes);
+    // A close payload of one byte, or with a code not allowed on the wire.
+    protocol(Role::Client, &raw(FIN | CLOSE, b"\x03", None));
+    for code in [0u16, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000, 65535] {
+        protocol(Role::Client, &raw(FIN | CLOSE, &code.to_be_bytes(), None));
+    }
+}
+
+#[test]
+fn close_frames_carry_any_code_allowed_on_the_wire() {
+    for code in [1000u16, 1003, 1007, 1011, 1012, 1013, 1014, 3000, 4999] {
+        let got = both(Role::Client, &[raw(FIN | CLOSE, &code.to_be_bytes(), None)]);
+        assert_eq!(got.unwrap(), [Got::Close(Some((code, String::new())))]);
+    }
+    let got = both(Role::Client, &[raw(FIN | CLOSE, b"", None)]);
+    assert_eq!(got.unwrap(), [Got::Close(None)]);
+    // Split between chunks too.
+    let got = both(Role::Client, &[vec![FIN | CLOSE], vec![0]]);
+    assert_eq!(got.unwrap(), [Got::Close(None)]);
+    // A reason that is not UTF-8 fails with 1007.
+    let code = error(Role::Client, &raw(FIN | CLOSE, b"\x03\xe8\xff", None)).code();
+    assert_eq!(code, CloseCode::INVALID_DATA);
+}
+
+#[test]
+fn nothing_is_read_after_the_close_frame() {
+    let mut decoder = Decoder::new(Role::Client);
+    let mut bytes = raw(FIN | CLOSE, b"", None);
+    bytes.extend(raw(FIN | TEXT, b"late", None));
+    decoder.push(bytes);
+    assert_eq!(decoder.next_event().unwrap(), Some(Event::Close(None)));
+    assert!(decoder.is_closed());
+    assert_eq!(decoder.next_event().unwrap(), None);
+    assert_eq!(decoder.next_message().unwrap(), None);
+    // Input after the close is ignored, though the last was not read.
+    decoder.push(raw(FIN | TEXT, b"later", None));
+    assert_eq!(decoder.next_event().unwrap(), None);
+}
+
+#[test]
+#[should_panic(expected = "the decoder still holds input to read")]
+fn pushing_before_reading_the_last_chunk_panics() {
+    let mut decoder = Decoder::new(Role::Client);
+    let mut bytes = raw(FIN | TEXT, b"one", None);
+    bytes.extend(raw(FIN | TEXT, b"two", None));
+    decoder.push(bytes);
+    assert!(decoder.next_event().unwrap().is_some());
+    assert!(!decoder.needs_input());
+    decoder.push(raw(FIN | TEXT, b"three", None));
+}
+
+#[test]
+fn messages_over_the_limit_fail_with_1009() {
+    let decoder = || Decoder::new(Role::Client).with_message_limit(10);
+    // One frame announcing more than the limit fails at its header.
+    let mut one = decoder();
+    assert_eq!(one.message_limit(), 10);
+    one.push(raw(FIN | BINARY, &[0; 11], None)[..2].to_vec());
+    let failure = one.next_message().unwrap_err();
+    assert_eq!(failure.code(), CloseCode::MESSAGE_TOO_BIG);
+    assert_eq!(one.next_message().unwrap_err(), failure);
+    // So do fragments that together exceed it.
+    let mut fragments = decoder();
+    fragments.push(raw(BINARY, &[0; 6], None));
+    assert_eq!(fragments.next_message().unwrap(), None);
+    fragments.push(raw(FIN | CONTINUATION, &[0; 5], None)[..2].to_vec());
+    assert_eq!(
+        fragments.next_message().unwrap_err().code(),
+        CloseCode::MESSAGE_TOO_BIG
+    );
+    // A message at the limit is accepted, and pieces are not limited.
+    let mut exact = decoder();
+    exact.push(raw(FIN | TEXT, &[b'a'; 10], None));
+    assert_eq!(
+        exact.next_message().unwrap(),
+        Some(Message::Text("aaaaaaaaaa"))
+    );
+    let mut pieces = decoder();
+    pieces.push(raw(FIN | BINARY, &[0; 11], None));
+    assert!(pieces.next_event().unwrap().is_some());
+    // A frame begun as pieces is limited when assembled.
+    let mut mixed = decoder();
+    let frame = raw(FIN | BINARY, &[0; 13], None);
+    mixed.push(frame[..4].to_vec());
+    assert!(mixed.next_event().unwrap().is_some());
+    mixed.push(frame[4..].to_vec());
+    assert_eq!(
+        mixed.next_message().unwrap_err().code(),
+        CloseCode::MESSAGE_TOO_BIG
+    );
+}
+
+#[test]
+fn assembled_messages_reuse_their_buffer() {
+    let mut decoder = Decoder::new(Role::Client);
+    for round in 0..3 {
+        let text = format!("round {round}");
+        let (first, second) = text.as_bytes().split_at(3);
+        let mut bytes = raw(TEXT, first, None);
+        bytes.extend(raw(FIN | CONTINUATION, second, None));
+        bytes.extend(raw(BINARY, &[round; 3], None));
+        bytes.extend(raw(FIN | CONTINUATION, &[round; 2], None));
+        decoder.push(bytes);
+        assert_eq!(decoder.next_message().unwrap(), Some(Message::Text(&text)));
+        assert_eq!(
+            decoder.next_message().unwrap(),
+            Some(Message::Binary(&[round; 5]))
+        );
+        assert_eq!(decoder.next_message().unwrap(), None);
+    }
+}
+
+#[test]
+fn the_rest_of_a_message_begun_as_pieces_is_assembled() {
+    let mut decoder = Decoder::new(Role::Client);
+    let mut bytes = raw(TEXT, b"one ", None);
+    bytes.extend(raw(FIN | CONTINUATION, b"two", None));
+    decoder.push(bytes);
+    let Some(Event::Data(Data { payload, .. })) = decoder.next_event().unwrap() else {
+        panic!("a piece");
+    };
+    assert_eq!(payload, Payload::Text("one "));
+    assert_eq!(payload.as_bytes(), b"one ");
+    assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("two")));
+}
+
+#[test]
+fn the_decoder_describes_itself() {
+    let decoder = Decoder::new(Role::Server);
+    assert_eq!(decoder.role(), Role::Server);
+    assert_eq!(
+        format!("{decoder:?}"),
+        "Decoder { role: Server, message_limit: 16777216, closed: false, failed: None, .. }"
+    );
+}
+
+#[test]
+fn masking_matches_its_definition_at_every_offset() {
+    for length in 0..40 {
+        for offset in 0..8 {
+            let data: Vec<u8> = (0..length).map(|index| index as u8).collect();
+            let mut masked = data.clone();
+            apply_mask(&mut masked, KEY, offset);
+            for (index, byte) in masked.iter().enumerate() {
+                assert_eq!(*byte, data[index] ^ KEY[(offset + index) % 4]);
+            }
+        }
+    }
+}
+
+#[test]
+fn headers_use_the_shortest_length() {
+    let mut server = Encoder::new(Role::Server);
+    assert_eq!(server.role(), Role::Server);
+    for (length, expected) in [
+        (0, vec![0x82, 0]),
+        (125, vec![0x82, 125]),
+        (126, vec![0x82, 126, 0, 126]),
+        (0xffff, vec![0x82, 126, 0xff, 0xff]),
+        (0x1_0000, vec![0x82, 127, 0, 0, 0, 0, 0, 1, 0, 0]),
+    ] {
+        let header = server.data(MessageKind::Binary, true, length, None);
+        assert_eq!(header.as_ref(), expected);
+    }
+    let mut client = Encoder::new(Role::Client);
+    let header = client.data(MessageKind::Text, true, 3, Some(KEY));
+    assert_eq!(header.as_ref(), [0x81, 0x83, 0x37, 0xfa, 0x21, 0x3d]);
+    assert_eq!(header.into_vec(), header.as_ref());
+    assert_eq!(
+        format!("{header:?}"),
+        "FrameHeader([129, 131, 55, 250, 33, 61])"
+    );
+}
+
+#[test]
+fn fragments_continue_their_message() {
+    let mut encoder = Encoder::new(Role::Server);
+    let first = encoder.data(MessageKind::Text, false, 1, None);
+    assert!(encoder.is_in_message());
+    // Control frames may come between fragments.
+    let ping = encoder.control(ControlKind::Ping, 0, None);
+    let middle = encoder.data(MessageKind::Text, false, 1, None);
+    let last = encoder.data(MessageKind::Text, true, 1, None);
+    assert!(!encoder.is_in_message());
+    assert_eq!(first.as_ref()[0], TEXT);
+    assert_eq!(ping.as_ref()[0], FIN | PING);
+    assert_eq!(middle.as_ref()[0], CONTINUATION);
+    assert_eq!(last.as_ref()[0], FIN | CONTINUATION);
+    let close = encoder.control(ControlKind::Close, 2, None);
+    let pong = encoder.control(ControlKind::Pong, MAX_CONTROL_PAYLOAD, None);
+    assert_eq!(close.as_ref(), [FIN | CLOSE, 2]);
+    assert_eq!(pong.as_ref(), [FIN | PONG, 125]);
+}
+
+#[test]
+fn what_a_client_encodes_a_server_decodes() {
+    let mut encoder = Encoder::new(Role::Client);
+    let mut stream = Vec::new();
+    let mut frame = |header: base_http_websocket::wire::FrameHeader, payload: &[u8], key| {
+        stream.extend_from_slice(header.as_ref());
+        let mut payload = payload.to_vec();
+        apply_mask(&mut payload, key, 0);
+        stream.extend(payload);
+    };
+    let keys = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]];
+    frame(
+        encoder.data(MessageKind::Binary, false, 2, Some(keys[0])),
+        b"ab",
+        keys[0],
+    );
+    let mut close = ClosePayload::new(CloseCode::GOING_AWAY, "shutting down");
+    let length = close.as_ref().len();
+    frame(
+        encoder.data(MessageKind::Binary, true, 1, Some(keys[1])),
+        b"c",
+        keys[1],
+    );
+    // A close payload is masked in place.
+    let header = encoder.control(ControlKind::Close, length, Some(keys[2]));
+    stream.extend_from_slice(header.as_ref());
+    apply_mask(close.as_mut(), keys[2], 0);
+    stream.extend(close.into_vec());
+    assert_eq!(
+        both(Role::Server, &[stream]).unwrap(),
+        [
+            Got::Binary(b"abc".to_vec()),
+            Got::Close(Some((1001, "shutting down".to_owned())))
+        ]
+    );
+}
+
+#[test]
+#[should_panic(expected = "a message of the other kind is unfinished")]
+fn a_message_cannot_begin_within_another() {
+    let mut encoder = Encoder::new(Role::Server);
+    encoder.data(MessageKind::Text, false, 1, None);
+    encoder.data(MessageKind::Binary, true, 1, None);
+}
+
+#[test]
+#[should_panic(expected = "a control frame's payload is at most 125 bytes")]
+fn a_control_frame_cannot_be_long() {
+    Encoder::new(Role::Server).control(ControlKind::Ping, 126, None);
+}
+
+#[test]
+#[should_panic(expected = "a client masks every frame and a server none")]
+fn a_server_does_not_mask() {
+    Encoder::new(Role::Server).control(ControlKind::Ping, 0, Some(KEY));
+}
+
+#[test]
+#[should_panic(expected = "a client masks every frame and a server none")]
+fn a_client_masks() {
+    Encoder::new(Role::Client).data(MessageKind::Text, true, 0, None);
+}
+
+#[test]
+fn close_payloads_cut_long_reasons_at_a_character() {
+    let payload = ClosePayload::new(CloseCode::NORMAL, "bye");
+    assert_eq!(payload.as_ref(), b"\x03\xe8bye");
+    assert_eq!(
+        format!("{payload:?}"),
+        "ClosePayload([3, 232, 98, 121, 101])"
+    );
+    let reason = format!("{}€", "a".repeat(122));
+    let payload = ClosePayload::new(CloseCode::new(4000), &reason);
+    assert_eq!(payload.as_ref().len(), 2 + 122);
+    assert_eq!(ClosePayload::MAX_REASON, 123);
+}
+
+#[test]
+#[should_panic(expected = "close code 1005 cannot be sent")]
+fn a_close_code_reserved_for_no_code_cannot_be_sent() {
+    ClosePayload::new(CloseCode::new(1005), "");
+}
+
+#[test]
+fn close_codes_and_errors_describe_themselves() {
+    assert_eq!(
+        format!("{:?}", CloseCode::MESSAGE_TOO_BIG),
+        "CloseCode(1009)"
+    );
+    let codes = [
+        CloseCode::NORMAL,
+        CloseCode::GOING_AWAY,
+        CloseCode::PROTOCOL_ERROR,
+        CloseCode::UNSUPPORTED_DATA,
+        CloseCode::INVALID_DATA,
+        CloseCode::POLICY_VIOLATION,
+        CloseCode::MESSAGE_TOO_BIG,
+        CloseCode::MANDATORY_EXTENSION,
+        CloseCode::INTERNAL_ERROR,
+        CloseCode::SERVICE_RESTART,
+        CloseCode::TRY_AGAIN_LATER,
+        CloseCode::BAD_GATEWAY,
+    ];
+    assert!(codes.iter().all(|code| code.is_valid()));
+    let failure = error(Role::Client, &raw(FIN | CONTINUATION, b"", None));
+    assert_eq!(
+        failure.reason(),
+        "continuation without a message in progress"
+    );
+    assert_eq!(
+        failure.to_string(),
+        "continuation without a message in progress (1002)"
+    );
+    let source: &dyn std::error::Error = &failure;
+    assert!(source.source().is_none());
+}
