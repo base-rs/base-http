@@ -40,7 +40,8 @@ struct State<'scope> {
     pending: usize,
     closed: bool,
     abandoned: bool,
-    /// The driver's lifetime ended, so dropping it afterwards cancels rather than closes.
+    /// The driver saw its lifetime end or a stop, so a call that notices its
+    /// drop afterwards reports the stop's outcome rather than abandonment.
     ended: bool,
 }
 pub(crate) struct Queue<'scope> {
@@ -73,18 +74,16 @@ impl<'scope> Queue<'scope> {
         self.changed.notify(usize::MAX);
         Ok(())
     }
-    /// Whether the driver was dropped before its lifetime ended, abandoning
-    /// its work. A driver whose run returns after its lifetime ends is dropped
-    /// too, and its waiting calls were cancelled rather than closed.
+    /// Whether the driver was dropped before its lifetime ended or a stop was
+    /// requested, abandoning its work. A driver whose run returns after either
+    /// is dropped too; its waiting calls report the client closed after a stop
+    /// and cancelled after forcing, as they would have while it ran.
     pub(crate) fn is_abandoned(&self) -> bool {
         let state = lock(&self.state);
         state.abandoned && !state.ended
     }
     fn end(&self) {
         lock(&self.state).ended = true;
-    }
-    fn is_closed(&self) -> bool {
-        lock(&self.state).closed
     }
     pub fn begin_close(&self) {
         lock(&self.state).closed = true;
@@ -163,7 +162,9 @@ impl<'scope> Context<'scope> {
     }
 
     /// Wait for the driver's signals, as a call made before it runs must before
-    /// it can acquire a connection. A client closed first reports it.
+    /// it can acquire a connection. A driver dropped without running reports
+    /// the client closed; a client closed with [`begin_close`](crate::Client::begin_close)
+    /// still finishes the calls it accepted, so they keep waiting.
     pub(crate) async fn published_lifetime(
         &self,
         queue: &Queue<'scope>,
@@ -175,7 +176,7 @@ impl<'scope> Context<'scope> {
             if let Some(lifetime) = self.lifetime.get() {
                 return Ok(lifetime);
             }
-            if queue.is_closed() {
+            if queue.is_abandoned() {
                 return Err(Error::Closed);
             }
             checked(
@@ -267,7 +268,11 @@ impl<'scope> Driver<'scope> {
     /// call in progress, including a response body still being read, finishes.
     /// This future forces the rest at the stop's deadline, after which they
     /// report [`Error::Cancelled`], and returns once every connection has
-    /// retired. [`Cancellation::cancel`] still stops at once.
+    /// retired. [`Cancellation::cancel`] still stops at once. A stop without a
+    /// deadline waits for every call in progress, so force it with `cancel` if
+    /// it must end. A call's own cancellation should not be a child of this
+    /// one, since such a child follows the stop and ends the call at once;
+    /// make it independent, or a [deferred child](Cancellation::deferred_child).
     pub fn run<P: Parent<'scope>>(
         self,
         parent: P,
@@ -297,13 +302,20 @@ async fn drive<'scope, P: Parent<'scope>>(
     // Calls waiting for the driver can now acquire connections.
     driver.queue.changed.notify(usize::MAX);
     let mut work = pin!(run(driver.queue.clone(), driver.context.clone(), parent));
-    // This owner forces its stop at the stop's deadline.
-    let mut enforcing = Some((driver.context.enforcer)(stop));
+    // This owner forces its stop at the stop's deadline. The enforcer is
+    // polled once to register, then only once a stop is requested, since its
+    // registration wakes this task when one is; polling it on every wake of
+    // the driver would lock its registration each time.
+    let mut enforcing = Some((driver.context.enforcer)(stop.clone()));
+    let mut registered = false;
     poll_fn(|cx| {
         if let Some(enforce) = &mut enforcing
-            && enforce.as_mut().poll(cx).is_ready()
+            && (!registered || stop.is_cancelled())
         {
-            enforcing = None;
+            registered = true;
+            if enforce.as_mut().poll(cx).is_ready() {
+                enforcing = None;
+            }
         }
         work.as_mut().poll(cx)
     })
@@ -455,7 +467,8 @@ async fn run<'scope, P: Parent<'scope>>(
         let finished = poll_fn(|cx| {
             if !stopping && cancellation.as_mut().poll(cx).is_ready() {
                 stopping = true;
-                // A driver dropped from now on reports waiting calls cancelled.
+                // A driver dropped from now on is not abandonment: waiting calls
+                // report the stop, or its forcing, instead.
                 queue.end();
                 queue.begin_close();
                 context.pool.begin_close();

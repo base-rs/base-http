@@ -484,7 +484,7 @@ async fn session<'scope, R, W>(
     build: &mut Option<MultiplexBuildPermit<Connection<'scope>>>,
     ready: &mut Option<oneshot::Sender<Result<(), Error>>>,
     cancellation: &Cancellation,
-    lifetime: &Cancellation,
+    stop: &Cancellation,
     queue: Weak<Queue<'scope>>,
 ) -> Result<(), Error>
 where
@@ -497,15 +497,25 @@ where
         return Err(Error::Cancelled);
     }
     // Install the selected connection before publication; no admitted caller
-    // can see a connection without its codec storage.
-    // The pool closes only once the driver's cancellation, which construction
-    // inherits from its waiting request, has been cancelled, and that was
-    // checked above with no wait since, so the pool is still open.
-    let registration = build
-        .take()
-        .unwrap()
-        .commit(owner.connection.clone(), Admission::concurrent(0))
-        .expect("the pool closes only after construction is cancelled");
+    // can see a connection without its codec storage. A stop closes the pool,
+    // so a connection established after it can never be used: abandon it,
+    // rather than wait for the call that opened it to notice the stop and
+    // cancel its construction. The pool can also close between that check and
+    // the commit, in which case the connection enters retirement, as a late
+    // commit does; both end the same way.
+    let build = build.take().unwrap();
+    let registration = if stop.is_cancelled() {
+        None
+    } else {
+        build
+            .commit(owner.connection.clone(), Admission::concurrent(0))
+            .ok()
+    };
+    let Some(registration) = registration else {
+        let _ = input.close().await;
+        let _ = output.close().await;
+        return Err(Error::Closed);
+    };
     owner.registration = Some(registration.clone());
     let state = Arc::new(Http1Connection {
         codecs: Mutex::new(Codecs {
@@ -526,7 +536,7 @@ where
     let _ = ready.send(Ok(()));
     // Requests acquire the retained state directly on their calling tasks;
     // the session only keeps the connection until it is stopped.
-    owner.connection.stopped(lifetime).await;
+    owner.connection.stopped(stop).await;
     state.registration.retire();
     state.close().await
 }

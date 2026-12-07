@@ -204,3 +204,69 @@ fn a_call_cancelled_while_waiting_for_the_driver_reports_cancellation() {
     });
     block_on(scheduler.shutdown());
 }
+
+#[test]
+fn a_stop_while_a_connection_is_being_established_closes_it() {
+    // The peer's backlog completes connections that it never accepts.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    // The stop lands at several points of establishment.
+    for yields in 0..4 {
+        for pause in [0, 20] {
+            let lifetime = Cancellation::new();
+            let result = drive_client(address, &lifetime, async |client| {
+                let never = Cancellation::never();
+                let call = client.call(Request::new(Method::GET, "/", EmptyBody), &never);
+                let stopping = async {
+                    for _ in 0..yields {
+                        yield_now().await;
+                    }
+                    thread::sleep(Duration::from_millis(pause));
+                    assert!(lifetime.cancel_by(Some(Instant::now() + Duration::from_millis(100))));
+                };
+                let (result, ()) = zip(call, stopping).await;
+                // A stop before the request is sent closes the call; one after
+                // finds it in progress, forced at the deadline, since this peer
+                // never responds. Neither panics.
+                let error = result.err().unwrap();
+                assert!(
+                    matches!(error, Error::Closed | Error::Cancelled),
+                    "{error:?}"
+                );
+            });
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn closing_the_client_before_the_driver_runs_finishes_accepted_calls() {
+    let (address, peer) = peer(respond_once);
+    let scheduler = NativeScheduler::new().unwrap();
+    let lifetime = Cancellation::new();
+    block_on(async {
+        let (client, driver) =
+            Client::new(&scheduler, Endpoint::new(address), Options::default()).unwrap();
+        let application = async {
+            let never = Cancellation::never();
+            let call = client.call(Request::new(Method::GET, "/", EmptyBody), &never);
+            // The call is accepted before the client closes.
+            let closing = async {
+                client.begin_close();
+            };
+            let (response, ()) = zip(call, closing).await;
+            assert!(response.unwrap().body.is_empty());
+        };
+        // The driver starts only after the client has closed.
+        let driving = async {
+            for _ in 0..3 {
+                yield_now().await;
+            }
+            driver.run(&scheduler, &lifetime).await
+        };
+        let ((), result) = zip(application, driving).await;
+        result.unwrap();
+    });
+    block_on(scheduler.shutdown());
+    peer.join().unwrap();
+}
