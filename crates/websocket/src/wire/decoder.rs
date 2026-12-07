@@ -27,8 +27,8 @@ pub enum Event<'a> {
 }
 
 /// A piece of a message's data: what a received chunk held of one frame, or,
-/// first after reading messages, what [`Decoder::next_message`] had assembled
-/// of an unfinished one. A piece can be empty, as for an empty frame or one
+/// when called after [`Decoder::next_message`] left a message unfinished, what
+/// it had assembled. A piece can be empty, as for an empty frame or one
 /// that ends within a character, so that the ends of frames and messages are
 /// reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -627,6 +627,8 @@ impl Decoder {
     pub fn next_event(&mut self) -> Result<Option<Event<'_>>, ProtocolError> {
         // Only after `next_message` is there a buffer to reclaim or hand out.
         if (self.delivered || self.assembling.is_some()) && self.hand_over() {
+            // `hand_over` is true only while a message is unfinished, so
+            // `None` cannot occur.
             let payload = match self.assembling.take() {
                 Some(MessageKind::Text) => Payload::Text(&self.text),
                 _ => Payload::Binary(&self.bytes),
