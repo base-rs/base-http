@@ -14,8 +14,8 @@
 //!   in place, checks text as UTF-8 as it arrives, and enforces RFC 6455's rules
 //!   and a message limit, failing with the close code each violation calls for.
 //! - An [`Encoder`] writes frame headers, as [`FrameHeader`] values that are
-//!   body data without allocating, and [`apply_mask`] masks a client's payload
-//!   in place.
+//!   body data without allocating. [`apply_mask`] masks a client's payload in
+//!   place, and [`mask_into`] copies a borrowed one once while masking it.
 //!
 //! Neither allocates per frame: the decoder's only allocation is the buffer in
 //! which it assembles messages, which it reuses.
@@ -32,7 +32,7 @@ pub use close::{CloseCode, CloseFrame, ClosePayload};
 pub use decoder::{Data, Decoder, Event, Message, Payload};
 pub use encoder::{Encoder, FrameHeader};
 pub use error::ProtocolError;
-pub use mask::apply_mask;
+pub use mask::{apply_mask, mask_into};
 
 /// Which end of a connection this is. It decides masking: a client masks every
 /// frame it sends and a server none, and each rejects frames masked the other

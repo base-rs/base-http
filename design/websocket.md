@@ -62,7 +62,7 @@ Rust prior art was compared briefly:
 - No existing crate gains a dependency or a feature. An application that does not depend on these crates builds exactly as before, so HTTP/1-only builds of `base-http`, `base-http1`, `base-http-protocol`, `base-http-server` and `base-http-client` pull in nothing new.
 - The `wire` module performs no I/O and uses no scheduler, body trait or random source: received data enters it as owned `Vec<u8>`, which every body in the workspace produces, and mask keys come from the caller. It uses `base-http` only for `Chunk`, which its frame headers implement, so a header is body data without a wrapper.
 - `base-http-websocket` takes its random source from `getrandom`, for mask keys and client keys only, and implements its base64 of 16 and 20 bytes directly rather than through a dependency.
-- Both crates forbid `unsafe` code, as `base-http` and `base-http-client` do.
+- The crate forbids `unsafe` code, as `base-http` and `base-http-client` do.
 - The load balancer's [WebSocket layer](middleware.md#load-balancer-layers) uses the `wire` module's handshake computations, so the SHA-1 and key rules exist once.
 
 ### Rationale
@@ -73,7 +73,7 @@ The layering is protocol-websocket's and async-websocket's: the codec frames byt
 
 ### Scope
 
-The manifests of the two new crates and of the existing crates.
+The manifest of the new crate and those of the existing crates.
 
 ### Validation
 
@@ -88,7 +88,7 @@ The decoder is a push parser: the caller gives it each received chunk, owned, an
 - **Headers.** A frame header, 2 to 14 bytes, split across chunks is accumulated in a fixed array inside the decoder, without allocating.
 - **Payload.** Payload is unmasked in place within the received chunk, using 8-byte words in safe code, and the mask's position carries across chunk boundaries. A data piece is the payload available in the current chunk, borrowed from it, so a frame larger than any buffer streams through without being held whole. A control frame's payload, at most 125 bytes, is copied into a fixed array when it spans chunks.
 - **Validation.** The decoder fails the connection, with the close code RFC 6455 assigns, on: a reserved bit set without a negotiated extension using it; a reserved opcode; a fragmented control frame or one over 125 bytes; a 64-bit length with its top bit set; a masked frame received by a client or an unmasked frame received by a server ([§5.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.1)); a continuation with no message in progress, or a new text or binary frame while one is in progress ([§5.4](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.4)). Control frames between fragments are accepted. A length encoded in more bytes than necessary is accepted, since its value is unambiguous; the encoder always uses the shortest form.
-- **Text.** Text is checked as UTF-8 as each piece arrives, holding at most three bytes of an incomplete character between pieces, and the connection fails with 1007 at the first invalid byte, including within a close reason. Pieces of text are exposed as `&str`: a character split across chunks is completed in a 4-byte array and exposed as its own piece, so no piece is copied to the heap.
+- **Text.** Text is checked as UTF-8 as each piece arrives, holding at most three bytes of an incomplete character between pieces, and the connection fails with 1007 at the first invalid byte. A close reason is checked once its frame, of at most 125 bytes, is complete. Pieces of text are exposed as `&str`: a character split across chunks is completed in a 4-byte array and exposed as its own piece, so no piece is copied to the heap.
 - **Messages.** Above the pieces, the reader assembles a message: one that arrived as a single frame within one chunk is returned borrowed from that chunk without copying; any other is appended to one reusable buffer per connection, which keeps its capacity between messages up to the message limit. A message over the limit fails with 1009 as soon as a frame header announces a length that would exceed it, before its payload is buffered.
 - **Closing.** A close payload of one byte, or carrying a code that [§7.4](https://www.rfc-editor.org/rfc/rfc6455.html#section-7.4) or the IANA registry does not allow on the wire (below 1000, 1004 to 1006, 1015, 1016 to 2999, and 5000 or more), fails with 1002. Codes 1012 to 1014, registered after RFC 6455, are accepted. After a close frame, the decoder reports the end of input and ignores what follows.
 - **Encoder.** The encoder writes a header into a value of at most 14 bytes, which implements `Chunk`, so sending a frame allocates nothing. An owned payload moves to the transport after the header. A client masks an owned payload in place, with a mask key per frame from the caller's source; a borrowed payload, which it cannot mask in place, is copied once into an owned buffer while masking. A payload given with reserved headroom, from the writer's `buffer()`, is sent as one chunk with the header written into the headroom.
@@ -239,7 +239,7 @@ Defaults, decided by the user on 2026-12-05 as HTTP/2's [defaults](http2.md#defa
 
 ### Requirement
 
-permessage-deflate ([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692.html)) is the `deflate` feature of both crates, on by default, and offered by clients and accepted by servers unless the application turns it off, as protocol-websocket and async-websocket do. Its defaults are smaller than theirs, so that compression costs little per connection:
+permessage-deflate ([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692.html)) is the `deflate` feature of `base-http-websocket`, on by default, and offered by clients and accepted by servers unless the application turns it off, as protocol-websocket and async-websocket do. Its defaults are smaller than theirs, so that compression costs little per connection:
 
 | Parameter | Default | protocol-websocket's |
 | --- | --- | --- |
@@ -260,7 +260,7 @@ A client that offers the extension without `client_max_window_bits` may compress
 
 ### Rationale
 
-Compression trades CPU and memory for bandwidth, and both Ruby gems offer and accept it by default. The user decided on 2026-11-24 that it is the default here too, with a reasonably small window. By zlib's formulas, compressing needs about 2^(window + 2) + 2^(memory level + 9) bytes and inflating about 2^window bytes plus 7 KiB: with the Ruby defaults, a 15-bit window and memory level 8, about 295 KiB per connection, or 2.9 GB at ten thousand connections; with 12 bits and memory level 5, about 43 KiB, or 430 MB; with 10 bits and level 4, about 20 KiB. Twelve bits is provisional: the [benchmark](#conformance-interoperability-and-performance-evidence) measures compression ratio and CPU per message at 12 and 10 bits on small and large messages, and the default follows it. Applications that turn the feature off compile no zlib. Because it is the default, it lands before the crates are first released, after the core passes Autobahn without it, as the milestone's third step.
+Compression trades CPU and memory for bandwidth, and both Ruby gems offer and accept it by default. The user decided on 2026-11-24 that it is the default here too, with a reasonably small window. By zlib's formulas, compressing needs about 2^(window + 2) + 2^(memory level + 9) bytes and inflating about 2^window bytes plus 7 KiB: with the Ruby defaults, a 15-bit window and memory level 8, about 295 KiB per connection, or 2.9 GB at ten thousand connections; with 12 bits and memory level 5, about 43 KiB, or 430 MB; with 10 bits and level 4, about 20 KiB. Twelve bits is provisional: the [benchmark](#conformance-interoperability-and-performance-evidence) measures compression ratio and CPU per message at 12 and 10 bits on small and large messages, and the default follows it. Applications that turn the feature off compile no zlib. Because it is the default, it lands before the crate is first released, after the core passes Autobahn without it, as the milestone's third step.
 
 ### Scope
 
@@ -274,10 +274,10 @@ Autobahn's cases 12 and 13 pass with the defaults and with 15-bit windows, again
 
 ### Requirement
 
-- **Autobahn.** The [Autobahn test suite](https://github.com/crossbario/autobahn-testsuite)'s fuzzingclient runs against a Base echo server, and its fuzzingserver against a Base client test driver, over HTTP/1, with the default 16 MiB limit covering case 9. Every case is OK, or NON-STRICT or INFORMATIONAL with a recorded reason; the report is recorded with each release. A CI workflow runs both on changes to the WebSocket crates, as protocol-websocket's workflow does.
+- **Autobahn.** The [Autobahn test suite](https://github.com/crossbario/autobahn-testsuite)'s fuzzingclient runs against a Base echo server, and its fuzzingserver against a Base client test driver, over HTTP/1, with the default 16 MiB limit covering case 9. Every case is OK, or NON-STRICT or INFORMATIONAL with a recorded reason; the report is recorded with each release. A CI workflow runs both on changes to the WebSocket crate, as protocol-websocket's workflow does.
 - **Independent peers, per version.** HTTP/1: Autobahn, async-websocket over Async::HTTP, and one further client and server, such as Python's `websockets`. HTTP/2: async-websocket over Async::HTTP's HTTP/2, whose `ConnectRequest` sends `CONNECT` with `:protocol` rather than the malformed `GET` form [protocol switching](protocol-switching.md#rationale) criticises, and a hyper peer using extended CONNECT with tokio-tungstenite. HTTP/3: a peer supporting RFC 9220, chosen when M9 starts, as [protocol switching](protocol-switching.md#validation) already requires. All are development tools only, never dependencies of the published crates.
 - **Load balancer.** The [proxy](load-balancer.md#proxy-forwarding) and [WebSocket layer](middleware.md#load-balancer-layers) echo scenarios use the independent servers above, and also a Base WebSocket server and client as the ends, so a Base client reaches a Base server through the load balancer across every pair of versions.
-- **Coverage.** The workspace's 100% region coverage applies to both crates, from Rust tests alone. Autobahn and interoperability runs are evidence but not coverage, so every rule they exercise also has a unit test.
+- **Coverage.** The workspace's 100% region coverage applies to the crate, from Rust tests alone. Autobahn and interoperability runs are evidence but not coverage, so every rule they exercise also has a unit test.
 - **Benchmark.** `benchmarks/websocket`, following [`benchmarks/echo`](../benchmarks/echo/readme.md)'s method and client arrangement: one and 64 connections; 64-byte and 4 KiB messages, one outstanding round trip per connection, and 1 MiB messages for throughput; masked client frames; Base's server against tokio-tungstenite and fastwebsockets servers on matched hardware, with the same load generator. It records round trips per second, round-trip latency, server CPU and allocations per message, and a codec microbenchmark of decoding and unmasking throughput per frame size. The steady-state target is no allocation per message in the codec; the allocation per transport read that HTTP/1 raw input makes today is reported separately.
 
 ### Rationale
@@ -286,7 +286,7 @@ Tests written from this document share its reading of RFC 6455; Autobahn is the 
 
 ### Scope
 
-The test suites, CI workflows and benchmarks of the WebSocket crates.
+The test suites, CI workflows and benchmarks of the WebSocket crate.
 
 ### Validation
 
@@ -316,9 +316,9 @@ What this needs that is not built:
 
 A WebSocket milestone, called WS here, ordered after M6 and before M7, with its HTTP/2 and HTTP/3 parts added to M7 and M9:
 
-1. **Codec.** `base-http-websocket`'s `wire` module with its unit tests, fuzzing and microbenchmark. Depends on nothing unbuilt and can start at any time, as `base-quic-wire` can alongside M7.
+1. **Codec.** `base-http-websocket`'s `wire` module with its unit tests, fuzzing and microbenchmark. Depends on nothing unbuilt and can start at any time, as `base-quic-wire` can alongside M7. The decoder, encoder, masking, close codes and limits, with their unit tests, were implemented on 2026-12-08. Its fuzz target, with tungstenite as the differential oracle, the microbenchmark and the allocation-counting check follow. The handshake's computations land with step 2's handshake, and the encoder's header written into a writer's `buffer()` headroom with the sessions, since no body writer offers headroom yet.
 2. **HTTP/1 server and client.** `base-http-websocket`, managed client tunnels and the direct writer change. The HTTP/1 server path exists; the client needs M6's version-neutral connections only in that its tunnel code should be written once against them. Exit evidence: Autobahn on both sides, HTTP/1 interoperability, the session tests in both placements, and the benchmark against tokio-tungstenite and fastwebsockets.
-3. **permessage-deflate.** The `deflate` feature, on by default, after step 2 passes Autobahn without it and before the crates are first released. Exit evidence: Autobahn cases 12 and 13, the bound test, and the benchmark that sets the default window.
+3. **permessage-deflate.** The `deflate` feature, on by default, after step 2 passes Autobahn without it and before the crate is first released. Exit evidence: Autobahn cases 12 and 13, the bound test, and the benchmark that sets the default window.
 4. **HTTP/2**, in M7's exit evidence: the session suite and HTTP/2 interoperability over extended CONNECT.
 5. **HTTP/3**, in M9's exit evidence: the same over RFC 9220.
 

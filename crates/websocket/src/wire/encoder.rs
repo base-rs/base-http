@@ -137,13 +137,17 @@ impl Encoder {
     ///
     /// # Panics
     ///
-    /// When `length` exceeds [`MAX_CONTROL_PAYLOAD`], or when `mask` is
-    /// given by a server or missing for a client.
+    /// When `length` exceeds [`MAX_CONTROL_PAYLOAD`], is one byte for a close
+    /// frame, or when `mask` is given by a server or missing for a client.
     pub fn control(&self, kind: ControlKind, length: usize, mask: Option<[u8; 4]>) -> FrameHeader {
         self.check_mask(mask);
         assert!(
             length <= MAX_CONTROL_PAYLOAD,
             "a control frame's payload is at most 125 bytes"
+        );
+        assert!(
+            kind != ControlKind::Close || length != 1,
+            "a close frame's payload is empty or begins with a code"
         );
         let opcode = match kind {
             ControlKind::Close => CLOSE,

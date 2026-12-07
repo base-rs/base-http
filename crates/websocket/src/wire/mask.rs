@@ -27,3 +27,12 @@ pub fn apply_mask(data: &mut [u8], key: [u8; 4], offset: usize) {
         *byte ^= key[index % 4];
     }
 }
+
+/// Append `payload` to `output`, masked with `key` from `offset` onwards, as a
+/// client sends a payload it cannot mask in place because it is borrowed. It
+/// copies the payload once.
+pub fn mask_into(output: &mut Vec<u8>, payload: &[u8], key: [u8; 4], offset: usize) {
+    let start = output.len();
+    output.extend_from_slice(payload);
+    apply_mask(&mut output[start..], key, offset);
+}
