@@ -27,6 +27,7 @@ type Factory<'scope> = Box<
     dyn Fn(
             MultiplexBuildPermit<Connection<'scope>>,
             Cancellation,
+            Lifetime,
         ) -> Work<'scope, Result<(), Error>>
         + Send
         + Sync
@@ -139,13 +140,11 @@ impl Drop for Pending<'_> {
 /// acquiring a connection and an idle connection's session. `io`, a deferred
 /// child of `stop`, governs what finishes an exchange in progress, and is
 /// cancelled only when the stop is forced.
+#[derive(Clone)]
 pub(crate) struct Lifetime {
     pub stop: Cancellation,
     pub io: Cancellation,
 }
-
-/// Where the running driver publishes its [`Lifetime`] for connections and calls.
-pub(crate) type LifetimeCell = Arc<OnceLock<Lifetime>>;
 
 // Forces the driver's stop at its deadline, on the client's scheduler.
 type Enforcer<'scope> = Box<dyn Fn(Cancellation) -> Work<'scope, ()> + Send + Sync + 'scope>;
@@ -153,21 +152,23 @@ type Enforcer<'scope> = Box<dyn Fn(Cancellation) -> Work<'scope, ()> + Send + Sy
 pub(crate) struct Context<'scope> {
     pool: MultiplexPool<Connection<'scope>>,
     factory: Factory<'scope>,
-    lifetime: LifetimeCell,
+    // Published by the running driver for calls, and through them connections.
+    lifetime: OnceLock<Lifetime>,
     enforcer: Enforcer<'scope>,
 }
 impl<'scope> Context<'scope> {
-    /// The driver's signals, waiting until it runs, as a call must before it
-    /// can acquire a connection. A client closed first reports it.
-    pub(crate) async fn lifetime(
+    /// The driver's signals, once it runs.
+    pub(crate) fn lifetime(&self) -> Option<&Lifetime> {
+        self.lifetime.get()
+    }
+
+    /// Wait for the driver's signals, as a call made before it runs must before
+    /// it can acquire a connection. A client closed first reports it.
+    pub(crate) async fn published_lifetime(
         &self,
         queue: &Queue<'scope>,
         cancellation: &Cancellation,
     ) -> Result<&Lifetime, Error> {
-        // Once the driver runs, every call takes this path.
-        if let Some(lifetime) = self.lifetime.get() {
-            return Ok(lifetime);
-        }
         loop {
             // Register before checking, so that publication is not missed.
             event_listener::listener!(queue.changed => listener);
@@ -205,7 +206,12 @@ impl<'scope> Context<'scope> {
                     })
                 }
                 Acquisition::Build(build) => {
-                    (self.factory)(build, cancellation.clone()).await?;
+                    let lifetime = self
+                        .lifetime
+                        .get()
+                        .expect("calls acquire only once the driver has run")
+                        .clone();
+                    (self.factory)(build, cancellation.clone(), lifetime).await?;
                     None
                 }
             };
@@ -350,13 +356,10 @@ where
         handles: AtomicUsize::new(1),
         limit: options.max_requests,
     });
-    let lifetime = LifetimeCell::default();
     let weak_queue = Arc::downgrade(&queue);
-    let connection_lifetime = lifetime.clone();
-    let factory = Box::new(move |build, cancelled: Cancellation| {
+    let factory = Box::new(move |build, cancelled: Cancellation, lifetime: Lifetime| {
         let options = options.clone();
         let endpoint = endpoint.clone();
-        let lifetime = connection_lifetime.clone();
         // Acquirers hold the queue: every request retains it through its client handle.
         let queue = weak_queue.upgrade().expect("an acquirer retains the queue");
         Box::pin(async move {
@@ -384,7 +387,7 @@ where
     let context = Arc::new(Context {
         pool: pool.clone(),
         factory,
-        lifetime,
+        lifetime: OnceLock::new(),
         enforcer,
     });
     let abandoned = queue.clone();
@@ -682,6 +685,10 @@ mod tests {
     fn construction_after_the_queue_is_abandoned_releases_its_build() {
         let scheduler = NativeScheduler::new().unwrap();
         let parts = parts(&scheduler);
+        // Calls acquire only once a driver has published its signals.
+        let stop = Cancellation::new();
+        let io = stop.deferred_child();
+        assert!(parts.context.lifetime.set(Lifetime { stop, io }).is_ok());
         // Abandonment closes the queue before the pool; a build reserved between the two cannot start.
         parts.queue.abandon();
         let error = futures_lite::future::block_on(parts.context.acquire(&Cancellation::never()))

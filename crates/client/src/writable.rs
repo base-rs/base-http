@@ -124,7 +124,14 @@ impl<'scope> Client<'scope> {
             .authority
             .get_or_insert_with(|| self.endpoint.authority.clone());
         let pending = Pending::new(self.queue.clone())?;
-        let lifetime = self.context.lifetime(&self.queue, cancellation).await?;
+        let lifetime = match self.context.lifetime() {
+            Some(lifetime) => lifetime,
+            None => {
+                self.context
+                    .published_lifetime(&self.queue, cancellation)
+                    .await?
+            }
+        };
         // A stop ends acquisition, while the exchange, once open, finishes
         // under the driver's I/O signal until the stop is forced.
         let local = lifetime.io.child();

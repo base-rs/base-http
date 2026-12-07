@@ -3,7 +3,7 @@
 
 use crate::{
     Endpoint, Error, Options,
-    driver::{LifetimeCell, Queue, checked, lock},
+    driver::{Lifetime, Queue, checked, lock},
     writable::{
         COMPLETE, ExchangeCompletion, FINALIZE, Open, OpenFactory, Opening, Return, ReturnTo,
     },
@@ -123,7 +123,7 @@ pub(crate) async fn run<'scope, S>(
     options: Options,
     build: MultiplexBuildPermit<Connection<'scope>>,
     cancellation: Cancellation,
-    lifetime: LifetimeCell,
+    lifetime: Lifetime,
     ready: oneshot::Sender<Result<(), Error>>,
     queue: Weak<Queue<'scope>>,
 ) where
@@ -135,10 +135,6 @@ pub(crate) async fn run<'scope, S>(
         + SocketStreamWriting,
     S::Socket: 'static,
 {
-    // Only the running driver places connections, so its lifetime is published.
-    let lifetime = lifetime
-        .get()
-        .expect("connections run only under a running driver");
     // The connection's waits share one registration with each of its signals.
     // A stop ends its session once no exchange holds it.
     let (cancellation, stop) = (cancellation.watch(), lifetime.stop.watch());
