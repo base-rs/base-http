@@ -191,6 +191,8 @@ pub struct RequestReader<R> {
     pub(crate) options: Options,
     pub(crate) poisoned: bool,
     pub(crate) previous: Option<Exchange>,
+    // Whether a read has returned the end of the input.
+    ended: bool,
 }
 
 impl<R: ReadableStream> RequestReader<R> {
@@ -204,7 +206,41 @@ impl<R: ReadableStream> RequestReader<R> {
             options,
             poisoned: false,
             previous: None,
+            ended: false,
         })
+    }
+
+    /// Whether a read has returned the end of the input: the peer has ended
+    /// its output, so nothing it sends can be left unread.
+    pub fn has_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Whether the last exchange switched protocols, so the input belongs to
+    /// the switched protocol.
+    pub fn is_switched(&self) -> bool {
+        self.previous.as_ref().is_some_and(Exchange::is_tunnel)
+    }
+
+    /// Read and discard input until it ends or `limit` bytes have been
+    /// discarded, including input already buffered. A server lingering before
+    /// it closes calls this, so that input it never reads cannot make the
+    /// transport reset the connection and discard its last response.
+    pub async fn discard(
+        &mut self,
+        limit: usize,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
+        self.poisoned = true;
+        let mut discarded = 0;
+        loop {
+            discarded += self.end - self.start;
+            self.start = self.end;
+            if self.ended || discarded >= limit {
+                return Ok(());
+            }
+            self.fill(cancellation).await?;
+        }
     }
 
     /// Whether a started head read failed or was dropped, a body read failed other than by cancellation, or the input was closed. The input position is then unknown and the input cannot be reused. A dropped or cancelled body read, or a body left unread, does not poison input, so after a request is admitted this reports a failed read, usually of a malformed or truncated request.
@@ -231,6 +267,7 @@ impl<R: ReadableStream> RequestReader<R> {
             .read_into(&mut self.buffer[spare], cancellation)
             .await?;
         self.end += n;
+        self.ended |= n == 0;
         Ok(n != 0)
     }
 
@@ -241,6 +278,7 @@ impl<R: ReadableStream> RequestReader<R> {
         match self.reader.try_read_into(&mut self.buffer[spare]) {
             Ok(n) => {
                 self.end += n;
+                self.ended |= n == 0;
                 n != 0
             }
             Err(_) => false,

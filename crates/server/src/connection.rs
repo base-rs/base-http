@@ -7,9 +7,9 @@ use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{InterimHandler, InterimRelay, Scheme, Status};
 use base_http_protocol::HttpProtocol;
 use base_http1::{LentInput, RequestReader, ResponseWriter};
-use base_scheduler::Cancellation;
+use base_scheduler::{Cancellation, Clock};
 use futures_util::future::{Either, select};
-use std::{pin::pin, sync::Arc};
+use std::{pin::pin, sync::Arc, time::Duration};
 
 /// One inbound connection speaking the selected protocol, as Async::HTTP's
 /// `Protocol::HTTP1::Server` is: it reads each request, calls the handler with
@@ -30,6 +30,8 @@ impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
                         .expect("validated options construct server codecs"),
                 ),
                 output: ResponseWriter::new(writer),
+                linger_time: options.linger_time,
+                linger_limit: options.linger_limit,
             }),
         }
     }
@@ -37,22 +39,24 @@ impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
     /// Serve requests with `handler` until the connection ends, counting them
     /// in `count`, then retire the connection's directions. The caller closes
     /// the transport.
-    pub(crate) async fn serve<'scope, H>(
+    pub(crate) async fn serve<'scope, H, C>(
         self,
         handler: &H,
         peer: &Arc<Peer>,
         signals: Signals<'_>,
         progress: &mut Progress,
         scheme: &Scheme,
+        clock: &C,
     ) -> Result<(), Error>
     where
         R: 'scope,
         H: Handler<'scope, ServerContext>,
+        C: Clock,
     {
         match self {
             Self::Http1(connection) => {
                 connection
-                    .serve(handler, peer, signals, progress, scheme)
+                    .serve(handler, peer, signals, progress, scheme, clock)
                     .await
             }
         }
@@ -83,23 +87,32 @@ pub(crate) struct Signals<'a> {
 pub(crate) struct Http1Connection<R, W> {
     input: LentInput<R>,
     output: ResponseWriter<W>,
+    linger_time: Duration,
+    linger_limit: usize,
 }
 
 impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
     /// Serve requests until the connection ends, then retire both directions.
-    async fn serve<'scope, H>(
+    async fn serve<'scope, H, C>(
         mut self,
         handler: &H,
         peer: &Arc<Peer>,
         signals: Signals<'_>,
         progress: &mut Progress,
         scheme: &Scheme,
+        clock: &C,
     ) -> Result<(), Error>
     where
         R: 'scope,
         H: Handler<'scope, ServerContext>,
+        C: Clock,
     {
-        let Self { input, output } = &mut self;
+        let Self {
+            input,
+            output,
+            linger_time,
+            linger_limit,
+        } = &mut self;
         let result = exchanges(input, output, handler, peer, signals, progress, scheme).await;
         // After a normal end, wait for the last request body before retiring input,
         // so work still reading it, such as a forwarded upload, can finish.
@@ -114,6 +127,26 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
             },
             error => error,
         };
+        // The server is closing the connection, unless the client already has,
+        // a stop was forced, or a switched protocol owns the input: end the
+        // output, then read and discard input until the client closes, so that
+        // input left unread cannot reset the connection and discard the end of
+        // the last response.
+        let io = signals.io;
+        let lingers = !linger_time.is_zero()
+            && !io.is_cancelled()
+            && !matches!(result, Err(Error::Cancelled))
+            // A response cut short ends abruptly, so the client cannot take it
+            // as complete, as it could a close-delimited body.
+            && output.is_complete()
+            && input
+                .input()
+                .is_some_and(|input| !input.has_ended() && !input.is_switched());
+        if lingers && output.finish(io).await.is_ok() {
+            let discarding = pin!(input.discard(*linger_limit, io));
+            let lingering = pin!(clock.sleep(*linger_time, io));
+            let _ = select(discarding, lingering).await;
+        }
         // Both cleanups run regardless of the exchange or the other cleanup result.
         let input_closed = input.close().await;
         let output_closed = output.close().await;

@@ -255,10 +255,16 @@ fn serve_scripted<T: Send + 'static>(
             let cancellation = cancellation.clone();
             std::thread::spawn(move || peer(address, cancellation, sleeping))
         };
+        // These tests order closes against cancellation, so connections close
+        // at once rather than linger for their client.
+        let options = Options {
+            linger_time: Duration::ZERO,
+            ..Options::default()
+        };
         let result = base_http_server::Server::new(
             &Hello,
             base_http_server::Endpoint::new(listener),
-            &Options::default(),
+            &options,
         )
         .run(&scripted, &cancellation)
         .await;

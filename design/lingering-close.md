@@ -1,6 +1,6 @@
 # Lingering close
 
-Accepted 2026-12-07, not yet implemented. The user decided on 2026-12-07 to fix the reset that can truncate a response when a server closes with client input unread, for every server-initiated HTTP/1 close, as a following change to [graceful shutdown](graceful-shutdown.md), and to give streams a half-close for it, rather than handle each transport separately, then [decided its four questions](#decisions).
+Accepted 2026-12-07, implemented in `base-scheduler` 0.6.6, `base-endpoint` 0.4.2 and base-http's unreleased 0.5.0. The user decided on 2026-12-07 to fix the reset that can truncate a response when a server closes with client input unread, for every server-initiated HTTP/1 close, as a following change to [graceful shutdown](graceful-shutdown.md), and to give streams a half-close for it, rather than handle each transport separately, then [decided its four questions](#decisions).
 
 ## Requirement
 
@@ -17,8 +17,8 @@ Delaying the close without ending output would not do: a close-delimited respons
 
 Each layer gains the half-close of the one below it:
 
-- `base-scheduler`: `SocketStreamWriter::shutdown_write(&mut self) -> impl Future<Output = io::Result<()>>`, which waits for accepted output and then shuts down the socket's write direction, so the peer reads the end of the stream, while a reader of the same socket keeps working. Its default returns `Unsupported`, so backends outside this repository keep compiling; the readiness selector, io_uring and Tokio backends implement it.
-- `base-endpoint`: `WritableStream::finish(&mut self, cancellation: &Cancellation) -> impl Future<Output = io::Result<()>>`, which delivers accepted output and tells the peer that no more follows, leaving the readable stream working. The plain stream forwards to `shutdown_write`. The TLS duplex's writer sends `close_notify` through its transmit lane, then shuts down the TCP write direction, while its receive lane keeps receiving. Its default returns `Unsupported`.
+- `base-scheduler`: `SocketStreamWriter::shutdown_write(&mut self, cancellation: &Cancellation) -> impl Future<Output = OperationResult<()>>`, which waits for accepted output, as `flush` does, and then shuts down the socket's write direction, so the peer reads the end of the stream, while a reader of the same socket keeps working. Cancellation governs only the wait, since output still draining to a peer that does not read can wait indefinitely. Its default returns `Unsupported`, so backends outside this repository keep compiling; the readiness selector, io_uring and Tokio backends implement it.
+- `base-endpoint`: `WritableStream::finish(&mut self, cancellation: &Cancellation) -> impl Future<Output = OperationResult<()>>`, which delivers accepted output and tells the peer that no more follows, leaving the readable stream working. The plain stream forwards to `shutdown_write`. The TLS duplex's writer sends `close_notify` through its transmit lane, then shuts down the TCP write direction, while its receive lane keeps receiving. Its default returns `Unsupported`.
 - `base-http-server`: every HTTP/1 connection the server closes lingers, as [below](#behaviour).
 
 ### Behaviour
@@ -31,12 +31,19 @@ When an HTTP/1 server connection ends and the server, not the client, is closing
 
 A connection does not linger:
 
+- when its last message was cut short, as when a response body failed or a handler failed after the head was written: ending the output cleanly, with a FIN or `close_notify`, would let the client take a close-delimited body as complete, so such a connection still closes abruptly;
+
 - when the client has already ended its input, which the reader has seen;
+
 - after a protocol switch, a 101 or a CONNECT tunnel, whose protocol owns the connection's end;
+
 - when its I/O signal is cancelled, as when a stop is forced, which closes at once as today;
+
 - when `finish` is unsupported or fails, which closes at once as today.
 
 `Server::run` keeps a lingering connection among its connections until it closes, so it still counts against `max_connections`, bounded by the linger time.
+
+`serve_connection` and `serve_tls_connection` now require their scheduler to implement `Clock`, for the linger time, as `Server::run` already did. Every scheduler implements it; the bound is a breaking change for 0.5.0, which is unreleased.
 
 ### Efficiency
 

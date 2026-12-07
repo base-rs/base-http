@@ -48,6 +48,14 @@ pub struct Options {
     /// This is a best-effort latency hint: a socket that rejects it is still
     /// served.
     pub tcp_nodelay: bool,
+    /// How long a connection the server closes lingers: having ended its
+    /// output, it reads and discards input until the client closes too, so
+    /// that unread input cannot make the transport reset the connection and
+    /// discard the end of the last response, as RFC 9112 §9.6 describes. Zero
+    /// closes at once. Forcing a stop ends lingering at once.
+    pub linger_time: Duration,
+    /// How many bytes a lingering connection discards before it closes anyway.
+    pub linger_limit: usize,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -56,6 +64,8 @@ impl Default for Options {
             protocols: base_http_protocol::HttpProtocols::default(),
             max_connections: 256,
             tcp_nodelay: true,
+            linger_time: Duration::from_secs(2),
+            linger_limit: 64 * 1024,
         }
     }
 }
@@ -187,7 +197,8 @@ where
         + SocketStreamWriting
         + SocketClose
         + SocketPeerAddress
-        + SocketLocalAddress,
+        + SocketLocalAddress
+        + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
     S: Sync,
@@ -210,7 +221,8 @@ where
         + SocketStreamWriting
         + SocketClose
         + SocketPeerAddress
-        + SocketLocalAddress,
+        + SocketLocalAddress
+        + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
 {
@@ -266,7 +278,8 @@ where
         + SocketStreamWriting
         + SocketClose
         + SocketPeerAddress
-        + SocketLocalAddress,
+        + SocketLocalAddress
+        + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
 {
@@ -301,6 +314,7 @@ where
                 Signals { stop, io },
                 &mut progress,
                 &Scheme::HTTP,
+                scheduler,
             )
             .await
     }
@@ -818,7 +832,8 @@ where
         + SocketStreamWriting
         + SocketClose
         + SocketPeerAddress
-        + SocketLocalAddress,
+        + SocketLocalAddress
+        + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
     S: Sync,
@@ -842,7 +857,8 @@ where
         + SocketStreamWriting
         + SocketClose
         + SocketPeerAddress
-        + SocketLocalAddress,
+        + SocketLocalAddress
+        + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
 {
@@ -872,7 +888,8 @@ where
         + SocketStreamWriting
         + SocketClose
         + SocketPeerAddress
-        + SocketLocalAddress,
+        + SocketLocalAddress
+        + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
 {
@@ -903,6 +920,7 @@ where
                     Signals { stop, io },
                     &mut progress,
                     &Scheme::HTTPS,
+                    scheduler,
                 )
                 .await
         })
