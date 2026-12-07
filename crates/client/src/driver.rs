@@ -306,16 +306,20 @@ async fn drive<'scope, P: Parent<'scope>>(
     // polled only once a stop is requested: polling it on every wake of the
     // driver would lock its registration each time. Nothing is missed before
     // then, because `run` waits on `stop.cancelled()` with every poll's waker,
-    // so a stop, or forcing, wakes this future and polls the enforcer.
+    // so a stop, or forcing, wakes this future and polls the enforcer. `run`
+    // is polled first, so a stop that it sees during this poll, and so stops
+    // waiting for, is seen by the check below too, whatever the waker.
     let mut enforcing = Some((driver.context.enforcer)(stop.clone()));
     poll_fn(|cx| {
-        if let Some(enforce) = &mut enforcing
+        let polled = work.as_mut().poll(cx);
+        if polled.is_pending()
+            && let Some(enforce) = &mut enforcing
             && stop.is_cancelled()
             && enforce.as_mut().poll(cx).is_ready()
         {
             enforcing = None;
         }
-        work.as_mut().poll(cx)
+        polled
     })
     .await
 }
