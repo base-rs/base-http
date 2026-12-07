@@ -26,12 +26,12 @@ Each layer gains the half-close of the one below it:
 When an HTTP/1 server connection ends and the server, not the client, is closing it:
 
 1. It writes what remains and calls `finish`, so the client reads the whole response and then the end of the stream; over TLS, `close_notify` then the end of the stream.
-2. It reads and discards input until the client ends its input, the linger time passes, or the linger byte limit is reached.
+2. It reads and discards input until the client ends its input or the linger time passes. The linger time bounds the first step too, since a client that stops reading can hold delivery of the response.
 3. It closes both directions and the socket, as now.
 
 A connection does not linger:
 
-- when its last message was cut short, as when a response body failed or a handler failed after the head was written: ending the output cleanly, with a FIN or `close_notify`, would let the client take a close-delimited body as complete, so such a connection still closes abruptly;
+- when its last message was cut short, as when a response body failed or a handler failed after the head was written: over TLS, ending the output with `close_notify` would let the client take a close-delimited body as complete, so such a connection closes without it. Over plain TCP, closing still sends a FIN when no input is unread, as it did before lingering, so a close-delimited body cut short looks complete there; an abortive close would fix that and is not part of this change;
 
 - when the client has already ended its input, which the reader has seen;
 
@@ -41,7 +41,7 @@ A connection does not linger:
 
 - when `finish` is unsupported or fails, which closes at once as today.
 
-`Server::run` keeps a lingering connection among its connections until it closes, so it still counts against `max_connections`, bounded by the linger time.
+`Server::run` keeps a lingering connection among its connections until it closes, so it still counts against `max_connections`, bounded by the linger time. A stop lets connections linger too, so a stop without a deadline can take up to the linger time for a client that does not close. A lingering connection whose stop is forced is counted neither as forced nor as failed, since its exchanges finished.
 
 `serve_connection` and `serve_tls_connection` now require their scheduler to implement `Clock`, for the linger time, as `Server::run` already did. Every scheduler implements it; the bound is a breaking change for 0.5.0, which is unreleased.
 
@@ -65,7 +65,7 @@ The policy belongs to HTTP, and the mechanism to the transport. With `finish` on
 The user decided each question as recommended on 2026-12-07.
 
 1. **Names: `shutdown_write` in base-scheduler and `finish` in base-endpoint.** `shutdown_write` follows the operating system's operation and base-scheduler's `Shutdown::Write`; `finish` follows base-http's request writers, which end their output with `finish`, and covers TLS, where it sends `close_notify` as well. `close_write` at both layers, Ruby's name, was considered: Base's readers and writers are separate objects, so a writer would have both `close` and `close_write`, which sound alike but differ in whether the peer is told and the socket's reader keeps working. Redefining writers' `close` to end output was also considered, and not chosen, since it would change an existing operation every transport and caller relies on.
-2. **Limits: 2 seconds and 64 KiB,** as `Options::linger_time` and `Options::linger_limit`, with a zero linger time disabling lingering. A client that reads `Connection: close` or the end of the stream closes within a round trip, so the limits bound only clients that do not, without holding a connection slot as long as nginx's 30 seconds would. Forcing a stop ends lingering at once.
+2. **Limit: 2 seconds, by time only,** as `Options::linger_time`, with zero disabling lingering and a time too large for the scheduler's clock lingering until the client closes. A client that reads `Connection: close` or the end of the stream closes within a round trip, so the limit bounds only clients that do not, without holding a connection slot as long as nginx's 30 seconds would. Forcing a stop ends lingering at once. First decided as 2 seconds and 64 KiB, with `Options::linger_limit`; review found that a client still uploading a body the handler did not read, the main case RFC 9112 §9.6 describes, fills 64 KiB at once, so the server closed with input unread and the reset returned: a client received 6.98 of 8.39 MiB. The user then chose time as the only bound on 2026-12-07, as Apache and nginx bound lingering; discarding costs CPU but no memory, since input is discarded as it is read.
 3. **No lingering on the client side.** A client closing a connection has normally sent its request and read its response, so a reset loses nothing it needs, and immediate closes keep its pool from holding connections that are ending.
 4. **Releases in order:** `base-scheduler` 0.6.6, then `base-endpoint` 0.4.2, each additive, then the server change in base-http's unreleased 0.5.0, where the new `Options` fields are breaking for code that builds `Options` with a struct literal.
 
@@ -79,5 +79,5 @@ The user decided each question as recommended on 2026-12-07.
 
 - Each backend: after `shutdown_write`, the peer reads the end of the stream, and the socket's reader still reads what the peer sends.
 - TLS: after `finish`, the peer reads `close_notify` and the end of the stream, and the duplex still delivers what the peer sends.
-- The server: the reviewer's reproduction, an 8 MiB response with the client's next request already sent and a stop, delivers the whole response and then the end of the stream, without a reset; the same with `Connection: close` and without a stop; a close-delimited response ends at once; lingering ends at the client's close, at the linger time, at the byte limit, and at once when forced.
+- The server: the reviewer's reproduction, an 8 MiB response with the client's next request already sent and a stop, delivers the whole response and then the end of the stream, without a reset; the same with `Connection: close` and without a stop; a close-delimited response ends at once; lingering ends at the client's close, at the linger time, and at once when forced; an upload the handler did not read is discarded so its response arrives whole; a rejected request, and a refused response to a request with a body, linger; a response cut short and a switched connection do not; a lingering connection whose stop is forced is not counted as forced.
 - The hello benchmark, persistent connections unchanged, and the client benchmark's fresh connections, against the release before the change.

@@ -253,16 +253,12 @@ impl<R: ReadableStream> LentInput<R> {
 
     /// Take the input back, then read and discard it, as
     /// [`RequestReader::discard`] does.
-    pub async fn discard(
-        &mut self,
-        limit: usize,
-        cancellation: &Cancellation,
-    ) -> Result<(), Error> {
+    pub async fn discard(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         self.reclaim().await;
         self.reader
             .as_mut()
             .expect("reclaimed input rests with the connection")
-            .discard(limit, cancellation)
+            .discard(cancellation)
             .await
     }
 

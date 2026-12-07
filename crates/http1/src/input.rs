@@ -222,21 +222,16 @@ impl<R: ReadableStream> RequestReader<R> {
         self.previous.as_ref().is_some_and(Exchange::is_tunnel)
     }
 
-    /// Read and discard input until it ends or `limit` bytes have been
-    /// discarded, including input already buffered. A server lingering before
-    /// it closes calls this, so that input it never reads cannot make the
-    /// transport reset the connection and discard its last response.
-    pub async fn discard(
-        &mut self,
-        limit: usize,
-        cancellation: &Cancellation,
-    ) -> Result<(), Error> {
+    /// Read and discard input, including input already buffered, until it
+    /// ends. The caller bounds the wait, with its cancellation or a timeout. A
+    /// server lingering before it closes calls this, so that input it never
+    /// reads cannot make the transport reset the connection and discard its
+    /// last response. The input cannot be reused afterwards.
+    pub async fn discard(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         self.poisoned = true;
-        let mut discarded = 0;
         loop {
-            discarded += self.end - self.start;
             self.start = self.end;
-            if self.ended || discarded >= limit {
+            if self.ended {
                 return Ok(());
             }
             self.fill(cancellation).await?;

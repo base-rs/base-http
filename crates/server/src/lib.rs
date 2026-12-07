@@ -50,12 +50,18 @@ pub struct Options {
     pub tcp_nodelay: bool,
     /// How long a connection the server closes lingers: having ended its
     /// output, it reads and discards input until the client closes too, so
-    /// that unread input cannot make the transport reset the connection and
-    /// discard the end of the last response, as RFC 9112 §9.6 describes. Zero
-    /// closes at once. Forcing a stop ends lingering at once.
+    /// that unread input, such as a request body the handler did not read,
+    /// cannot make the transport reset the connection and discard the end of
+    /// the last response, as RFC 9112 §9.6 describes. Time is the only bound,
+    /// covering both ending the output and discarding input, so an upload of
+    /// any size is discarded until it ends or the time passes.
+    ///
+    /// A lingering connection still holds its place in `max_connections`, and
+    /// a graceful stop lets connections linger too, so a stop without a
+    /// deadline can take up to this long for a client that does not close.
+    /// Forcing a stop ends lingering at once. Zero closes at once, and a time
+    /// too large for the scheduler's clock lingers until the client closes.
     pub linger_time: Duration,
-    /// How many bytes a lingering connection discards before it closes anyway.
-    pub linger_limit: usize,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -65,7 +71,6 @@ impl Default for Options {
             max_connections: 256,
             tcp_nodelay: true,
             linger_time: Duration::from_secs(2),
-            linger_limit: 64 * 1024,
         }
     }
 }
@@ -547,8 +552,9 @@ impl<'h, H, Socket> Server<'h, H, Socket> {
     /// spawned ones.
     ///
     /// A graceful stop, requested with [`Cancellation::cancel_by`], also stops
-    /// acceptance and closes the listener, and ends idle connections at once,
-    /// but lets each exchange in progress finish, with `Connection: close`,
+    /// acceptance and closes the listener, and ends idle connections, which
+    /// linger for their client as any connection the server closes does, for
+    /// up to [`Options::linger_time`], but lets each exchange in progress finish, with `Connection: close`,
     /// including a request already sent. A handler that never
     /// finishes by itself, such as a streamed response, learns of the stop
     /// through its cancellation's [`stop_requested`](Cancellation::stop_requested).
@@ -557,7 +563,8 @@ impl<'h, H, Socket> Server<'h, H, Socket> {
     /// [`Cancellation::cancel`] forces them at once; either way, connections cut
     /// off mid-exchange are counted in [`Statistics::forced_connections`]. A
     /// stop without a deadline waits for every exchange in progress to finish,
-    /// however long it takes, so give it a deadline unless every handler is
+    /// however long it takes, and for each closing connection's linger, so give
+    /// it a deadline unless every handler is
     /// known to finish. Individual peer and handler failures are counted without
     /// stopping other peers; a spawned connection that panics is counted as a
     /// failed connection.

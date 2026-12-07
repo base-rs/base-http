@@ -31,7 +31,6 @@ impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
                 ),
                 output: ResponseWriter::new(writer),
                 linger_time: options.linger_time,
-                linger_limit: options.linger_limit,
             }),
         }
     }
@@ -88,7 +87,6 @@ pub(crate) struct Http1Connection<R, W> {
     input: LentInput<R>,
     output: ResponseWriter<W>,
     linger_time: Duration,
-    linger_limit: usize,
 }
 
 impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
@@ -111,7 +109,6 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
             input,
             output,
             linger_time,
-            linger_limit,
         } = &mut self;
         let result = exchanges(input, output, handler, peer, signals, progress, scheme).await;
         // After a normal end, wait for the last request body before retiring input,
@@ -142,10 +139,19 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
             && input
                 .input()
                 .is_some_and(|input| !input.has_ended() && !input.is_switched());
-        if lingers && output.finish(io).await.is_ok() {
-            let discarding = pin!(input.discard(*linger_limit, io));
-            let lingering = pin!(clock.sleep(*linger_time, io));
-            let _ = select(discarding, lingering).await;
+        if lingers {
+            let lingering = async {
+                if output.finish(io).await.is_ok() {
+                    let _ = input.discard(io).await;
+                }
+            };
+            // The linger time bounds ending the output as well as discarding
+            // input, since a client that stops reading can hold either.
+            if clock.now().checked_add(*linger_time).is_some() {
+                let _ = clock.timeout(*linger_time, lingering).await;
+            } else {
+                lingering.await;
+            }
         }
         // Both cleanups run regardless of the exchange or the other cleanup result.
         let input_closed = input.close().await;
@@ -256,6 +262,9 @@ where
             Ok(persistent) => persistent,
             // Usable output means the writer refused the response before writing any of it, so the peer can still learn of the failure; the request may be unfinished, so the connection closes afterwards.
             Err(error) if output.is_usable() && !matches!(error, base_http1::Error::Cancelled) => {
+                // Take the input back from the request body, so the connection
+                // can linger after the rejection.
+                input.reclaim().await;
                 let _ = output.reject(Status::INTERNAL_SERVER_ERROR, io).await;
                 return Err(Error::Response(error.into()));
             }
