@@ -719,3 +719,30 @@ fn control_frames_between_fragments_are_returned_as_they_arrive() {
         ]
     );
 }
+
+#[test]
+fn a_message_the_close_interrupts_is_never_handed_out() {
+    let mut decoder = Decoder::new(Role::Client);
+    let mut bytes = raw(TEXT, b"partial", None);
+    bytes.extend(raw(FIN | CLOSE, b"", None));
+    decoder.push(bytes[..9].to_vec());
+    // The fragment is assembled, then the close arrives.
+    assert_eq!(decoder.next_message().unwrap(), None);
+    decoder.push(bytes[9..].to_vec());
+    assert_eq!(decoder.next_message().unwrap(), Some(Message::Close(None)));
+    assert_eq!(decoder.next_event().unwrap(), None);
+    assert_eq!(decoder.next_message().unwrap(), None);
+}
+
+#[test]
+fn a_header_read_as_a_piece_is_still_limited_as_a_message() {
+    let mut decoder = Decoder::new(Role::Client).with_message_limit(10);
+    let frame = raw(FIN | BINARY, &[9; 20], None);
+    decoder.push(frame[..2].to_vec());
+    assert_eq!(decoder.next_event().unwrap(), None);
+    decoder.push(frame[2..].to_vec());
+    assert_eq!(
+        decoder.next_message().unwrap_err().code(),
+        CloseCode::MESSAGE_TOO_BIG
+    );
+}

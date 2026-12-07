@@ -26,9 +26,11 @@ pub enum Event<'a> {
     Close(Option<CloseFrame<'a>>),
 }
 
-/// A piece of a message's data: what a received chunk held of one frame. A
-/// piece can be empty, as for an empty frame or one that ends within a
-/// character, so that the ends of frames and messages are reported.
+/// A piece of a message's data: what a received chunk held of one frame, or,
+/// first after reading messages, what [`Decoder::next_message`] had assembled
+/// of an unfinished one. A piece can be empty, as for an empty frame or one
+/// that ends within a character, so that the ends of frames and messages are
+/// reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Data<'a> {
     /// The piece's bytes, or its text. A character split between chunks or
@@ -181,6 +183,7 @@ impl Frames {
         }
     }
 
+    #[inline]
     fn next_event(&mut self) -> Result<Option<Event<'_>>, ProtocolError> {
         if !self.advance()? {
             return Ok(None);
@@ -190,6 +193,7 @@ impl Frames {
 
     // Start the next frame, if its header is here: whether a frame's payload
     // is being read.
+    #[inline(always)]
     fn advance(&mut self) -> Result<bool, ProtocolError> {
         if let Some(error) = self.failed {
             return Err(error);
@@ -204,16 +208,22 @@ impl Frames {
     // Whether the frame being read lies whole within the chunk, untouched, and
     // is a control frame or a message of its own, so that it can be returned
     // borrowed from the chunk.
+    // A data frame's header may have been read by `next_event`, without the
+    // limit, so it is checked again here.
+    #[inline]
     fn whole_frame_ready(&self) -> bool {
         self.remaining == self.length
             && self.remaining <= (self.chunk.len() - self.position) as u64
             && match self.kind {
-                Kind::Text | Kind::Binary => self.fin && self.starts_message,
+                Kind::Text | Kind::Binary => {
+                    self.fin && self.starts_message && self.length <= self.limit
+                }
                 _ => true,
             }
     }
 
     // Read a header, or as much of it as the chunk holds, and start its frame.
+    #[inline(always)]
     fn header(&mut self) -> Result<bool, ProtocolError> {
         let rest = &self.chunk[self.position..];
         let (header, used) = if self.header_length == 0 {
@@ -248,6 +258,7 @@ impl Frames {
     }
 
     // Check a frame's header against the rules and start reading its payload.
+    #[inline(always)]
     fn start(&mut self, header: Header) -> Result<(), ProtocolError> {
         if header.reserved != 0 {
             return Err(ProtocolError::protocol(
@@ -321,6 +332,7 @@ impl Frames {
     }
 
     // Read what the chunk holds of the frame's payload.
+    #[inline(always)]
     fn payload(&mut self) -> Result<Option<Event<'_>>, ProtocolError> {
         let start = self.position;
         let end = start + self.remaining.min((self.chunk.len() - start) as u64) as usize;
@@ -352,6 +364,7 @@ impl Frames {
     }
 
     // After a piece: whether it ended its frame and its message.
+    #[inline]
     fn end_piece(&mut self) -> (bool, bool) {
         let frame_end = self.remaining == 0;
         let message_end = frame_end && self.fin;
@@ -608,16 +621,15 @@ impl Decoder {
     /// Called while [`next_message`](Self::next_message) was assembling a
     /// message, it returns what was assembled as one piece first, then the rest
     /// of the message piece by piece.
+    ///
+    /// As with every read, call it until it returns `None` before pushing the
+    /// next chunk: the handed-over piece leaves the chunk unread.
     pub fn next_event(&mut self) -> Result<Option<Event<'_>>, ProtocolError> {
-        if let Some(error) = self.frames.failed {
-            return Err(error);
-        }
-        self.reclaim();
-        if let Some(kind) = self.assembling.take() {
-            self.delivered = true;
-            let payload = match kind {
-                MessageKind::Text => Payload::Text(&self.text),
-                MessageKind::Binary => Payload::Binary(&self.bytes),
+        // Only after `next_message` is there a buffer to reclaim or hand out.
+        if (self.delivered || self.assembling.is_some()) && self.hand_over() {
+            let payload = match self.assembling.take() {
+                Some(MessageKind::Text) => Payload::Text(&self.text),
+                _ => Payload::Binary(&self.bytes),
             };
             return Ok(Some(Event::Data(Data {
                 payload,
@@ -627,6 +639,17 @@ impl Decoder {
         }
         self.frames.limit = u64::MAX;
         self.frames.next_event()
+    }
+
+    // Reclaim the buffer, and whether it holds an unfinished message to hand
+    // out as a piece. Out of line, so that reading pieces stays small.
+    #[cold]
+    #[inline(never)]
+    fn hand_over(&mut self) -> bool {
+        self.reclaim();
+        let unfinished = self.assembling.is_some() && self.frames.failed.is_none();
+        self.delivered = unfinished;
+        unfinished
     }
 
     // Clear the buffer once what it held was handed out, moving a string's
@@ -718,10 +741,15 @@ impl Decoder {
                 }
             }
         };
+        // A message the close interrupted is never delivered.
+        if matches!(found, Found::Close(_)) && self.assembling.take().is_some() {
+            self.delivered = true;
+        }
         let control = &self.control[..self.control_length];
         Ok(match found {
             Found::Pending => None,
-            Found::Whole => self.frames.next_event()?.map(Message::whole),
+            // The frame was started above, so its payload is read directly.
+            Found::Whole => self.frames.payload()?.map(Message::whole),
             Found::Assembled(kind) => {
                 self.delivered = true;
                 Some(match kind {
