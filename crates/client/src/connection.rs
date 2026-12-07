@@ -3,7 +3,7 @@
 
 use crate::{
     Endpoint, Error, Options,
-    driver::{Queue, checked, lock},
+    driver::{Lifetime, Queue, checked, lock},
     writable::{
         COMPLETE, ExchangeCompletion, FINALIZE, Open, OpenFactory, Opening, Return, ReturnTo,
     },
@@ -123,7 +123,7 @@ pub(crate) async fn run<'scope, S>(
     options: Options,
     build: MultiplexBuildPermit<Connection<'scope>>,
     cancellation: Cancellation,
-    lifetime: Cancellation,
+    lifetime: Lifetime,
     ready: oneshot::Sender<Result<(), Error>>,
     queue: Weak<Queue<'scope>>,
 ) where
@@ -136,7 +136,8 @@ pub(crate) async fn run<'scope, S>(
     S::Socket: 'static,
 {
     // The connection's waits share one registration with each of its signals.
-    let (cancellation, lifetime) = (cancellation.watch(), lifetime.watch());
+    // A stop ends its session once no exchange holds it.
+    let (cancellation, stop) = (cancellation.watch(), lifetime.stop.watch());
     let connection = Connection::new();
     let mut owner = Owner {
         connection: connection.clone(),
@@ -165,8 +166,11 @@ pub(crate) async fn run<'scope, S>(
                 .await
                 .map_err(|error| Error::connect(address, error))?;
             let selected = transport.negotiated_protocol().map(<[u8]>::to_vec);
+            // The TLS lanes finish the exchange in progress under the deferred
+            // `io`; plain exchanges use their own signals, children of it.
+            let io = lifetime.io.watch();
             return transport
-                .with_duplex(scheduler, &lifetime, |reader, writer| async {
+                .with_duplex(scheduler, &io, |reader, writer| async {
                     let protocol = options.protocols.negotiated(selected.as_deref())?;
                     match protocol {
                         HttpProtocol::Http1 => {
@@ -179,7 +183,7 @@ pub(crate) async fn run<'scope, S>(
                                 &mut build,
                                 &mut ready,
                                 &cancellation,
-                                &lifetime,
+                                &stop,
                                 queue.clone(),
                             )
                             .await
@@ -221,7 +225,7 @@ pub(crate) async fn run<'scope, S>(
                     &mut build,
                     &mut ready,
                     &cancellation,
-                    &lifetime,
+                    &stop,
                     queue.clone(),
                 )
                 .await
@@ -480,7 +484,7 @@ async fn session<'scope, R, W>(
     build: &mut Option<MultiplexBuildPermit<Connection<'scope>>>,
     ready: &mut Option<oneshot::Sender<Result<(), Error>>>,
     cancellation: &Cancellation,
-    lifetime: &Cancellation,
+    stop: &Cancellation,
     queue: Weak<Queue<'scope>>,
 ) -> Result<(), Error>
 where
@@ -493,15 +497,28 @@ where
         return Err(Error::Cancelled);
     }
     // Install the selected connection before publication; no admitted caller
-    // can see a connection without its codec storage.
-    // The pool closes only once the driver's cancellation, which construction
-    // inherits from its waiting request, has been cancelled, and that was
-    // checked above with no wait since, so the pool is still open.
-    let registration = build
-        .take()
-        .unwrap()
-        .commit(owner.connection.clone(), Admission::concurrent(0))
-        .expect("the pool closes only after construction is cancelled");
+    // can see a connection without its codec storage. A stop closes the pool,
+    // so a connection established after it can never be used: abandon it,
+    // rather than wait for the call that opened it to notice the stop and
+    // cancel its construction. The pool can also close between that check and
+    // the commit, in which case the connection enters retirement, as a late
+    // commit does. Either way the stop is not a failure of the connection, so
+    // the session ends normally, and `run` reports the client closed to the
+    // waiting call. Construction stays charged until `run` drops the permit.
+    let registration = if stop.is_cancelled() {
+        None
+    } else {
+        build
+            .take()
+            .unwrap()
+            .commit(owner.connection.clone(), Admission::concurrent(0))
+            .ok()
+    };
+    let Some(registration) = registration else {
+        let _ = input.close().await;
+        let _ = output.close().await;
+        return Ok(());
+    };
     owner.registration = Some(registration.clone());
     let state = Arc::new(Http1Connection {
         codecs: Mutex::new(Codecs {
@@ -522,7 +539,7 @@ where
     let _ = ready.send(Ok(()));
     // Requests acquire the retained state directly on their calling tasks;
     // the session only keeps the connection until it is stopped.
-    owner.connection.stopped(lifetime).await;
+    owner.connection.stopped(stop).await;
     state.registration.retire();
     state.close().await
 }

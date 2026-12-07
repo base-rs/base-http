@@ -9,11 +9,11 @@ use base_http::{
 };
 use base_http_client::{Client, Endpoint, Error, Options};
 use base_scheduler::{
-    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, Cancelled, IoBuf, IoBufSequence,
-    IoBufSequenceMut, OperationError, OperationResult, SocketAddress, SocketClose, SocketConnect,
-    SocketDomain, SocketGetOption, SocketOpen, SocketOperation, SocketProtocol, SocketRecvFlags,
-    SocketRecvResult, SocketSendFlags, SocketSetOption, SocketStreamReader, SocketStreamReading,
-    SocketStreamWriter, SocketStreamWriting, SocketType, TcpNoDelay,
+    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, Cancelled, Clock, IoBuf,
+    IoBufSequence, IoBufSequenceMut, OperationError, OperationResult, SocketAddress, SocketClose,
+    SocketConnect, SocketDomain, SocketGetOption, SocketOpen, SocketOperation, SocketProtocol,
+    SocketRecvFlags, SocketRecvResult, SocketSendFlags, SocketSetOption, SocketStreamReader,
+    SocketStreamReading, SocketStreamWriter, SocketStreamWriting, SocketType, TcpNoDelay,
 };
 use base_scheduler_native::{NativeScheduler, NativeSocket};
 use futures_channel::oneshot;
@@ -83,7 +83,8 @@ where
         + SocketClose
         + SocketSetOption<TcpNoDelay>
         + SocketStreamReading
-        + SocketStreamWriting,
+        + SocketStreamWriting
+        + Clock,
     S::Socket: 'static,
 {
     let options = Options {
@@ -109,7 +110,8 @@ where
         + SocketClose
         + SocketSetOption<TcpNoDelay>
         + SocketStreamReading
-        + SocketStreamWriting,
+        + SocketStreamWriting
+        + Clock,
     S::Socket: 'static,
 {
     let (client, driver) = Client::new(scheduler, Endpoint::new(address), options).unwrap();
@@ -180,6 +182,18 @@ impl<'a> Faults<'a> {
 }
 impl SocketOperation for Faults<'_> {
     type Socket = NativeSocket;
+}
+impl Clock for Faults<'_> {
+    fn now(&self) -> std::time::Instant {
+        self.inner.now()
+    }
+    fn sleep_until(
+        &self,
+        deadline: std::time::Instant,
+        cancellation: &Cancellation,
+    ) -> impl Future<Output = OperationResult<()>> + Send {
+        self.inner.sleep_until(deadline, cancellation)
+    }
 }
 impl BufferPooling for Faults<'_> {
     type Pool = <NativeScheduler as BufferPooling>::Pool;

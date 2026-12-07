@@ -124,16 +124,31 @@ impl<'scope> Client<'scope> {
             .authority
             .get_or_insert_with(|| self.endpoint.authority.clone());
         let pending = Pending::new(self.queue.clone())?;
-        let local = self.context.cancellation.child();
+        let lifetime = match self.context.lifetime() {
+            Some(lifetime) => lifetime,
+            None => {
+                self.context
+                    .published_lifetime(&self.queue, cancellation)
+                    .await?
+            }
+        };
+        // A stop ends acquisition, while the exchange, once open, finishes
+        // under the driver's I/O signal until the stop is forced.
+        let local = lifetime.io.child();
         let mut guard = CancelOnDrop(local.clone(), true);
         let active = checked(
-            checked(self.context.acquire(&local), &self.context.cancellation),
+            checked(self.context.acquire(&local), &lifetime.stop),
             cancellation,
         )
         .await
         .map_err(|error| match error {
-            // A dropped driver closed the client; a cancelled one reports cancellation.
-            Error::Cancelled if self.queue.is_abandoned() && !cancellation.is_cancelled() => {
+            // A dropped driver, or a stop not yet forced, closed the client to
+            // new calls; a forced or cancelled one reports cancellation.
+            Error::Cancelled
+                if !cancellation.is_cancelled()
+                    && (self.queue.is_abandoned()
+                        || (lifetime.stop.is_cancelled() && !lifetime.io.is_cancelled())) =>
+            {
                 Error::Closed
             }
             error => error,
