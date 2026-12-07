@@ -48,6 +48,22 @@ pub struct Options {
     /// This is a best-effort latency hint: a socket that rejects it is still
     /// served.
     pub tcp_nodelay: bool,
+    /// How long a connection the server closes lingers: having ended its
+    /// output, it reads and discards input until the client closes too, so
+    /// that unread input, such as a request body the handler did not read,
+    /// cannot make the transport reset the connection and discard the end of
+    /// the last response, as RFC 9112 §9.6 describes. Time is the only bound,
+    /// so an upload of any size is discarded until it ends or the time passes.
+    /// Over plain TCP it bounds ending the output too; over TLS, delivering
+    /// `close_notify` to a client that has stopped reading waits, as it did
+    /// before lingering, until the stop is forced.
+    ///
+    /// A lingering connection still holds its place in `max_connections`, and
+    /// a graceful stop lets connections linger too, so a stop without a
+    /// deadline can take up to this long for a client that does not close.
+    /// Forcing a stop ends lingering at once. Zero closes at once, and a time
+    /// too large for the scheduler's clock lingers until the client closes.
+    pub linger_time: Duration,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -56,6 +72,7 @@ impl Default for Options {
             protocols: base_http_protocol::HttpProtocols::default(),
             max_connections: 256,
             tcp_nodelay: true,
+            linger_time: Duration::from_secs(2),
         }
     }
 }
@@ -187,7 +204,8 @@ where
         + SocketStreamWriting
         + SocketClose
         + SocketPeerAddress
-        + SocketLocalAddress,
+        + SocketLocalAddress
+        + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
     S: Sync,
@@ -210,7 +228,8 @@ where
         + SocketStreamWriting
         + SocketClose
         + SocketPeerAddress
-        + SocketLocalAddress,
+        + SocketLocalAddress
+        + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
 {
@@ -266,7 +285,8 @@ where
         + SocketStreamWriting
         + SocketClose
         + SocketPeerAddress
-        + SocketLocalAddress,
+        + SocketLocalAddress
+        + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
 {
@@ -301,6 +321,7 @@ where
                 Signals { stop, io },
                 &mut progress,
                 &Scheme::HTTP,
+                scheduler,
             )
             .await
     }
@@ -533,8 +554,9 @@ impl<'h, H, Socket> Server<'h, H, Socket> {
     /// spawned ones.
     ///
     /// A graceful stop, requested with [`Cancellation::cancel_by`], also stops
-    /// acceptance and closes the listener, and ends idle connections at once,
-    /// but lets each exchange in progress finish, with `Connection: close`,
+    /// acceptance and closes the listener, and closes idle connections, each
+    /// lingering for its client as any connection the server closes does. It
+    /// lets each exchange in progress finish, with `Connection: close`,
     /// including a request already sent. A handler that never
     /// finishes by itself, such as a streamed response, learns of the stop
     /// through its cancellation's [`stop_requested`](Cancellation::stop_requested).
@@ -543,7 +565,8 @@ impl<'h, H, Socket> Server<'h, H, Socket> {
     /// [`Cancellation::cancel`] forces them at once; either way, connections cut
     /// off mid-exchange are counted in [`Statistics::forced_connections`]. A
     /// stop without a deadline waits for every exchange in progress to finish,
-    /// however long it takes, so give it a deadline unless every handler is
+    /// however long it takes, and for each closing connection's linger, so give
+    /// it a deadline unless every handler is
     /// known to finish. Individual peer and handler failures are counted without
     /// stopping other peers; a spawned connection that panics is counted as a
     /// failed connection.
@@ -818,7 +841,8 @@ where
         + SocketStreamWriting
         + SocketClose
         + SocketPeerAddress
-        + SocketLocalAddress,
+        + SocketLocalAddress
+        + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
     S: Sync,
@@ -842,7 +866,8 @@ where
         + SocketStreamWriting
         + SocketClose
         + SocketPeerAddress
-        + SocketLocalAddress,
+        + SocketLocalAddress
+        + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
 {
@@ -872,7 +897,8 @@ where
         + SocketStreamWriting
         + SocketClose
         + SocketPeerAddress
-        + SocketLocalAddress,
+        + SocketLocalAddress
+        + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
 {
@@ -903,6 +929,7 @@ where
                     Signals { stop, io },
                     &mut progress,
                     &Scheme::HTTPS,
+                    scheduler,
                 )
                 .await
         })

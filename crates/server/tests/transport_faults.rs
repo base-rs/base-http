@@ -287,10 +287,12 @@ impl SocketAccept for Memory {
     }
 }
 
-// Accept never fails transiently here, so serving never waits on the clock.
+// Accept never fails transiently here, and these writers cannot end their
+// output, so connections never linger: serving reads the clock when it closes a
+// connection, but never waits on it.
 impl Clock for Memory {
     fn now(&self) -> Instant {
-        unreachable!("no accept backoff")
+        Instant::now()
     }
     async fn sleep_until(&self, _: Instant, _: &Cancellation) -> OperationResult<()> {
         unreachable!("no accept backoff")

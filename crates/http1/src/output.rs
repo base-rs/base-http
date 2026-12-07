@@ -56,6 +56,8 @@ pub struct ResponseWriter<W> {
     writer: W,
     pending: Vec<u8>,
     usable: bool,
+    // Whether every message begun has been written whole.
+    complete: bool,
     continue_sent: bool,
 }
 
@@ -65,8 +67,15 @@ impl<W: WritableStream> ResponseWriter<W> {
             writer,
             pending: Vec::new(),
             usable: true,
+            complete: true,
             continue_sent: false,
         }
+    }
+
+    /// Whether every message begun has been written whole, so that ending the
+    /// output now cannot make a message cut short look complete to the peer.
+    pub fn is_complete(&self) -> bool {
+        self.complete
     }
     /// Whether another message can be written. A failed write which leaves output usable wrote none of its message, so the owner can still send a different response.
     pub fn is_usable(&self) -> bool {
@@ -90,9 +99,12 @@ impl<W: WritableStream> ResponseWriter<W> {
             return Err(Error::Invalid("response output is not reusable"));
         }
         self.usable = false;
+        self.complete = false;
         self.write_start_line(status, Version::Http11);
         self.buffer(b"Content-Length: 0\r\nConnection: close\r\n\r\n");
-        self.flush(cancellation).await
+        self.flush(cancellation).await?;
+        self.complete = true;
+        Ok(())
     }
 
     pub(crate) async fn write_all(
@@ -280,6 +292,7 @@ impl<W: WritableStream> ResponseWriter<W> {
                     .await?;
             }
             self.usable = false;
+            self.complete = false;
             self.write_plan(&plan, cancellation).await?;
             if plan.tunnel {
                 // Commit the handshake before the first potentially blocking input read.
@@ -296,6 +309,7 @@ impl<W: WritableStream> ResponseWriter<W> {
         self.write_body(&mut response.body, encoding, cancellation)
             .await?;
         self.usable = persistent;
+        self.complete = true;
         self.continue_sent = false;
         Ok(persistent)
     }
@@ -305,11 +319,13 @@ impl<W: WritableStream> ResponseWriter<W> {
             return Err(Error::Invalid("output is not reusable"));
         }
         self.usable = false;
+        self.complete = false;
         Ok(())
     }
 
     pub(crate) fn completed(&mut self, persistent: bool) {
         self.usable = persistent;
+        self.complete = true;
     }
 
     pub(crate) async fn flush(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
@@ -358,6 +374,19 @@ impl<W: WritableStream> ResponseWriter<W> {
         Ok(())
     }
 
+    /// End the output, telling the peer no more follows while input keeps
+    /// working, as [`WritableStream::finish`] does. Every message is sent when
+    /// it is written, so output only remains pending after a failed write,
+    /// which left its message incomplete; it is discarded, as by `close`. Check
+    /// [`is_complete`](Self::is_complete) first, since ending output after an
+    /// incomplete message can make it look complete. No further message can be
+    /// written.
+    pub async fn finish(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
+        self.usable = false;
+        self.pending.clear();
+        Ok(self.writer.finish(cancellation).await?)
+    }
+
     pub async fn close(&mut self) -> io::Result<()> {
         self.usable = false;
         self.pending.clear();
@@ -397,6 +426,7 @@ impl<W: WritableStream> InterimHandler for InterimWriter<'_, W> {
         }
         wire::output_fields(response.fields.pairs())?;
         self.output.usable = false;
+        self.output.complete = false;
         self.output.write_start_line(response.status, self.version);
         self.output
             .write_fields(response.fields.pairs(), cancellation)
@@ -407,6 +437,7 @@ impl<W: WritableStream> InterimHandler for InterimWriter<'_, W> {
             self.output.continue_sent = true;
         }
         self.output.usable = true;
+        self.output.complete = true;
         Ok(())
     }
 }
