@@ -22,7 +22,7 @@ pub use error::Error;
 use base_http::{Authority, Scheme};
 use base_pool::MultiplexPool;
 use base_scheduler::{
-    SocketClose, SocketConnect, SocketOpen, SocketSetOption, SocketStreamReading,
+    Clock, SocketClose, SocketConnect, SocketOpen, SocketSetOption, SocketStreamReading,
     SocketStreamWriting, TcpNoDelay,
 };
 use driver::Queue;
@@ -153,6 +153,7 @@ impl<'scope> Client<'scope> {
             + SocketSetOption<TcpNoDelay>
             + SocketStreamReading
             + SocketStreamWriting
+            + Clock
             + 'scope,
         S::Socket: 'static,
     {
@@ -180,7 +181,10 @@ impl<'scope> Client<'scope> {
         self.pool.stats()
     }
     /// Reject new submissions, finish accepted calls, then retire connections.
-    /// Cancel the driver's lifetime signal to force active calls down.
+    /// To stop gracefully with a deadline, request a stop of the cancellation
+    /// given to [`Driver::run`] with
+    /// [`Cancellation::cancel_by`](base_scheduler::Cancellation::cancel_by); cancel it to
+    /// force active calls down at once.
     pub fn begin_close(&self) {
         self.queue.begin_close();
     }

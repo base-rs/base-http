@@ -3,7 +3,7 @@
 
 use crate::{
     Endpoint, Error, Options,
-    driver::{Queue, checked, lock},
+    driver::{LifetimeCell, Queue, checked, lock},
     writable::{
         COMPLETE, ExchangeCompletion, FINALIZE, Open, OpenFactory, Opening, Return, ReturnTo,
     },
@@ -123,7 +123,7 @@ pub(crate) async fn run<'scope, S>(
     options: Options,
     build: MultiplexBuildPermit<Connection<'scope>>,
     cancellation: Cancellation,
-    lifetime: Cancellation,
+    lifetime: LifetimeCell,
     ready: oneshot::Sender<Result<(), Error>>,
     queue: Weak<Queue<'scope>>,
 ) where
@@ -135,8 +135,13 @@ pub(crate) async fn run<'scope, S>(
         + SocketStreamWriting,
     S::Socket: 'static,
 {
+    // Only the running driver places connections, so its lifetime is published.
+    let lifetime = lifetime
+        .get()
+        .expect("connections run only under a running driver");
     // The connection's waits share one registration with each of its signals.
-    let (cancellation, lifetime) = (cancellation.watch(), lifetime.watch());
+    // A stop ends its session once no exchange holds it.
+    let (cancellation, stop) = (cancellation.watch(), lifetime.stop.watch());
     let connection = Connection::new();
     let mut owner = Owner {
         connection: connection.clone(),
@@ -165,8 +170,11 @@ pub(crate) async fn run<'scope, S>(
                 .await
                 .map_err(|error| Error::connect(address, error))?;
             let selected = transport.negotiated_protocol().map(<[u8]>::to_vec);
+            // The TLS lanes finish the exchange in progress under the deferred
+            // `io`; plain exchanges use their own signals, children of it.
+            let io = lifetime.io.watch();
             return transport
-                .with_duplex(scheduler, &lifetime, |reader, writer| async {
+                .with_duplex(scheduler, &io, |reader, writer| async {
                     let protocol = options.protocols.negotiated(selected.as_deref())?;
                     match protocol {
                         HttpProtocol::Http1 => {
@@ -179,7 +187,7 @@ pub(crate) async fn run<'scope, S>(
                                 &mut build,
                                 &mut ready,
                                 &cancellation,
-                                &lifetime,
+                                &stop,
                                 queue.clone(),
                             )
                             .await
@@ -221,7 +229,7 @@ pub(crate) async fn run<'scope, S>(
                     &mut build,
                     &mut ready,
                     &cancellation,
-                    &lifetime,
+                    &stop,
                     queue.clone(),
                 )
                 .await

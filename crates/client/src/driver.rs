@@ -4,7 +4,7 @@
 use crate::{Connection, Endpoint, Error, Options, connection};
 use base_pool::{Acquisition, MultiplexBuildPermit, MultiplexPool, MultiplexUse};
 use base_scheduler::{
-    Cancellation, Parent, SocketClose, SocketConnect, SocketOpen, SocketSetOption,
+    Cancellation, Clock, Parent, SocketClose, SocketConnect, SocketOpen, SocketSetOption,
     SocketStreamReading, SocketStreamWriting, TcpNoDelay,
 };
 use event_listener::Event;
@@ -15,7 +15,7 @@ use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
     pin::{Pin, pin},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::AtomicUsize},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, atomic::AtomicUsize},
     task::Poll,
 };
 
@@ -82,6 +82,9 @@ impl<'scope> Queue<'scope> {
     fn end(&self) {
         lock(&self.state).ended = true;
     }
+    fn is_closed(&self) -> bool {
+        lock(&self.state).closed
+    }
     pub fn begin_close(&self) {
         lock(&self.state).closed = true;
         self.changed.notify(usize::MAX);
@@ -131,12 +134,59 @@ impl Drop for Pending<'_> {
     }
 }
 
+/// The driver's signals, made when it runs as children of its caller's
+/// cancellation. A stop request reaches `stop`, which ends waits for new work:
+/// acquiring a connection and an idle connection's session. `io`, a deferred
+/// child of `stop`, governs what finishes an exchange in progress, and is
+/// cancelled only when the stop is forced.
+pub(crate) struct Lifetime {
+    pub stop: Cancellation,
+    pub io: Cancellation,
+}
+
+/// Where the running driver publishes its [`Lifetime`] for connections and calls.
+pub(crate) type LifetimeCell = Arc<OnceLock<Lifetime>>;
+
+// Forces the driver's stop at its deadline, on the client's scheduler.
+type Enforcer<'scope> = Box<dyn Fn(Cancellation) -> Work<'scope, ()> + Send + Sync + 'scope>;
+
 pub(crate) struct Context<'scope> {
     pool: MultiplexPool<Connection<'scope>>,
     factory: Factory<'scope>,
-    pub(crate) cancellation: Cancellation,
+    lifetime: LifetimeCell,
+    enforcer: Enforcer<'scope>,
 }
 impl<'scope> Context<'scope> {
+    /// The driver's signals, waiting until it runs, as a call must before it
+    /// can acquire a connection. A client closed first reports it.
+    pub(crate) async fn lifetime(
+        &self,
+        queue: &Queue<'scope>,
+        cancellation: &Cancellation,
+    ) -> Result<&Lifetime, Error> {
+        // Once the driver runs, every call takes this path.
+        if let Some(lifetime) = self.lifetime.get() {
+            return Ok(lifetime);
+        }
+        loop {
+            // Register before checking, so that publication is not missed.
+            event_listener::listener!(queue.changed => listener);
+            if let Some(lifetime) = self.lifetime.get() {
+                return Ok(lifetime);
+            }
+            if queue.is_closed() {
+                return Err(Error::Closed);
+            }
+            checked(
+                async {
+                    listener.await;
+                    Ok(())
+                },
+                cancellation,
+            )
+            .await?;
+        }
+    }
     pub(crate) async fn acquire(
         &self,
         cancellation: &Cancellation,
@@ -191,7 +241,6 @@ impl<'scope> Context<'scope> {
 pub struct Driver<'scope> {
     queue: Arc<Queue<'scope>>,
     context: Arc<Context<'scope>>,
-    cancellation: Cancellation,
     abandon: Box<dyn Fn() + Send + Sync + 'scope>,
 }
 impl<'scope> Driver<'scope> {
@@ -205,6 +254,14 @@ impl<'scope> Driver<'scope> {
     /// retirement of every connection; queued calls and deferred closing stay
     /// within it. A connection that cannot be spawned, as when the scheduler is
     /// closed, is reported closed to the call that opened it.
+    ///
+    /// A graceful stop of `cancellation`, requested with
+    /// [`Cancellation::cancel_by`], closes the client to new calls, which
+    /// report [`Error::Closed`], and closes idle connections at once, while each
+    /// call in progress, including a response body still being read, finishes.
+    /// This future forces the rest at the stop's deadline, after which they
+    /// report [`Error::Cancelled`], and returns once every connection has
+    /// retired. [`Cancellation::cancel`] still stops at once.
     pub fn run<P: Parent<'scope>>(
         self,
         parent: P,
@@ -221,12 +278,26 @@ async fn drive<'scope, P: Parent<'scope>>(
     parent: P,
     cancellation: &Cancellation,
 ) -> Result<(), Error> {
+    // The lifetime follows the caller's cancellation, including a graceful
+    // stop, without any copying of its state.
+    let stop = cancellation.child();
+    let lifetime = Lifetime {
+        stop: stop.clone(),
+        io: stop.deferred_child(),
+    };
+    if driver.context.lifetime.set(lifetime).is_err() {
+        unreachable!("a driver runs once");
+    }
+    // Calls waiting for the driver can now acquire connections.
+    driver.queue.changed.notify(usize::MAX);
     let mut work = pin!(run(driver.queue.clone(), driver.context.clone(), parent));
-    let mut cancelled = pin!(cancellation.cancelled());
+    // This owner forces its stop at the stop's deadline.
+    let mut enforcing = Some((driver.context.enforcer)(stop));
     poll_fn(|cx| {
-        if !driver.cancellation.is_cancelled() && cancelled.as_mut().poll(cx).is_ready() {
-            driver.queue.end();
-            driver.cancellation.cancel();
+        if let Some(enforce) = &mut enforcing
+            && enforce.as_mut().poll(cx).is_ready()
+        {
+            enforcing = None;
         }
         work.as_mut().poll(cx)
     })
@@ -234,7 +305,9 @@ async fn drive<'scope, P: Parent<'scope>>(
 }
 impl Drop for Driver<'_> {
     fn drop(&mut self) {
-        self.cancellation.cancel();
+        if let Some(lifetime) = self.context.lifetime.get() {
+            lifetime.stop.cancel();
+        }
         (self.abandon)();
     }
 }
@@ -258,6 +331,7 @@ where
         + SocketSetOption<TcpNoDelay>
         + SocketStreamReading
         + SocketStreamWriting
+        + Clock
         + 'scope,
     S::Socket: 'static,
 {
@@ -276,9 +350,9 @@ where
         handles: AtomicUsize::new(1),
         limit: options.max_requests,
     });
-    let cancellation = Cancellation::new();
+    let lifetime = LifetimeCell::default();
     let weak_queue = Arc::downgrade(&queue);
-    let connection_lifetime = cancellation.clone();
+    let connection_lifetime = lifetime.clone();
     let factory = Box::new(move |build, cancelled: Cancellation| {
         let options = options.clone();
         let endpoint = endpoint.clone();
@@ -304,17 +378,20 @@ where
             established.await.unwrap_or(Err(Error::Closed))
         }) as Work<'scope, _>
     });
+    let enforcer: Enforcer<'scope> = Box::new(move |stop: Cancellation| {
+        Box::pin(async move { stop.enforce_deadline(scheduler).await })
+    });
     let context = Arc::new(Context {
         pool: pool.clone(),
         factory,
-        cancellation: cancellation.clone(),
+        lifetime,
+        enforcer,
     });
     let abandoned = queue.clone();
     let abandoned_pool = pool.clone();
     let driver = Driver {
         queue: queue.clone(),
         context: context.clone(),
-        cancellation,
         abandon: Box::new(move || {
             abandoned.abandon();
             abandoned_pool.begin_close();
@@ -338,7 +415,14 @@ async fn run<'scope, P: Parent<'scope>>(
     let mut connections = FuturesUnordered::new();
     let cleanup_context = context.clone();
     let mut cleanup = pin!(cleanup_context.cleanup());
-    let mut cancellation = pin!(context.cancellation.cancelled());
+    let mut cancellation = pin!(
+        context
+            .lifetime
+            .get()
+            .expect("the driver publishes its lifetime before running")
+            .stop
+            .cancelled()
+    );
     let mut stopping = false;
     let mut cleaned = None;
     loop {
@@ -368,6 +452,8 @@ async fn run<'scope, P: Parent<'scope>>(
         let finished = poll_fn(|cx| {
             if !stopping && cancellation.as_mut().poll(cx).is_ready() {
                 stopping = true;
+                // A driver dropped from now on reports waiting calls cancelled.
+                queue.end();
                 queue.begin_close();
                 context.pool.begin_close();
             }
