@@ -64,8 +64,9 @@ fn frame(encoder: &mut Encoder, kind: MessageKind, last: bool, payload: &[u8]) -
     frame
 }
 
-// Chunks of single-frame messages, fragmented messages split between chunks,
-// and control frames, as a server receives them.
+// Chunks of single-frame messages, fragmented text and binary messages split
+// between chunks, assembled in turn in one buffer, and control frames, as a
+// server receives them.
 fn chunks() -> Vec<Vec<u8>> {
     let mut encoder = Encoder::new(Role::Client);
     let mut first = frame(&mut encoder, MessageKind::Text, true, "héllo".as_bytes());
@@ -81,29 +82,53 @@ fn chunks() -> Vec<Vec<u8>> {
     first.extend(&ping[..3]);
     let mut second = ping[3..].to_vec();
     second.extend(frame(&mut encoder, MessageKind::Text, true, b"mented"));
-    vec![first, second]
+    second.extend(frame(&mut encoder, MessageKind::Binary, false, &[2; 100]));
+    let mut third = frame(&mut encoder, MessageKind::Binary, true, &[3; 50]);
+    third.extend(frame(
+        &mut encoder,
+        MessageKind::Text,
+        false,
+        "zwei".as_bytes(),
+    ));
+    third.extend(frame(
+        &mut encoder,
+        MessageKind::Text,
+        true,
+        "drei".as_bytes(),
+    ));
+    vec![first, second, third]
 }
 
 #[test]
 fn decoding_in_steady_state_allocates_nothing_per_frame() {
     let rounds = 100;
     let input: Vec<Vec<Vec<u8>>> = (0..rounds + 1).map(|_| chunks()).collect();
-    for by_message in [true, false] {
+    // By message, by piece, and switching between the two, which hands a
+    // partly assembled message over as a piece.
+    for reading in ["messages", "pieces", "mixed"] {
         let mut input = input.clone().into_iter();
         let mut decoder = Decoder::new(Role::Server);
         let read = |decoder: &mut Decoder, chunks: Vec<Vec<u8>>| {
             let mut count = 0;
+            let mut by_message = reading != "pieces";
             for chunk in chunks {
                 decoder.push(chunk);
-                if by_message {
-                    while let Some(message) = decoder.next_message().unwrap() {
-                        assert!(!matches!(message, Message::Close(_)));
-                        count += 1;
+                loop {
+                    let more = if by_message {
+                        let message = decoder.next_message().unwrap();
+                        assert!(!matches!(message, Some(Message::Close(_))));
+                        message.is_some()
+                    } else {
+                        let event = decoder.next_event().unwrap();
+                        assert!(!matches!(event, Some(Event::Close(_))));
+                        event.is_some()
+                    };
+                    if !more {
+                        break;
                     }
-                } else {
-                    while let Some(event) = decoder.next_event().unwrap() {
-                        assert!(!matches!(event, Event::Close(_)));
-                        count += 1;
+                    count += 1;
+                    if reading == "mixed" {
+                        by_message = !by_message;
                     }
                 }
             }
@@ -117,8 +142,8 @@ fn decoding_in_steady_state_allocates_nothing_per_frame() {
             count += read(&mut decoder, chunks);
         }
         // Dropping each chunk deallocates, which is not counted.
-        assert_eq!(allocations(), before, "by message: {by_message}");
-        assert!(count >= rounds * 4);
+        assert_eq!(allocations(), before, "reading {reading}");
+        assert!(count >= rounds * 6);
     }
 }
 

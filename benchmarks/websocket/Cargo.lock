@@ -33,6 +33,7 @@ dependencies = [
  "base-http-websocket",
  "fastwebsockets",
  "futures-lite",
+ "libc",
  "tokio",
  "tungstenite",
 ]

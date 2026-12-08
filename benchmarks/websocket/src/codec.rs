@@ -282,6 +282,16 @@ fn unmask(size: usize, budget: Duration) {
 }
 
 fn main() {
+    // Decoding frees each chunk as the next is pushed, inside the timed
+    // region. glibc returns memory to the system when the top of its heap is
+    // free beyond a threshold, which made a case run alone 40 times slower
+    // than within a full run; never trimming makes freeing a chunk cost the
+    // same in both.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only sets an allocator parameter, before any thread starts.
+    unsafe {
+        libc::mallopt(libc::M_TRIM_THRESHOLD, i32::MAX);
+    }
     let seconds: f64 = std::env::args()
         .nth(1)
         .map(|seconds| seconds.parse().expect("seconds per case"))

@@ -767,3 +767,16 @@ fn failures_after_an_assembled_message_are_reported() {
         assert!(decoder.next_message().is_err());
     }
 }
+
+#[test]
+fn pieces_read_after_a_message_are_not_limited() {
+    let mut decoder = Decoder::new(Role::Client).with_message_limit(4);
+    let mut bytes = raw(FIN | TEXT, b"ok", None);
+    bytes.extend(raw(FIN | BINARY, &[1; 10], None));
+    decoder.push(bytes);
+    assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("ok")));
+    let Some(Event::Data(data)) = decoder.next_event().unwrap() else {
+        panic!("a piece");
+    };
+    assert_eq!(data.payload.as_bytes(), [1; 10]);
+}

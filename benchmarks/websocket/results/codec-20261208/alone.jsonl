@@ -1,0 +1,2 @@
+{"case":"decode-event","size":65536,"masked":false,"ns_per_frame":135.85,"gib_per_second":450.158}
+{"case":"decode-event","size":1024,"masked":true,"ns_per_frame":90.00,"gib_per_second":10.700}
