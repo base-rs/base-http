@@ -1,0 +1,20 @@
+[package]
+name = "base-http-websocket-benchmark"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "codec"
+path = "src/codec.rs"
+
+[dependencies]
+base-http-websocket = { path = "../../crates/websocket" }
+# Compared for unmasking only.
+fastwebsockets = { version = "=0.10.0", default-features = false }
+
+[profile.release]
+debug = 1

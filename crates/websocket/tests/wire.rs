@@ -442,7 +442,7 @@ fn the_decoder_describes_itself() {
 
 #[test]
 fn masking_matches_its_definition_at_every_offset() {
-    for length in 0..40 {
+    for length in 0..100 {
         for offset in 0..8 {
             let data: Vec<u8> = (0..length).map(|index| index as u8).collect();
             let mut masked = data.clone();
@@ -745,4 +745,25 @@ fn a_header_read_as_a_piece_is_still_limited_as_a_message() {
         decoder.next_message().unwrap_err().code(),
         CloseCode::MESSAGE_TOO_BIG
     );
+}
+
+#[test]
+fn failures_after_an_assembled_message_are_reported() {
+    // A header breaking the rules, and text that is not UTF-8 in a frame
+    // whole within the chunk.
+    for bad in [
+        raw(FIN | 0x40 | TEXT, b"a", None),
+        raw(FIN | TEXT, b"\xff", None),
+    ] {
+        let mut decoder = Decoder::new(Role::Client);
+        let mut bytes = raw(TEXT, b"one ", None);
+        bytes.extend(raw(FIN | CONTINUATION, b"two", None));
+        bytes.extend(bad);
+        decoder.push(bytes);
+        assert_eq!(
+            decoder.next_message().unwrap(),
+            Some(Message::Text("one two"))
+        );
+        assert!(decoder.next_message().is_err());
+    }
 }

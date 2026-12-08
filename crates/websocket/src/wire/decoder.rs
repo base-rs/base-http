@@ -677,8 +677,18 @@ impl Decoder {
     /// length that would exceed it. Called after pieces of a message were read
     /// with [`next_event`](Self::next_event), it returns the rest of it.
     pub fn next_message(&mut self) -> Result<Option<Message<'_>>, ProtocolError> {
-        self.reclaim();
         self.frames.limit = self.limit as u64;
+        // Most messages are single frames within one chunk, returned borrowed
+        // without the loop that assembles the others.
+        if !self.delivered && self.assembling.is_none() {
+            if !self.frames.advance()? {
+                return Ok(None);
+            }
+            if self.frames.whole_frame_ready() {
+                return Ok(self.frames.payload()?.map(Message::whole));
+            }
+        }
+        self.reclaim();
         let found = loop {
             // Start the next frame, to see whether it is whole within the chunk.
             if self.assembling.is_none() {
@@ -747,7 +757,7 @@ impl Decoder {
         if matches!(found, Found::Close(_)) && self.assembling.take().is_some() {
             self.delivered = true;
         }
-        let control = &self.control[..self.control_length];
+        let control = || &self.control[..self.control_length];
         Ok(match found {
             Found::Pending => None,
             // The frame was started above, so its payload is read directly.
@@ -759,11 +769,11 @@ impl Decoder {
                     MessageKind::Binary => Message::Binary(&self.bytes),
                 })
             }
-            Found::Ping => Some(Message::Ping(control)),
-            Found::Pong => Some(Message::Pong(control)),
+            Found::Ping => Some(Message::Ping(control())),
+            Found::Pong => Some(Message::Pong(control())),
             Found::Close(code) => Some(Message::Close(code.map(|code| CloseFrame {
                 code,
-                reason: str::from_utf8(control).unwrap_or_default(),
+                reason: str::from_utf8(control()).unwrap_or_default(),
             }))),
             Found::TooBig => return Err(fail(&mut self.frames.failed, too_big())),
         })

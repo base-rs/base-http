@@ -1,0 +1,139 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! The codec allocates nothing per frame in steady state: decoding pieces and
+//! whole messages, assembled or borrowed, and encoding headers and close
+//! payloads. Only the chunks the test itself builds allocate.
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+};
+
+use base_http_websocket::wire::{
+    CloseCode, ClosePayload, ControlKind, Decoder, Encoder, Event, Message, MessageKind, Role,
+    apply_mask,
+};
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+// Counts this thread's allocations, so that tests running beside it do not
+// disturb the count.
+struct Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        unsafe { System.realloc(pointer, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn allocations() -> usize {
+    ALLOCATIONS.with(Cell::get)
+}
+
+#[test]
+fn the_counter_counts() {
+    let before = allocations();
+    drop(std::hint::black_box(vec![0u8; 1]));
+    assert_eq!(allocations(), before + 1);
+}
+
+const KEY: [u8; 4] = [9, 8, 7, 6];
+
+// A client's masked frame.
+fn frame(encoder: &mut Encoder, kind: MessageKind, last: bool, payload: &[u8]) -> Vec<u8> {
+    let header = encoder.data(kind, last, payload.len(), Some(KEY));
+    let mut frame = header.as_ref().to_vec();
+    let start = frame.len();
+    frame.extend_from_slice(payload);
+    apply_mask(&mut frame[start..], KEY, 0);
+    frame
+}
+
+// Chunks of single-frame messages, fragmented messages split between chunks,
+// and control frames, as a server receives them.
+fn chunks() -> Vec<Vec<u8>> {
+    let mut encoder = Encoder::new(Role::Client);
+    let mut first = frame(&mut encoder, MessageKind::Text, true, "héllo".as_bytes());
+    first.extend(frame(&mut encoder, MessageKind::Binary, true, &[1; 300]));
+    first.extend(frame(&mut encoder, MessageKind::Text, false, b"frag"));
+    let mut ping = encoder
+        .control(ControlKind::Ping, 4, Some(KEY))
+        .as_ref()
+        .to_vec();
+    let start = ping.len();
+    ping.extend_from_slice(b"ping");
+    apply_mask(&mut ping[start..], KEY, 0);
+    first.extend(&ping[..3]);
+    let mut second = ping[3..].to_vec();
+    second.extend(frame(&mut encoder, MessageKind::Text, true, b"mented"));
+    vec![first, second]
+}
+
+#[test]
+fn decoding_in_steady_state_allocates_nothing_per_frame() {
+    let rounds = 100;
+    let input: Vec<Vec<Vec<u8>>> = (0..rounds + 1).map(|_| chunks()).collect();
+    for by_message in [true, false] {
+        let mut input = input.clone().into_iter();
+        let mut decoder = Decoder::new(Role::Server);
+        let read = |decoder: &mut Decoder, chunks: Vec<Vec<u8>>| {
+            let mut count = 0;
+            for chunk in chunks {
+                decoder.push(chunk);
+                if by_message {
+                    while let Some(message) = decoder.next_message().unwrap() {
+                        assert!(!matches!(message, Message::Close(_)));
+                        count += 1;
+                    }
+                } else {
+                    while let Some(event) = decoder.next_event().unwrap() {
+                        assert!(!matches!(event, Event::Close(_)));
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        // The first round grows the assembly buffer.
+        read(&mut decoder, input.next().unwrap());
+        let before = allocations();
+        let mut count = 0;
+        for chunks in input {
+            count += read(&mut decoder, chunks);
+        }
+        // Dropping each chunk deallocates, which is not counted.
+        assert_eq!(allocations(), before, "by message: {by_message}");
+        assert!(count >= rounds * 4);
+    }
+}
+
+#[test]
+fn encoding_allocates_nothing() {
+    let mut encoder = Encoder::new(Role::Client);
+    let mut payload = vec![0; 1024];
+    let before = allocations();
+    for _ in 0..100 {
+        let header = encoder.data(MessageKind::Binary, true, payload.len(), Some(KEY));
+        apply_mask(&mut payload, KEY, 0);
+        let mut close = ClosePayload::new(CloseCode::GOING_AWAY, "bye");
+        let control = encoder.control(ControlKind::Close, close.as_ref().len(), Some(KEY));
+        apply_mask(close.as_mut(), KEY, 0);
+        assert!(header.as_ref().len() + control.as_ref().len() > 0);
+    }
+    assert_eq!(allocations(), before);
+}
