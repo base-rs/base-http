@@ -1,0 +1,72 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! The WebSocket protocol without I/O.
+//!
+//! This module frames bytes without knowing where they come from, as
+//! `protocol-websocket` does for `async-websocket` in Ruby: it performs no I/O
+//! and uses no scheduler, so a session over Base HTTP bodies, a blocking
+//! thread or any other I/O model can drive it.
+//!
+//! - A [`Decoder`] is given each received chunk, owned, and returns what it
+//!   read: pieces of messages as [`Event`]s, borrowed from the chunk, or whole
+//!   [`Message`]s, assembled when they span frames or chunks. It unmasks payload
+//!   in place, checks text as UTF-8 as it arrives, and enforces RFC 6455's rules
+//!   and a message limit, failing with the close code each violation calls for.
+//! - An [`Encoder`] writes frame headers, as [`FrameHeader`] values that are
+//!   body data without allocating. [`apply_mask`] masks a client's payload in
+//!   place, and [`mask_into`] copies a borrowed one once while masking it.
+//!
+//! Neither allocates per frame: the decoder's only allocation is the buffer in
+//! which it assembles messages, which it reuses.
+
+mod close;
+mod decoder;
+mod encoder;
+mod error;
+mod frame;
+mod mask;
+mod utf8;
+
+pub use close::{CloseCode, CloseFrame, ClosePayload};
+pub use decoder::{Data, Decoder, Event, Message, Payload};
+pub use encoder::{Encoder, FrameHeader};
+pub use error::ProtocolError;
+pub use mask::{apply_mask, mask_into};
+
+/// Which end of a connection this is. It decides masking: a client masks every
+/// frame it sends and a server none, and each rejects frames masked the other
+/// way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    /// The end that opened the connection.
+    Client,
+    /// The end that accepted it.
+    Server,
+}
+
+/// Whether a message is text or binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MessageKind {
+    /// UTF-8 text.
+    Text,
+    /// Arbitrary bytes.
+    Binary,
+}
+
+/// The kind of a control frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ControlKind {
+    /// Starts or answers the closing handshake.
+    Close,
+    /// Asks the peer for a pong.
+    Ping,
+    /// Answers a ping, or serves as a heartbeat.
+    Pong,
+}
+
+/// The default limit on a message the [`Decoder`] assembles: 16 MiB.
+pub const DEFAULT_MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// The largest payload of a control frame.
+pub const MAX_CONTROL_PAYLOAD: usize = 125;

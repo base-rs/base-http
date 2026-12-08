@@ -370,6 +370,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-http-websocket"
+version = "0.0.0"
+dependencies = [
+ "base-http",
+]
+
+[[package]]
 name = "base-http1"
 version = "0.4.0"
 dependencies = [

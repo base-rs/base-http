@@ -1,0 +1,17 @@
+[package]
+name = "base-http-websocket"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+repository = "https://github.com/base-rs/base-http"
+description = "WebSocket over Base HTTP bodies, with a sans-IO frame codec"
+readme = "readme.md"
+keywords = ["websocket", "http", "codec", "rfc6455"]
+categories = ["web-programming::websocket", "network-programming"]
+# Unpublished until permessage-deflate lands, as the WebSocket design's roadmap
+# placement requires; the version then joins the workspace's.
+publish = false
+
+[dependencies]
+base-http = { version = "0.4.0", path = "../.." }

@@ -37,6 +37,7 @@ Create packages when their implementation starts, using sibling HTTP packages wi
 | M4 | Client/server orchestration and capacity-one multiplex admission | First application milestone: a reusable plain HTTP/1 client and server. |
 | M5 — initial path implemented | TLS and client/server negotiation | HTTPS client/server using the same HTTP/1 engine and explicit protocol selection. |
 | M6 — implemented | Version-neutral connection contract and an opt-in spawned connection mode | The HTTP/1 client and server select and dispatch connections rather than codec pairs; besides the scoped mode, an application can choose a mode in which each connection is its own task. |
+| WS | WebSocket over HTTP/1 | Applications serve and open WebSockets over HTTP/1, with sessions over bodies that HTTP/2 and HTTP/3 reuse. |
 | M7 | HPACK, HTTP/2 and dynamic multiplex admission | Concurrent HTTP/2 exchanges through the same application and pool contracts. |
 | M8 | Native QUIC transport | Independently interoperable QUIC streams, without HTTP, issuing router-compatible connection identifiers. |
 | M9 | QPACK and HTTP/3 | HTTP/3 through the shared semantic and application APIs. |
@@ -108,6 +109,12 @@ Move the server's `Handler` into `base-http` as the [shared request interface](m
 **Exit evidence:** server handlers implement `Handler<C>` and observe the `Peer`; the client implements it with owned request bodies, a handler forwards a request body through it without copying, and the per-request cost of the client's `call` against the direct writer is recorded; the existing HTTP/1 suites and examples pass unchanged in behavior in the scoped mode, and the same scenarios pass in the spawned mode; HTTP/1-only builds pull in no new dependencies; in the spawned mode, connections of one client and one server progress on more than one worker; the hello and client benchmarks are rerun in both modes against the M5 baseline on matched hardware, and any regression is recorded and justified.
 
 The benchmark reruns are recorded for the [hello](../benchmarks/hello/connection-placement.md) and [client](../benchmarks/client/connection-placement-20261123.md) benchmarks, 2026-11-23, as screening evidence on hana. The first rerun found the scoped server about 8% slower per request than M5, from costs M6's interface changes added to every request; base-http#90 removed them, and the library is now within noise of M5. Serving through `Server::run` cost 10–13% more than the M5 baseline's own accept loop, which served connections with `Cancellation::never()`, whereas M5's `serve` gave each a child cancellation, as `Server::run` does; since `base-scheduler` 0.6.4, each connection watches its cancellation, which brings `Server::run` within noise of passing `never`, 6.4% faster per request than before. The spawned mode is within noise of the scoped mode on one worker, two workers on one core's SMT siblings cost 2.25 times the server CPU per request without raising throughput, and no client path regresses, while `base-call` is 17–22% faster at one connection.
+
+### WS: WebSocket over HTTP/1
+
+The [WebSocket requirements](websocket.md) detail this milestone, accepted on 2026-12-05 and placed after M6 and before M7, as its [roadmap placement](websocket.md#roadmap-placement) explains. It is called WS rather than renumbered, so that links to later milestones stay valid. It adds one crate, `base-http-websocket`, in three steps: its `wire` codec, with unit tests, fuzzing and a microbenchmark; the HTTP/1 handshake and sessions on the server and, after managed client tunnels and a direct writer accepting any `Chunk`, on the client; then permessage-deflate, on by default, before the crate is first released. WebSocket over HTTP/2 and HTTP/3 is part of M7's and M9's exit evidence.
+
+**Exit evidence:** Autobahn's fuzzingclient and fuzzingserver against both sides over HTTP/1, including permessage-deflate's cases; HTTP/1 interoperability with async-websocket and one further independent implementation; the session tests in both placements; and the echo benchmark against tokio-tungstenite and fastwebsockets.
 
 ### M7: add HPACK, HTTP/2 and multiplex admission
 
