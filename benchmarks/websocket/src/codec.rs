@@ -2,8 +2,10 @@
 // Copyright, 2026, by Samuel Williams.
 
 //! The `wire` codec's microbenchmark: decoding throughput per frame size,
-//! masked and not, read as pieces and as messages; encoding headers; and
-//! unmasking against fastwebsockets' and a byte-at-a-time loop.
+//! masked and not, read as pieces and as messages; decoding masked messages
+//! as a server, against tungstenite and fastwebsockets, each paying for one
+//! copy of its input; encoding headers; and unmasking against fastwebsockets'
+//! and a byte-at-a-time loop.
 //!
 //! Each case prints one JSON line. Run it pinned to one CPU:
 //! `taskset -c 3 target/release/codec [SECONDS_PER_CASE [FILTER]]`, where
@@ -11,6 +13,9 @@
 //! `"decode-message 64 masked"`.
 use std::{
     hint::black_box,
+    io::{self, Read, Write},
+    pin::Pin,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -102,6 +107,131 @@ fn decode(size: usize, masked: bool, by_message: bool, budget: Duration) {
     report(case, size, masked, frames, bytes, elapsed);
 }
 
+// Input read from memory, for the decoders that read from a stream: each
+// read copies, as a socket's would. What they write is discarded.
+struct Memory<'a>(&'a [u8]);
+
+impl Read for Memory<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.0.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.0.read(buffer)
+    }
+}
+
+impl Write for Memory<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// Never pending: at the end it reports the end of input, which ends the loop.
+impl tokio::io::AsyncRead for Memory<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let length = self.0.len().min(buffer.remaining());
+        buffer.put_slice(&self.0[..length]);
+        self.0 = &self.0[length..];
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncWrite for Memory<'_> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+// Decode masked messages as a server, the whole input each round, with each
+// implementation, counting the messages to check that they agree.
+fn compare(size: usize, budget: Duration) {
+    let frame = frame(size, true);
+    let input = frame.repeat((32usize << 20).div_ceil(frame.len()));
+    let count = (input.len() / frame.len()) as u64;
+    type Decode<'a> = &'a dyn Fn(&[u8]) -> u64;
+    let implementations: [(&str, Decode); 3] = [
+        ("compare-base", &|input| {
+            let mut decoder = Decoder::new(Role::Server);
+            let mut messages = 0;
+            // Each chunk is copied, as a body's read would produce it.
+            for chunk in input.chunks(CHUNK) {
+                decoder.push(chunk.to_vec());
+                while let Some(message) = decoder.next_message().unwrap() {
+                    black_box(message);
+                    messages += 1;
+                }
+            }
+            messages
+        }),
+        ("compare-tungstenite", &|input| {
+            let config = tungstenite::protocol::WebSocketConfig::default()
+                .max_message_size(Some(64 << 20))
+                .max_frame_size(Some(64 << 20));
+            let mut socket = tungstenite::WebSocket::from_raw_socket(
+                Memory(input),
+                tungstenite::protocol::Role::Server,
+                Some(config),
+            );
+            let mut messages = 0;
+            while let Ok(message) = socket.read() {
+                black_box(message);
+                messages += 1;
+            }
+            messages
+        }),
+        ("compare-fastwebsockets", &|input| {
+            let mut socket = fastwebsockets::WebSocket::after_handshake(
+                Memory(input),
+                fastwebsockets::Role::Server,
+            );
+            socket.set_max_message_size(64 << 20);
+            futures_lite::future::block_on(async {
+                let mut messages = 0;
+                while let Ok(frame) = socket.read_frame().await {
+                    black_box(frame.payload);
+                    messages += 1;
+                }
+                messages
+            })
+        }),
+    ];
+    for (case, decode) in implementations {
+        if !selected(case, size, true) {
+            continue;
+        }
+        let (mut frames, mut elapsed) = (0u64, Duration::ZERO);
+        while elapsed < budget {
+            let start = Instant::now();
+            let messages = decode(&input);
+            elapsed += start.elapsed();
+            assert_eq!(messages, count, "{case} read every message");
+            frames += messages;
+        }
+        let bytes = frames * frame.len() as u64;
+        report(case, size, true, frames, bytes, elapsed);
+    }
+}
+
 fn encode(budget: Duration) {
     if !selected("encode-header", 0, true) {
         return;
@@ -163,6 +293,9 @@ fn main() {
                 decode(size, masked, by_message, budget);
             }
         }
+    }
+    for size in [2, 64, 125, 1024, 4096, 65536, 1 << 20] {
+        compare(size, budget);
     }
     encode(budget);
     for size in [64, 4096, 65536] {
