@@ -544,6 +544,11 @@ mod tests {
             &[(0x88, b"\x0b\xb8app")],
             // A bad code and a reason that is not text.
             &[(0x88, b"\x00\x00\x8a")],
+            // The first code after the allowed ones.
+            &[(0x88, b"\x03\xf7")],
+            // A fragment ending in the start of a surrogate, which no
+            // continuation makes text, before a ping.
+            &[(0x01, b"\xed\xa0"), (0x89, b"")],
         ] {
             agree(role, &stream(role, frames), LIMIT);
         }

@@ -20,7 +20,7 @@ taskset -c 3 target/release/codec 1 compare-
 taskset -c 3 target/release/codec 1 "decode-message 64 masked"
 ```
 
-Decoding frees each chunk as the next is pushed, inside the timed region. On glibc, the benchmark stops the allocator returning freed memory to the system, which otherwise made a case run alone up to 40 times slower than the same case within a full run, so that both measure decoding.
+Decoding frees each chunk as the next is pushed, inside the timed region. On glibc, the benchmark stops the allocator returning freed memory to the system, which otherwise made a case run alone far slower than the same case within a full run, 38 times for unmasked 64 KiB frames on a development machine, so that both measure decoding.
 
 ## Results: hana, 2026-12-08
 
@@ -60,7 +60,7 @@ Unmasking:
 
 Encoding a masked header takes 11.9 ns.
 
-- **Small frames** cost about 16–28 ns, most of it per frame rather than per byte. Masked frames cost 4–7 ns more than unmasked ones, for unmasking and four more header bytes.
+- **Small frames** cost about 16–29 ns, most of it per frame rather than per byte. Masked frames cost 3.8–8.7 ns more than unmasked ones, for unmasking and four more header bytes.
 - **Messages** cost 1–9% more than pieces for frames within one chunk, which `next_message` returns borrowed. At 4 KiB, about one frame in sixteen straddles a 64 KiB chunk and is copied to be assembled, so unmasked messages cost 27% more there. Larger frames always span chunks and are assembled, at 8–17 GiB/s, while pieces of unmasked frames copy nothing at all.
 - **Against tungstenite and fastwebsockets**, Base decodes messages of up to 125 bytes 2.0–2.5 times as fast, 1 KiB messages 1.4–1.7 times and 4 KiB messages 1.1–1.5 times. Neither of the others copies or allocates per message either: both split each payload off a shared, reference-counted buffer and return it owned, and that split, and the drop of the message, update reference counts atomically, which profiling showed is most of their time on small messages. Base returns messages borrowed from the decoder, so an application that keeps or forwards one pays for a copy that the others do not. From 64 KiB, fastwebsockets is faster, by 24–40%: it reserves a frame's whole length and reads into it, so each byte is copied once, while a message spanning Base's 64 KiB chunks is copied a second time to be assembled. Reading large messages as pieces avoids that copy; avoiding it for whole messages would need a body that lets the decoder choose the buffer a read fills.
-- **Unmasking** in safe 32-byte blocks is faster than fastwebsockets' at 64 bytes and 4 KiB and equal at 64 KiB. Masked decoding of large frames runs at about 12 GiB/s, below unmasking's 43–56 GiB/s, because the 32 MiB input comes from memory rather than cache.
+- **Unmasking** in safe 32-byte blocks is faster than fastwebsockets' at 4 KiB and equal at 64 KiB. At 64 bytes it took 3.8 ns in this build and 4.9 ns in an earlier one of the same `apply_mask`, against fastwebsockets' 4.2 ns, so it is within about 1 ns there, depending on how the binary is laid out. Masked decoding of large frames runs at about 12 GiB/s, below unmasking's 43–56 GiB/s, because the 32 MiB input comes from memory rather than cache.

@@ -1,0 +1,40 @@
+# Edges of the rules that random mutation rarely produces exactly. Use with
+# `cargo fuzz run decode corpus/decode seeds/decode -- -dict=decode.dict`.
+
+# Close codes either side of each boundary of the allowed ranges.
+code_999="\x03\xe7"
+code_1000="\x03\xe8"
+code_1003="\x03\xeb"
+code_1004="\x03\xec"
+code_1005="\x03\xed"
+code_1006="\x03\xee"
+code_1007="\x03\xef"
+code_1014="\x03\xf6"
+code_1015="\x03\xf7"
+code_1016="\x03\xf8"
+code_2999="\x0b\xb7"
+code_3000="\x0b\xb8"
+code_4999="\x13\x87"
+code_5000="\x13\x88"
+
+# UTF-8: prefixes no continuation can mend, and valid characters.
+overlong_3="\xe0\x80"
+surrogate="\xed\xa0"
+above_max="\xf4\x90"
+overlong_4="\xf0\x80"
+lead_c0="\xc0"
+lead_c1="\xc1"
+lead_f5="\xf5"
+euro="\xe2\x82\xac"
+emoji="\xf0\x9f\x98\x80"
+
+# Frame headers: unmasked, as a server sends; masked, as a client does.
+close_2="\x88\x02"
+close_masked_2="\x88\x82"
+ping_empty="\x89\x00"
+text_first="\x01"
+text_whole="\x81"
+continuation="\x00"
+continuation_last="\x80"
+length_16="\x7e"
+length_64="\x7f"

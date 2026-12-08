@@ -780,3 +780,16 @@ fn pieces_read_after_a_message_are_not_limited() {
     };
     assert_eq!(data.payload.as_bytes(), [1; 10]);
 }
+
+#[test]
+fn a_fragment_ending_in_the_start_of_a_surrogate_fails_at_once() {
+    let mut decoder = Decoder::new(Role::Client);
+    let mut bytes = raw(TEXT, b"a\xed\xa0", None);
+    bytes.extend(raw(FIN | PING, b"", None));
+    decoder.push(bytes);
+    // The message has not ended, but no continuation can make it text.
+    assert_eq!(
+        decoder.next_event().unwrap_err().code(),
+        CloseCode::INVALID_DATA
+    );
+}
