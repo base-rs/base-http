@@ -1,0 +1,24 @@
+[package]
+name = "base-http-websocket-benchmark"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "codec"
+path = "src/codec.rs"
+
+[dependencies]
+base-http-websocket = { path = "../../crates/websocket" }
+# Compared for decoding and unmasking, as servers receiving masked frames.
+fastwebsockets = { version = "=0.10.0", default-features = false }
+futures-lite = "2.6.1"
+libc = "0.2"
+tokio = { version = "1", default-features = false }
+tungstenite = { version = "=0.30.0", default-features = false }
+
+[profile.release]
+debug = 1

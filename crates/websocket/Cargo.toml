@@ -15,3 +15,13 @@ publish = false
 
 [dependencies]
 base-http = { version = "0.4.0", path = "../.." }
+
+[dev-dependencies]
+tungstenite = { version = "0.30.0", default-features = false }
+
+# The differential oracle compares the decoder with tungstenite.
+[target.'cfg(fuzzing)'.dependencies]
+tungstenite = { version = "0.30.0", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

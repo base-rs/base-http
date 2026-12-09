@@ -442,7 +442,7 @@ fn the_decoder_describes_itself() {
 
 #[test]
 fn masking_matches_its_definition_at_every_offset() {
-    for length in 0..40 {
+    for length in 0..100 {
         for offset in 0..8 {
             let data: Vec<u8> = (0..length).map(|index| index as u8).collect();
             let mut masked = data.clone();
@@ -744,5 +744,52 @@ fn a_header_read_as_a_piece_is_still_limited_as_a_message() {
     assert_eq!(
         decoder.next_message().unwrap_err().code(),
         CloseCode::MESSAGE_TOO_BIG
+    );
+}
+
+#[test]
+fn failures_after_an_assembled_message_are_reported() {
+    // A header breaking the rules, and text that is not UTF-8 in a frame
+    // whole within the chunk.
+    for bad in [
+        raw(FIN | 0x40 | TEXT, b"a", None),
+        raw(FIN | TEXT, b"\xff", None),
+    ] {
+        let mut decoder = Decoder::new(Role::Client);
+        let mut bytes = raw(TEXT, b"one ", None);
+        bytes.extend(raw(FIN | CONTINUATION, b"two", None));
+        bytes.extend(bad);
+        decoder.push(bytes);
+        assert_eq!(
+            decoder.next_message().unwrap(),
+            Some(Message::Text("one two"))
+        );
+        assert!(decoder.next_message().is_err());
+    }
+}
+
+#[test]
+fn pieces_read_after_a_message_are_not_limited() {
+    let mut decoder = Decoder::new(Role::Client).with_message_limit(4);
+    let mut bytes = raw(FIN | TEXT, b"ok", None);
+    bytes.extend(raw(FIN | BINARY, &[1; 10], None));
+    decoder.push(bytes);
+    assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("ok")));
+    let Some(Event::Data(data)) = decoder.next_event().unwrap() else {
+        panic!("a piece");
+    };
+    assert_eq!(data.payload.as_bytes(), [1; 10]);
+}
+
+#[test]
+fn a_fragment_ending_in_the_start_of_a_surrogate_fails_at_once() {
+    let mut decoder = Decoder::new(Role::Client);
+    let mut bytes = raw(TEXT, b"a\xed\xa0", None);
+    bytes.extend(raw(FIN | PING, b"", None));
+    decoder.push(bytes);
+    // The message has not ended, but no continuation can make it text.
+    assert_eq!(
+        decoder.next_event().unwrap_err().code(),
+        CloseCode::INVALID_DATA
     );
 }

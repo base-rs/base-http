@@ -6,3 +6,14 @@
 #![forbid(unsafe_code)]
 
 pub mod wire;
+
+#[cfg(any(test, fuzzing))]
+mod oracle;
+
+/// Compare the decoder with tungstenite on input the fuzzer chose, panicking
+/// when they disagree. Only fuzz targets build this.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_decode(input: &[u8]) {
+    oracle::fuzz(input);
+}

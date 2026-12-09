@@ -37,4 +37,6 @@ Text is checked as UTF-8 as each piece arrives. A violation of the protocol, inc
 
 The encoder writes frame headers as `FrameHeader` values of at most 14 bytes, which are `base-http` body data, so sending a frame allocates nothing. It continues fragmented messages and checks the rules a sender must keep. `ClosePayload` holds a close frame's code and reason inline.
 
+A fuzz target in `fuzz` compares the decoder with tungstenite on arbitrary input, split into arbitrary chunks and read either way; run `cargo fuzz run decode corpus/decode seeds/decode -- -dict=decode.dict` there with a nightly toolchain, so that it starts from the seed inputs and the dictionary of the rules' edges. Tests check that steady-state decoding and encoding allocate nothing, and [`benchmarks/websocket`](../../benchmarks/websocket/readme.md) measures the codec.
+
 Neither performs I/O nor uses a scheduler, so a session over Base HTTP bodies, a blocking thread or any other I/O model can drive them. Rust 1.92 is the declared minimum, and the crate forbids `unsafe` code.

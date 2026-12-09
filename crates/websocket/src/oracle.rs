@@ -1,0 +1,598 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! A differential oracle for the `wire` decoder. Tests and the fuzz target use
+//! it.
+//!
+//! A reference model decodes the whole input frame by frame, as RFC 6455
+//! states the rules, with none of the decoder's chunks, pieces or fast paths.
+//! The decoder must agree with it exactly: on the messages delivered, and on
+//! the close code of a failure, or on there being none. It checks a frame's
+//! header in the decoder's order, since a frame can break more than one rule.
+//!
+//! Tungstenite, an independent implementation, checks the model in turn. It
+//! differs in ways allowed for here: it checks a frame only once the frame is
+//! whole, so the model can fail on a frame that tungstenite still waits for;
+//! it checks a frame's length against its limit before any other rule of the
+//! header; it reports a close code not allowed on the wire as a close of 1002,
+//! rather than a failure; and it does not allow 1014, which the IANA registry
+//! assigned after RFC 6455. It must always be given a limit, without which it
+//! reserves a frame's announced length before reading it, and aborts on a
+//! large one.
+use std::{
+    io::{self, Read, Write},
+    str,
+};
+
+use tungstenite::protocol::{Role as TheirRole, WebSocket, WebSocketConfig};
+
+use crate::wire::{CloseFrame, DEFAULT_MESSAGE_LIMIT, Decoder, Event, Message, MessageKind, Role};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Seen {
+    Text(String),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(Option<(u16, String)>),
+}
+
+fn close(close: Option<CloseFrame<'_>>) -> Seen {
+    Seen::Close(close.map(|close| (close.code.get(), close.reason.to_owned())))
+}
+
+// What a decoder delivered, and the close code with which it failed, if it
+// did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Outcome {
+    seen: Vec<Seen>,
+    failure: Option<u16>,
+}
+
+// How the model's failure, if any, came about, for comparing tungstenite.
+#[derive(Debug, Default)]
+struct Failure {
+    // The failing frame was all in the input.
+    whole: bool,
+    // The failure was a close code not allowed on the wire.
+    close_code: bool,
+    // The failing close frame's reason was not text either.
+    bad_reason: bool,
+}
+
+/// How the `wire` decoder reads: piece by piece, message by message, or
+/// switching between the two, by piece when the pattern's next bit is set.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Reading {
+    Events,
+    Messages,
+    Mixed(u8),
+}
+
+// Whether `bytes` are text, or the start of it.
+fn text_prefix(bytes: &[u8]) -> bool {
+    match str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(error) => error.error_len().is_none(),
+    }
+}
+
+// Decode `bytes` as `role` receives them, limiting data messages to `limit`.
+fn model(bytes: &[u8], role: Role, limit: Option<u64>) -> (Outcome, Failure) {
+    let mut outcome = Outcome::default();
+    let mut failure = Failure::default();
+    // The data message in progress: whether it is text, and its data.
+    let mut message: Option<(bool, Vec<u8>)> = None;
+    let mut announced = 0u64;
+    let mut rest = bytes;
+    let mut fail = |code: u16, whole: bool, close_code: bool| {
+        failure.whole = whole;
+        failure.close_code = close_code;
+        Some(code)
+    };
+    outcome.failure = loop {
+        let [first, second, ..] = *rest else {
+            break None;
+        };
+        let masked = second & 0x80 != 0;
+        let extended = match second & 0x7f {
+            126 => 2,
+            127 => 8,
+            _ => 0,
+        };
+        let size = 2 + extended + if masked { 4 } else { 0 };
+        if rest.len() < size {
+            break None;
+        }
+        let length = match extended {
+            2 => u64::from(u16::from_be_bytes([rest[2], rest[3]])),
+            8 => u64::from_be_bytes(rest[2..10].try_into().unwrap()),
+            _ => u64::from(second & 0x7f),
+        };
+        let available = &rest[size..];
+        let whole = available.len() as u64 >= length;
+        let (fin, opcode) = (first & 0x80 != 0, first & 0xf);
+        let control = opcode >= 8;
+        if length >> 63 != 0
+            || first & 0x70 != 0
+            || masked != (role == Role::Server)
+            || !matches!(opcode, 0..=2 | 8..=10)
+            || (opcode == 0 && message.is_none())
+            || (matches!(opcode, 1 | 2) && message.is_some())
+            || (control && (!fin || length > 125))
+        {
+            break fail(1002, whole, false);
+        }
+        if !control {
+            if opcode != 0 {
+                announced = 0;
+            }
+            announced = announced.saturating_add(length);
+            if limit.is_some_and(|limit| announced > limit) {
+                break fail(1009, whole, false);
+            }
+        }
+        let mut payload = available[..available.len().min(length as usize)].to_vec();
+        if masked {
+            for (index, byte) in payload.iter_mut().enumerate() {
+                *byte ^= rest[size - 4 + index % 4];
+            }
+        }
+        if !control {
+            let (text, data) = message.get_or_insert((opcode == 1, Vec::new()));
+            data.extend(payload);
+            // Text fails at the first byte that no continuation can make text.
+            if *text && !text_prefix(data) {
+                break fail(1007, whole, false);
+            }
+            if !whole {
+                break None;
+            }
+            if fin {
+                let (text, data) = message.take().unwrap();
+                outcome.seen.push(if text {
+                    match String::from_utf8(data) {
+                        Ok(text) => Seen::Text(text),
+                        Err(_) => break fail(1007, true, false),
+                    }
+                } else {
+                    Seen::Binary(data)
+                });
+            }
+        } else {
+            if !whole {
+                break None;
+            }
+            match (opcode, payload.as_slice()) {
+                (9, _) => outcome.seen.push(Seen::Ping(payload)),
+                (10, _) => outcome.seen.push(Seen::Pong(payload)),
+                (_, []) => {
+                    outcome.seen.push(Seen::Close(None));
+                    break None;
+                }
+                (_, [_]) => break fail(1002, true, false),
+                (_, [high, low, reason @ ..]) => {
+                    let code = u16::from_be_bytes([*high, *low]);
+                    if !matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999) {
+                        failure.bad_reason = str::from_utf8(reason).is_err();
+                        break fail(1002, true, true);
+                    }
+                    let Ok(reason) = str::from_utf8(reason) else {
+                        break fail(1007, true, false);
+                    };
+                    outcome
+                        .seen
+                        .push(Seen::Close(Some((code, reason.to_owned()))));
+                    break None;
+                }
+            }
+        }
+        rest = &rest[size + length as usize..];
+    };
+    (outcome, failure)
+}
+
+// Read with `decoder`, pushing `chunks` in turn, and check that it keeps its
+// contract: it reads all it was given before returning `None`, a failure
+// lasts, and a close ends reading.
+fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading) -> Outcome {
+    let mut outcome = Outcome::default();
+    // Pieces read so far of an unfinished message.
+    let mut pieces = Vec::new();
+    let mut turn = 0u32;
+    for chunk in chunks {
+        decoder.push(chunk.to_vec());
+        loop {
+            let by_event = match reading {
+                Reading::Events => true,
+                Reading::Messages => false,
+                Reading::Mixed(pattern) => pattern.rotate_right(turn) & 1 != 0,
+            };
+            turn += 1;
+            let result = if by_event {
+                decoder.next_event().map(|event| {
+                    event.map(|event| match event {
+                        Event::Data(data) => {
+                            pieces.extend_from_slice(data.payload.as_bytes());
+                            data.message_end
+                                .then(|| whole(&mut pieces, data.payload.kind()))
+                        }
+                        Event::Ping(payload) => Some(Seen::Ping(payload.to_vec())),
+                        Event::Pong(payload) => Some(Seen::Pong(payload.to_vec())),
+                        Event::Close(frame) => Some(close(frame)),
+                    })
+                })
+            } else {
+                decoder.next_message().map(|message| {
+                    message.map(|message| {
+                        Some(match message {
+                            Message::Text(text) => {
+                                pieces.extend_from_slice(text.as_bytes());
+                                whole(&mut pieces, MessageKind::Text)
+                            }
+                            Message::Binary(bytes) => {
+                                pieces.extend_from_slice(bytes);
+                                whole(&mut pieces, MessageKind::Binary)
+                            }
+                            Message::Ping(payload) => Seen::Ping(payload.to_vec()),
+                            Message::Pong(payload) => Seen::Pong(payload.to_vec()),
+                            Message::Close(frame) => close(frame),
+                        })
+                    })
+                })
+            };
+            match result {
+                Ok(Some(seen)) => outcome.seen.extend(seen),
+                Ok(None) => {
+                    assert!(decoder.needs_input() || decoder.is_closed());
+                    break;
+                }
+                Err(error) => {
+                    assert_eq!(decoder.next_message(), Err(error));
+                    assert_eq!(decoder.next_event(), Err(error));
+                    outcome.failure = Some(error.code().get());
+                    return outcome;
+                }
+            }
+            if let Some(Seen::Close(_)) = outcome.seen.last() {
+                assert!(decoder.is_closed());
+            }
+        }
+    }
+    outcome
+}
+
+// A finished message from the pieces read of it.
+fn whole(pieces: &mut Vec<u8>, kind: MessageKind) -> Seen {
+    let bytes = std::mem::take(pieces);
+    match kind {
+        MessageKind::Text => Seen::Text(String::from_utf8(bytes).expect("checked text")),
+        MessageKind::Binary => Seen::Binary(bytes),
+    }
+}
+
+// The input, read to its end; what tungstenite's pongs and closes write is
+// discarded.
+struct Input<'a>(&'a [u8]);
+
+impl Read for Input<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.0.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.0.read(buffer)
+    }
+}
+
+impl Write for Input<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// Read `bytes` with tungstenite, limiting data messages to `limit`, and
+// report its failure as the close code it stands for.
+fn theirs(bytes: &[u8], role: Role, limit: usize) -> Outcome {
+    let role = match role {
+        Role::Client => TheirRole::Client,
+        Role::Server => TheirRole::Server,
+    };
+    // Control frames are not limited here, as the frame limit would.
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(limit))
+        .max_frame_size(Some(limit.max(125)));
+    let mut socket = WebSocket::from_raw_socket(Input(bytes), role, Some(config));
+    let mut outcome = Outcome::default();
+    loop {
+        let seen = match socket.read() {
+            Ok(tungstenite::Message::Text(text)) => Seen::Text(text.as_str().to_owned()),
+            Ok(tungstenite::Message::Binary(bytes)) => Seen::Binary(bytes.to_vec()),
+            Ok(tungstenite::Message::Ping(payload)) => Seen::Ping(payload.to_vec()),
+            Ok(tungstenite::Message::Pong(payload)) => Seen::Pong(payload.to_vec()),
+            Ok(tungstenite::Message::Close(frame)) => Seen::Close(
+                frame.map(|frame| (u16::from(frame.code), frame.reason.as_str().to_owned())),
+            ),
+            Ok(tungstenite::Message::Frame(_)) => unreachable!("tungstenite reads no raw frames"),
+            Err(tungstenite::Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                return outcome;
+            }
+            Err(error) => {
+                // Its protocol errors, and others, which input in memory
+                // does not cause, as 1002.
+                outcome.failure = Some(match error {
+                    tungstenite::Error::Utf8(_) => 1007,
+                    tungstenite::Error::Capacity(_) => 1009,
+                    _ => 1002,
+                });
+                return outcome;
+            }
+        };
+        let closed = matches!(seen, Seen::Close(_));
+        outcome.seen.push(seen);
+        // Nothing after the close matters; tungstenite reports what follows
+        // as an error, which the decoders ignore.
+        if closed {
+            return outcome;
+        }
+    }
+}
+
+// Tungstenite's report of a close code not allowed on the wire.
+fn violation() -> Seen {
+    Seen::Close(Some((1002, "Protocol violation".to_owned())))
+}
+
+/// Decode `bytes`, pushed in `chunks` that together make them, with the
+/// decoder, the model and tungstenite, and panic if they disagree.
+///
+/// `limit` applies only when messages alone are read: pieces are not limited,
+/// and whether a message read partly as pieces is depends on which read met
+/// its header.
+pub(crate) fn compare(bytes: &[u8], chunks: &[&[u8]], role: Role, reading: Reading, limit: usize) {
+    let limited = matches!(reading, Reading::Messages);
+    let decoder = Decoder::new(role).with_message_limit(if limited { limit } else { usize::MAX });
+    let ours = ours(decoder, chunks, reading);
+    let (model, failure) = model(bytes, role, limited.then_some(limit as u64));
+    assert_eq!(
+        ours,
+        model,
+        "the decoder disagrees with the model on {bytes:?} in {} chunks, {reading:?} as {role:?} limited to {limit}",
+        chunks.len()
+    );
+    // Tungstenite must be limited, so read as pieces it may fail on a frame
+    // longer than it allows that the model waits for.
+    let theirs = theirs(
+        bytes,
+        role,
+        if limited {
+            limit
+        } else {
+            DEFAULT_MESSAGE_LIMIT
+        },
+    );
+    let mut expected = model.seen;
+    if let Some(Seen::Close(Some((1014, _)))) = expected.last() {
+        *expected.last_mut().unwrap() = violation();
+    }
+    let agreed = match (model.failure, theirs.failure) {
+        // A bad close code is a close for tungstenite.
+        (Some(_), None) if failure.close_code => {
+            expected.push(violation());
+            theirs.seen == expected
+        }
+        // Tungstenite checks a frame only once it is whole.
+        (Some(_), None) => !failure.whole && theirs.seen == expected,
+        (None, None) => theirs.seen == expected,
+        // Tungstenite checks a frame's length before its other rules, and a
+        // close frame's reason before its code.
+        (Some(_), Some(1009)) => theirs.seen == expected,
+        (Some(_), Some(1007)) if failure.bad_reason => theirs.seen == expected,
+        (Some(code), Some(their_code)) => code == their_code && theirs.seen == expected,
+        // Pieces are not limited, but tungstenite is; it fails otherwise only
+        // where the model does.
+        (None, Some(their_code)) => their_code == 1009 && !limited && theirs.seen == expected,
+    };
+    assert!(
+        agreed,
+        "tungstenite disagrees with the model on {bytes:?}, {reading:?} as {role:?} limited to {limit}:\nmodel {expected:?} {:?} {failure:?}\ntheirs {theirs:?}",
+        model.failure
+    );
+}
+
+/// Compare the decoders on input the fuzzer chose: its first byte chooses the
+/// role, the reading and whether the second is the limit, its third how the
+/// rest is split into chunks, 255 meaning not at all, and its fourth when
+/// mixed reading reads pieces.
+pub(crate) fn fuzz(input: &[u8]) {
+    let [choice, limit, seed, pattern, bytes @ ..] = input else {
+        return;
+    };
+    let role = if choice & 1 == 0 {
+        Role::Server
+    } else {
+        Role::Client
+    };
+    let reading = match (choice >> 1) % 3 {
+        0 => Reading::Events,
+        1 => Reading::Messages,
+        _ => Reading::Mixed(*pattern),
+    };
+    let limit = if choice & 0x10 != 0 {
+        usize::from(*limit)
+    } else {
+        DEFAULT_MESSAGE_LIMIT
+    };
+    let mut chunks = Vec::new();
+    if *seed == 255 {
+        chunks.push(bytes);
+    } else {
+        let (mut rest, mut state) = (bytes, u32::from(*seed) | 1);
+        while !rest.is_empty() {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let size = (state >> 16) as usize % (usize::from(*seed) * 16 + 2);
+            let (chunk, after) = rest.split_at(size.min(rest.len()));
+            chunks.push(chunk);
+            rest = after;
+        }
+    }
+    compare(bytes, &chunks, role, reading, limit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A frame with first byte `first`, masked when sent to a server.
+    fn frame(role: Role, first: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![first];
+        let masked = role == Role::Server;
+        let length = payload.len();
+        let mask_bit = if masked { 0x80 } else { 0 };
+        if length < 126 {
+            frame.push(mask_bit | length as u8);
+        } else {
+            frame.push(mask_bit | 126);
+            frame.extend((length as u16).to_be_bytes());
+        }
+        let mut payload = payload.to_vec();
+        if masked {
+            let key = [3, 141, 59, 26];
+            frame.extend(key);
+            crate::wire::apply_mask(&mut payload, key, 0);
+        }
+        frame.extend(payload);
+        frame
+    }
+
+    // Compare whole, at every split, and a byte at a time, in every reading.
+    fn agree(role: Role, bytes: &[u8], limit: usize) {
+        for reading in [
+            Reading::Events,
+            Reading::Messages,
+            Reading::Mixed(0b0101_0101),
+            Reading::Mixed(0b0011_1001),
+        ] {
+            compare(bytes, &[bytes], role, reading, limit);
+            for split in 0..=bytes.len() {
+                let (head, tail) = bytes.split_at(split);
+                compare(bytes, &[head, tail], role, reading, limit);
+            }
+            let singles: Vec<&[u8]> = bytes.chunks(1).collect();
+            compare(bytes, &singles, role, reading, limit);
+        }
+    }
+
+    fn stream(role: Role, frames: &[(u8, &[u8])]) -> Vec<u8> {
+        frames
+            .iter()
+            .flat_map(|(first, payload)| frame(role, *first, payload))
+            .collect()
+    }
+
+    const LIMIT: usize = DEFAULT_MESSAGE_LIMIT;
+
+    #[test]
+    fn the_decoders_agree_on_valid_conversations() {
+        for role in [Role::Server, Role::Client] {
+            let bytes = stream(
+                role,
+                &[
+                    (0x01, b"a\xe2"),
+                    (0x89, b"ping"),
+                    (0x00, b"\x82\xac"),
+                    (0x80, "ü".as_bytes()),
+                    (0x82, &[7; 200]),
+                    (0x8a, b""),
+                    (0x81, b""),
+                    (0x88, b"\x03\xf2gateway"),
+                    (0x81, b"after"),
+                ],
+            );
+            agree(role, &bytes, LIMIT);
+        }
+        // A close of 1002 with tungstenite's own reason, and none at all.
+        let role = Role::Client;
+        agree(
+            role,
+            &stream(role, &[(0x88, b"\x03\xeaProtocol violation")]),
+            LIMIT,
+        );
+        agree(role, &stream(role, &[(0x88, b"")]), LIMIT);
+    }
+
+    #[test]
+    fn the_decoders_agree_on_violations() {
+        let role = Role::Client;
+        for frames in [
+            // Invalid text, with a ping before the message would end.
+            &[(0x01, &b"ok\xff"[..]), (0x89, b""), (0x80, b"!")][..],
+            &[(0x81, b"a\xe2\x82")],
+            &[(0xc1, b"reserved bit")],
+            &[(0x83, b"reserved opcode")],
+            &[(0x09, b"fragmented ping")],
+            &[(0x89, &[0; 126])],
+            &[(0x80, b"continuation alone")],
+            &[(0x01, b"a"), (0x82, b"b")],
+            &[(0x88, b"\x03")],
+            &[(0x88, b"\x03\xe8\xff")],
+            &[(0x88, b"\x03\xed")],
+            &[(0x88, b"\x03\xf6")],
+            &[(0x88, b"\x0b\xb8app")],
+            // A bad code and a reason that is not text.
+            &[(0x88, b"\x00\x00\x8a")],
+            // The first code after the allowed ones.
+            &[(0x88, b"\x03\xf7")],
+            // A fragment ending in the start of a surrogate, which no
+            // continuation makes text, before a ping.
+            &[(0x01, b"\xed\xa0"), (0x89, b"")],
+        ] {
+            agree(role, &stream(role, frames), LIMIT);
+        }
+        // A masked frame to a client, and an unmasked one to a server.
+        agree(Role::Client, &frame(Role::Server, 0x81, b"masked"), LIMIT);
+        agree(Role::Server, &frame(Role::Client, 0x81, b"plain"), LIMIT);
+        // A length with its top bit set, and text no continuation can mend in
+        // a frame that has not all arrived.
+        agree(role, &[0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 1], LIMIT);
+        agree(role, &[0x81, 10, b'a', 0xff], LIMIT);
+    }
+
+    #[test]
+    fn the_decoders_agree_on_unfinished_input() {
+        let role = Role::Client;
+        // A header that ends within its length, and a ping that ends early.
+        agree(role, &[0x82, 126, 0], LIMIT);
+        agree(role, &[0x89, 5, 1, 2], LIMIT);
+    }
+
+    #[test]
+    fn the_decoders_agree_on_limits() {
+        let role = Role::Client;
+        agree(
+            role,
+            &stream(role, &[(0x82, &[1; 12]), (0x89, &[2; 100])]),
+            8,
+        );
+        agree(role, &stream(role, &[(0x02, &[1; 6]), (0x80, &[2; 6])]), 10);
+        agree(role, &stream(role, &[(0x81, &[b'a'; 10])]), 10);
+        // A frame announcing more than tungstenite allows, read as pieces too.
+        let mut huge = stream(role, &[(0x89, b"before")]);
+        huge.extend([0x82, 127, 0, 0, 0x7f, 0xff, 0, 0, 0, 0, 1, 2]);
+        agree(role, &huge, LIMIT);
+    }
+
+    #[test]
+    fn fuzz_input_is_split_and_compared() {
+        let bytes = stream(Role::Client, &[(0x81, b"hello"), (0x89, b"")]);
+        for choice in [0u8, 1, 3, 5, 0x13, 0x21, 0xf3] {
+            for seed in [0u8, 1, 7, 255] {
+                fuzz(&[&[choice, 3, seed, 0b1010_0110][..], &bytes].concat());
+            }
+        }
+        fuzz(&[0]);
+    }
+}
