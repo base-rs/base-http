@@ -139,9 +139,9 @@ dependencies = [
 
 [[package]]
 name = "bake-benchmark"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f503a15db28358aaaa9042bd503bfe914581caa769f187232ab8760f64331bb6"
+checksum = "d5c6e1e2995a16548a8757c2ffbb20e9d1d6374dfe192dd8b0a175a72b949393"
 dependencies = [
  "bake",
  "base-benchmark",
@@ -715,7 +715,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1300,7 +1300,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1521,7 +1521,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
