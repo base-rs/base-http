@@ -19,9 +19,9 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: clippy, llvm-tools-preview, rustfmt
-          cache-shared-key: coverage-bake-launcher-v2
+          cache-shared-key: coverage-cargo-bake-v1
       - name: Install Bake launcher
-        run: cargo install bake --locked
+        run: cargo install cargo-bake --locked
       - name: Install coverage tool
         run: cargo install cargo-llvm-cov --locked
       - run: cargo fmt --all -- --check
@@ -92,9 +92,9 @@ jobs:
           fetch-depth: 0
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          cache-shared-key: license-bake-launcher-v1
+          cache-shared-key: license-cargo-bake-v1
       - name: Install Bake launcher
-        run: cargo install bake --locked
+        run: cargo install cargo-bake --locked
       - name: Check license files and Rust source headers
         run: cargo bake --locked license:check
 
@@ -108,9 +108,9 @@ jobs:
           fetch-depth: 0
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          cache-shared-key: releases-bake-launcher-v1
+          cache-shared-key: releases-cargo-bake-v1
       - name: Install Bake launcher
-        run: cargo install bake --locked
+        run: cargo install cargo-bake --locked
       - name: Reject hand edits to the generated release notes
         env:
           # A pull request's checkout merges it into its base branch as that is now, the merge's first parent; the event's base SHA can be older, from when the pull request was opened, and would count the base branch's own commits since. A merge group uses its own base. A push checks what it landed against the branch's tip before it, so a hand edit that passed its pull request's check, such as with a forged `Release:` trailer on its own commits, still fails on `main`. Empty on manual runs, which check nothing.
