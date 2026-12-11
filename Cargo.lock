@@ -122,9 +122,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bake"
-version = "0.24.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b392faa54f8bdfee4e98b3e7b692ad9676604658ba61bf0b70cda25c2999d21a"
+checksum = "8fd8ae755702de5acf0b5e98f3f38a49bae33dbb57e690a51fab5d042577d9d3"
 dependencies = [
  "bake-macros",
  "base-console",
@@ -137,9 +137,9 @@ dependencies = [
 
 [[package]]
 name = "bake-agent-context"
-version = "0.4.5"
+version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a23384eaf1a92a4e18ae9384102ac24d50914889ebc04b03c6e86ab96d22763e"
+checksum = "bc83be7952c5f6863885319ed444ce9364c8f0bfcd7d07827f5b39cefb9c82d5"
 dependencies = [
  "bake",
  "base-markdown",
@@ -160,9 +160,9 @@ dependencies = [
 
 [[package]]
 name = "bake-cargo"
-version = "0.11.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c37f7b9995ad08422ea73a6d958df81e70c21f6ae73fead2939560cd67f0a4d5"
+checksum = "c748aa6fd8007f0b7b80ad5f79c2a993da259ef7e07f5879268c9a01a612d25b"
 dependencies = [
  "bake",
  "bake-license",
@@ -172,6 +172,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml_edit",
+ "tracing",
  "ureq",
 ]
 
@@ -190,9 +191,9 @@ dependencies = [
 
 [[package]]
 name = "bake-macros"
-version = "0.24.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16d89548ca307074bd8230738a3ba59e9df5be10e7bd6c087bc74167873e6080"
+checksum = "ba0aa1e4c8ec42d0502d00200c3573e73e08a8b1c74369bad29fcc426fea7db9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -235,9 +236,9 @@ dependencies = [
 
 [[package]]
 name = "bake-test"
-version = "0.3.10"
+version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2077e211d72bb3c4134fc0b75304ddbd7010e30621de0586217d2e5d633021ef"
+checksum = "5d2802150f6ba9de1308c21d02333dabde8c90b84c259dc3002b9c885ec32891"
 dependencies = [
  "bake",
  "serde_json",
@@ -453,9 +454,9 @@ dependencies = [
 
 [[package]]
 name = "base-project"
-version = "0.1.13"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "246663d0f2ab448944b9e260b9aa0a7a14f150437eeafbd34f12d7aff3ec5cf7"
+checksum = "829375f3917d393172f9617876f28e7eed70907b2a72ab8744e2b5699b572a69"
 dependencies = [
  "bake",
  "bake-agent-context",
@@ -765,7 +766,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1403,7 +1404,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1633,7 +1634,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
