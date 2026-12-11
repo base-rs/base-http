@@ -4,7 +4,7 @@
 //! A server context serves, connects, bounds and tears down a test, and reports each way it can fail.
 use base_http::{
     Method, Status,
-    body::{BodyFrame, EmptyBody, ReadableBody},
+    body::{EmptyBody, Frame, ReadableBody},
 };
 use base_http_fixtures::{
     ClientFixture, Hello, Latch, RawServer, ServerFixture, TEARDOWN_TIMEOUT, TEST_TIMEOUT,
@@ -65,12 +65,11 @@ fn a_test_exceeding_its_timeout_fails() {
         });
 }
 
-/// A request body that never produces a frame.
+/// A request body that never produces data.
 struct Stalled;
 impl ReadableBody for Stalled {
-    type Data = Vec<u8>;
     type Error = Infallible;
-    async fn read(&mut self, _: &Cancellation) -> Result<BodyFrame<Vec<u8>>, Infallible> {
+    async fn read(&mut self, _: &mut Frame<'_>, _: &Cancellation) -> Result<(), Infallible> {
         std::future::pending().await
     }
     fn close(&mut self, _: Option<Infallible>) {}

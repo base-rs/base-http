@@ -3,7 +3,7 @@
 
 use base_http::{
     Request, Response, Status,
-    body::{BodyFrame, BufferedBody, ReadableBody},
+    body::{BufferedBody, Frame, ReadableBody},
 };
 use base_http_server::{Handler, Options, ServerContext};
 use base_scheduler::{Cancellation, SocketAccept, SocketClose};
@@ -226,19 +226,17 @@ struct Short {
 }
 
 impl ReadableBody for Short {
-    type Data = Vec<u8>;
     type Error = io::Error;
     fn close(&mut self, _: Option<io::Error>) {}
-    async fn read(&mut self, _: &Cancellation) -> Result<BodyFrame<Vec<u8>>, io::Error> {
+    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), io::Error> {
         if !std::mem::replace(&mut self.sent, true) {
-            Ok(BodyFrame::Data {
-                data: b"part".to_vec(),
-                end: false,
-            })
+            frame.extend(b"part");
+            Ok(())
         } else if self.fails {
             Err(io::Error::other("the body failed"))
         } else {
-            Ok(BodyFrame::End)
+            frame.end(None);
+            Ok(())
         }
     }
 }

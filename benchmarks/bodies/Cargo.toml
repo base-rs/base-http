@@ -1,0 +1,20 @@
+[package]
+name = "base-http-bodies-benchmark"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+base-endpoint = "0.4.2"
+base-http = { path = "../.." }
+base-http1 = { path = "../../crates/http1" }
+base-scheduler = "=0.6.6"
+futures-lite = "2.6.1"
+libc = "0.2"
+
+[profile.release]
+debug = 1

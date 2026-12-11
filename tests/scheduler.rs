@@ -3,7 +3,7 @@
 
 //! A borrowed bound reader exercises bodies against the released scheduler API.
 //! The caller owns reader retirement and exclusive file closure.
-use base_http::body::{BodyFrame, ReadableBody};
+use base_http::body::{Frame, ReadableBody};
 use base_scheduler::{
     Cancellation, FileClose, FileOpen, FileOptions, FileReader, FileReading, OperationError,
 };
@@ -18,7 +18,6 @@ struct FileBody<'a, R> {
 }
 
 impl<R: FileReader> ReadableBody for FileBody<'_, R> {
-    type Data = Vec<u8>;
     type Error = OperationError;
 
     fn is_empty(&self) -> bool {
@@ -30,14 +29,16 @@ impl<R: FileReader> ReadableBody for FileBody<'_, R> {
     }
     async fn read(
         &mut self,
+        frame: &mut Frame<'_>,
         cancellation: &Cancellation,
-    ) -> Result<BodyFrame<Self::Data>, Self::Error> {
+    ) -> Result<(), Self::Error> {
         cancellation.check()?;
         if self.reading {
             return Err(io::Error::other("previous body read was abandoned").into());
         }
         if self.finished {
-            return Ok(BodyFrame::End);
+            frame.end(None);
+            return Ok(());
         }
         self.reading = true;
         let (result, mut buffer) = self.reader.read(vec![0; 3], cancellation).await;
@@ -45,28 +46,28 @@ impl<R: FileReader> ReadableBody for FileBody<'_, R> {
         let count = result?;
         if count == 0 {
             self.finished = true;
-            Ok(BodyFrame::End)
+            frame.end(None);
         } else {
             buffer.truncate(count);
-            Ok(BodyFrame::Data {
-                data: buffer,
-                end: false,
-            })
+            frame.extend(&buffer);
         }
+        Ok(())
     }
 }
 
 async fn next_chunk<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
-) -> Result<Option<B::Data>, B::Error> {
-    Ok(match body.read(cancellation).await? {
-        base_http::body::BodyFrame::Data { data, .. } => Some(data),
-        base_http::body::BodyFrame::End => None,
-        base_http::body::BodyFrame::Headers { .. } => {
-            panic!("unexpected fields in a data-only fixture")
-        }
-    })
+) -> Result<(Vec<u8>, bool), B::Error> {
+    let mut frame = Frame::new();
+    body.read(&mut frame, cancellation).await?;
+    let mut data = Vec::new();
+    while !frame.is_empty() {
+        let chunk = frame.data();
+        data.extend_from_slice(chunk);
+        frame.advance(chunk.len());
+    }
+    Ok((data, frame.is_end()))
 }
 
 #[test]
@@ -99,25 +100,24 @@ fn file_body_uses_a_bound_reader_with_separate_async_cleanup() {
                     reading: false,
                 };
                 drop(next_chunk(&mut body, &never));
-                assert_eq!(
-                    require_send(next_chunk(&mut body, &never)).await.unwrap(),
-                    Some(b"abc".to_vec())
-                );
+                let (data, end) = require_send(next_chunk(&mut body, &never)).await.unwrap();
+                assert_eq!(data, b"abc");
+                assert!(!end);
                 let cancelled = Cancellation::new();
                 cancelled.cancel();
                 assert!(matches!(
                     next_chunk(&mut body, &cancelled).await,
                     Err(OperationError::Cancelled(_))
                 ));
-                assert_eq!(
-                    next_chunk(&mut body, &never).await.unwrap(),
-                    Some(b"def".to_vec())
-                );
-                assert_eq!(
-                    next_chunk(&mut body, &never).await.unwrap(),
-                    Some(b"gh".to_vec())
-                );
-                assert_eq!(next_chunk(&mut body, &never).await.unwrap(), None);
+                let (data, end) = next_chunk(&mut body, &never).await.unwrap();
+                assert_eq!(data, b"def");
+                assert!(!end);
+                let (data, end) = next_chunk(&mut body, &never).await.unwrap();
+                assert_eq!(data, b"gh");
+                assert!(!end);
+                let (data, end) = next_chunk(&mut body, &never).await.unwrap();
+                assert!(data.is_empty());
+                assert!(end);
                 assert!(body.is_empty());
                 body.close(None);
             }

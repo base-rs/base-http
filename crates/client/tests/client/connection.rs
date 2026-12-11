@@ -5,7 +5,7 @@
 use super::{Stalled, accept, chain, drive_until, head, peer, remainder, run_endpoint};
 use base_http::{
     Method, Request,
-    body::{BodyFrame, BufferedBody, EmptyBody, ReadableBody},
+    body::{BufferedBody, EmptyBody, Frame, ReadableBody},
 };
 use base_http_client::{Client, Endpoint, Error, Options};
 use base_scheduler::{
@@ -669,7 +669,7 @@ fn driver_cancellation_waits_for_direct_handles_to_return_their_codecs() {
             .await
             .unwrap()
             .split();
-        output.write(b"hello", &never).await.unwrap();
+        output.write_all(b"hello", &never).await.unwrap();
         lifetime.cancel();
         // Retirement precedes closing; the session now waits for both directions.
         wait_until(|| client.pool_stats().draining == 1).await;
@@ -705,7 +705,7 @@ fn dropping_the_driver_discards_deferred_finalization() {
                     .await
                     .unwrap()
                     .split();
-                output.write(b"hello", &never).await.unwrap();
+                output.write_all(b"hello", &never).await.unwrap();
                 (output, response)
             },
         );
@@ -723,17 +723,14 @@ fn dropping_the_driver_discards_deferred_finalization() {
 
 struct Failing(bool);
 impl ReadableBody for Failing {
-    type Data = Vec<u8>;
     type Error = io::Error;
     fn close(&mut self, _: Option<Self::Error>) {}
-    async fn read(&mut self, _: &Cancellation) -> Result<BodyFrame<Vec<u8>>, Self::Error> {
+    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
         if std::mem::replace(&mut self.0, true) {
             return Err(io::Error::other("upload failed"));
         }
-        Ok(BodyFrame::Data {
-            data: b"hello".to_vec(),
-            end: false,
-        })
+        frame.extend(b"hello");
+        Ok(())
     }
 }
 
@@ -755,6 +752,47 @@ fn request_body_failure_before_a_response_fails_the_call_with_that_error() {
             .err()
             .unwrap();
         // The caller's own body failure is reported as a body error, once.
+        assert!(matches!(error, Error::Body(_)), "{error:?}");
+        assert_eq!(chain(&error), ["body failed", "upload failed"]);
+        client.begin_close();
+    });
+    peer.join().unwrap();
+}
+
+// A body whose data is ready at once, and then fails without waiting.
+struct FailingAtOnce(bool);
+impl ReadableBody for FailingAtOnce {
+    type Error = io::Error;
+    fn close(&mut self, _: Option<Self::Error>) {}
+    async fn read(&mut self, _: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
+        unreachable!("the upload tries each read first")
+    }
+    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Self::Error> {
+        if std::mem::replace(&mut self.0, true) {
+            return Err(io::Error::other("upload failed"));
+        }
+        frame.extend(b"hello");
+        Ok(true)
+    }
+}
+
+#[test]
+fn request_body_failure_without_waiting_fails_the_call_with_that_error() {
+    let (address, peer) = peer(|listener| {
+        let mut stream = accept(&listener);
+        assert!(head(&mut stream).contains("chunked"));
+        // The connection is retired with the request unfinished.
+        assert_eq!(remainder(&mut stream), b"5\r\nhello\r\n");
+    });
+    run_endpoint(Endpoint::new(address), Options::default(), async |client| {
+        let error = client
+            .call(
+                Request::new(Method::POST, "/", FailingAtOnce(false)),
+                &Cancellation::never(),
+            )
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(error, Error::Body(_)), "{error:?}");
         assert_eq!(chain(&error), ["body failed", "upload failed"]);
         client.begin_close();
@@ -859,9 +897,10 @@ fn truncated_response_body_reports_an_error_to_its_reader() {
             )
             .await
             .unwrap();
+        let mut frame = Frame::new();
         let error = loop {
-            match response.body.read(&Cancellation::never()).await {
-                Ok(frame) => assert!(!frame.is_end(), "a truncated body never ends"),
+            match response.body.read(&mut frame, &Cancellation::never()).await {
+                Ok(()) => assert!(!frame.is_end(), "a truncated body never ends"),
                 Err(error) => break error,
             }
         };

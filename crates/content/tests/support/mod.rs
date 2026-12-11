@@ -7,7 +7,7 @@
 
 use base_http::{
     Fields, Method, Request,
-    body::{BodyError, BodyFrame, ReadableBody},
+    body::{BodyError, Frame, ReadableBody},
 };
 use base_http_content::UploadStore;
 use base_scheduler::Cancellation;
@@ -22,13 +22,15 @@ pub enum Step {
     Last(Vec<u8>),
     Trailers,
     Fail,
-    /// Cancel this token, then deliver the data, as a cancellation that arrives while the frame is handled.
+    /// Fail a read that tries without waiting.
+    FailTry,
+    /// Cancel this token, then deliver the data, as a cancellation that arrives while the data is handled.
     CancelThen(Cancellation, Vec<u8>),
     /// Cancel this token and fail the read, as a body observing cancellation.
     Cancel(Cancellation),
 }
 
-/// A body delivering scripted frames, then the end.
+/// A body delivering scripted steps, then the end.
 pub struct TestBody {
     steps: VecDeque<Step>,
     length: Option<u64>,
@@ -47,12 +49,14 @@ impl TestBody {
         }
     }
 
-    /// The body divided into frames at these positions.
+    /// The body divided into reads at these positions. A read always adds data, so empty pieces are left out.
     pub fn split(body: &[u8], positions: &[usize]) -> Self {
         let mut steps = Vec::new();
         let mut start = 0;
         for &position in positions.iter().chain([body.len()].iter()) {
-            steps.push(Step::Data(body[start..position].to_vec()));
+            if position > start {
+                steps.push(Step::Data(body[start..position].to_vec()));
+            }
             start = position;
         }
         Self::new(steps)
@@ -65,7 +69,6 @@ impl TestBody {
 }
 
 impl ReadableBody for TestBody {
-    type Data = Vec<u8>;
     type Error = BodyError;
 
     fn length(&self) -> Option<u64> {
@@ -76,27 +79,41 @@ impl ReadableBody for TestBody {
         self.closed = true;
     }
 
-    async fn read(&mut self, cancellation: &Cancellation) -> Result<BodyFrame<Vec<u8>>, BodyError> {
+    async fn read(
+        &mut self,
+        frame: &mut Frame<'_>,
+        cancellation: &Cancellation,
+    ) -> Result<(), BodyError> {
         self.reads += 1;
         cancellation.check()?;
-        Ok(match self.steps.pop_front() {
-            None => BodyFrame::End,
-            Some(Step::Data(data)) => BodyFrame::Data { data, end: false },
-            Some(Step::Last(data)) => BodyFrame::Data { data, end: true },
-            Some(Step::Trailers) => BodyFrame::Headers {
-                fields: Fields::new(),
-                end: true,
-            },
-            Some(Step::Fail) => return Err(BodyError::Abandoned),
+        match self.steps.pop_front() {
+            None => frame.end(None),
+            Some(Step::Data(data)) => frame.give(data),
+            Some(Step::Last(data)) => {
+                frame.give(data);
+                frame.end(None);
+            }
+            Some(Step::Trailers) => frame.end(Some(Fields::new())),
+            Some(Step::Fail | Step::FailTry) => return Err(BodyError::Abandoned),
             Some(Step::CancelThen(token, data)) => {
                 token.cancel();
-                BodyFrame::Data { data, end: false }
+                frame.give(data);
             }
             Some(Step::Cancel(token)) => {
                 token.cancel();
                 return Err(BodyError::Cancelled);
             }
-        })
+        }
+        Ok(())
+    }
+
+    fn try_read(&mut self, _: &mut Frame<'_>) -> Result<bool, BodyError> {
+        if let Some(Step::FailTry) = self.steps.front() {
+            self.steps.pop_front();
+            self.reads += 1;
+            return Err(BodyError::Abandoned);
+        }
+        Ok(false)
     }
 }
 

@@ -42,7 +42,10 @@ fn request_body_mapping_preserves_the_entire_head_and_moves_the_body_once() {
     assert_eq!(mapped.persistent, Some(false));
     assert_eq!(mapped.fields.values("x-id").count(), 2);
     let (head, mut body) = mapped.into_parts();
-    assert_eq!(body.read_chunk(), Some(b"body".to_vec()));
+    assert_eq!(
+        body.read_chunk().map(|chunk| chunk.to_vec()),
+        Some(b"body".to_vec())
+    );
     let rebuilt = Request::from_parts(head, EmptyBody);
     assert_eq!(rebuilt.fields.len(), 2);
 }
@@ -140,12 +143,12 @@ fn the_body_length_overrides_a_declaration_and_an_unknown_one_falls_back_to_it()
     response.content_length = Some(10);
     assert_eq!(response.length(), Some(0));
 
-    let (reader, _writer) = BodyReader::<Vec<u8>>::bounded(1024, 16);
+    let (reader, _writer) = BodyReader::bounded(1024, 16);
     let mut response = Response::new(Status::OK, reader);
     assert_eq!(response.length(), None);
     response.content_length = Some(10);
     assert_eq!(response.length(), Some(10));
-    let (reader, _writer) = BodyReader::<Vec<u8>>::bounded(1024, 16);
+    let (reader, _writer) = BodyReader::bounded(1024, 16);
     let mut request = Request::new(Method::POST, "/", reader);
     request.content_length = Some(3);
     assert_eq!(request.length(), Some(3));

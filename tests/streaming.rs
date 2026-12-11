@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_http::body::{BodyError, BodyReader, ReadableBody};
+use base_http::body::{BodyError, BodyReader, Frame, ReadableBody};
 use base_scheduler::Cancellation;
 use futures_lite::future::block_on;
 use std::{
@@ -32,45 +32,46 @@ fn require_send<T: Send>(value: T) -> T {
     value
 }
 
+// Read the body's next data into a fresh frame, returning it as a vector and
+// whether the read marked the end.
 async fn next_chunk<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
-) -> Result<Option<B::Data>, B::Error> {
-    Ok(match body.read(cancellation).await? {
-        base_http::body::BodyFrame::Data { data, .. } => Some(data),
-        base_http::body::BodyFrame::End => None,
-        base_http::body::BodyFrame::Headers { .. } => {
-            panic!("unexpected fields in a data-only fixture")
-        }
-    })
+) -> Result<(Vec<u8>, bool), B::Error> {
+    let mut frame = Frame::new();
+    body.read(&mut frame, cancellation).await?;
+    let mut data = Vec::new();
+    while !frame.is_empty() {
+        let chunk = frame.data();
+        data.extend_from_slice(chunk);
+        frame.advance(chunk.len());
+    }
+    Ok((data, frame.is_end()))
 }
 
 #[test]
-fn writable_preserves_empty_chunks_and_declared_representation_length() {
+fn writable_preserves_data_and_declared_representation_length() {
     block_on(async {
         let cancellation = Cancellation::never();
         let (mut body, mut writer) = BodyReader::with_length(8, 3, 5);
         assert!(!body.is_ready());
         assert!(!body.is_empty());
-        writer.write(Vec::new(), &cancellation).await.unwrap();
-        writer
-            .write(b"hello".to_vec(), &cancellation)
-            .await
-            .unwrap();
+        // Empty data queues nothing, so the body is still not ready.
+        writer.write_all(b"", &cancellation).await.unwrap();
+        assert!(!body.is_ready());
+        writer.write_all(b"hello", &cancellation).await.unwrap();
         assert!(body.is_ready());
         writer.close_write(None);
         drop(writer);
-        assert_eq!(
-            next_chunk(&mut body, &cancellation).await.unwrap(),
-            Some(Vec::new())
-        );
-        assert_eq!(
-            next_chunk(&mut body, &cancellation).await.unwrap(),
-            Some(b"hello".to_vec())
-        );
+        // The writer has finished, so the last data's read marks the end.
+        let (data, end) = next_chunk(&mut body, &cancellation).await.unwrap();
+        assert_eq!(data, b"hello");
+        assert!(end);
         assert!(body.is_ready());
         assert!(body.is_empty());
-        assert_eq!(next_chunk(&mut body, &cancellation).await.unwrap(), None);
+        let (data, end) = next_chunk(&mut body, &cancellation).await.unwrap();
+        assert!(data.is_empty());
+        assert!(end);
         assert_eq!(body.length(), Some(5));
     });
 }
@@ -79,54 +80,62 @@ fn writable_preserves_empty_chunks_and_declared_representation_length() {
 fn byte_capacity_blocks_until_a_consumer_releases_space() {
     let cancellation = Cancellation::never();
     let (mut body, mut writer) = BodyReader::bounded(4, 8);
-    block_on(writer.write(b"abc".to_vec(), &cancellation)).unwrap();
+    block_on(writer.write_all(b"abc", &cancellation)).unwrap();
     let wakes = Arc::new(WakeCount::default());
-    let mut write = pin!(require_send(writer.write(b"de".to_vec(), &cancellation)));
+    // One byte fits; the rest waits for the reader to release space.
+    let mut write = pin!(require_send(writer.write_all(b"de", &cancellation)));
     assert!(poll(write.as_mut(), &wakes).is_pending());
-    assert_eq!(
-        block_on(next_chunk(&mut body, &cancellation)).unwrap(),
-        Some(b"abc".to_vec())
-    );
+    let (data, _) = block_on(next_chunk(&mut body, &cancellation)).unwrap();
+    assert_eq!(data, b"abc");
     assert!(wakes.0.load(Ordering::SeqCst) > 0);
     assert!(matches!(poll(write.as_mut(), &wakes), Poll::Ready(Ok(()))));
-    assert_eq!(
-        block_on(next_chunk(&mut body, &cancellation)).unwrap(),
-        Some(b"de".to_vec())
-    );
+    let (first, _) = block_on(next_chunk(&mut body, &cancellation)).unwrap();
+    assert_eq!(first, b"d");
+    let (second, end) = block_on(next_chunk(&mut body, &cancellation)).unwrap();
+    assert_eq!(second, b"e");
+    assert!(!end);
 }
 
 #[test]
-fn chunk_capacity_also_bounds_empty_chunks() {
+fn chunk_capacity_bounds_the_pieces_a_writer_queues() {
     let cancellation = Cancellation::never();
     let (mut body, mut writer) = BodyReader::bounded(32, 1);
-    block_on(writer.write(Vec::new(), &cancellation)).unwrap();
+    // One 4-byte piece fills the chunk limit.
+    block_on(writer.write_all(b"abcd", &cancellation)).unwrap();
     let wakes = Arc::new(WakeCount::default());
-    let mut write = pin!(writer.write(Vec::new(), &cancellation));
+    // A second piece must wait for the reader to take the first.
+    let mut write = pin!(writer.write_all(b"efgh", &cancellation));
     assert!(poll(write.as_mut(), &wakes).is_pending());
-    assert_eq!(
-        block_on(next_chunk(&mut body, &cancellation)).unwrap(),
-        Some(Vec::new())
-    );
+    let (data, _) = block_on(next_chunk(&mut body, &cancellation)).unwrap();
+    assert_eq!(data, b"abcd");
     assert!(matches!(poll(write.as_mut(), &wakes), Poll::Ready(Ok(()))));
+    let (data, _) = block_on(next_chunk(&mut body, &cancellation)).unwrap();
+    assert_eq!(data, b"efgh");
 }
 
 #[test]
-fn oversized_chunks_are_rejected_without_poisoning_output() {
+fn data_larger_than_the_byte_limit_is_queued_in_pieces_that_fit() {
     block_on(async {
         let cancellation = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(2, 1);
-        assert!(matches!(
-            writer.write(vec![0; 3], &cancellation).await,
-            Err(BodyError::ChunkTooLarge {
-                length: 3,
-                limit: 2
-            })
-        ));
-        writer.write(vec![1; 2], &cancellation).await.unwrap();
-        assert_eq!(
-            next_chunk(&mut body, &cancellation).await.unwrap(),
-            Some(vec![1; 2])
-        );
+        let producer = async {
+            writer.write_all(&[1, 2, 3], &cancellation).await.unwrap();
+            writer.close_write(None);
+        };
+        let consumer = async {
+            let mut pieces = Vec::new();
+            loop {
+                let (data, end) = next_chunk(&mut body, &cancellation).await.unwrap();
+                if !data.is_empty() {
+                    pieces.push(data);
+                }
+                if end {
+                    return pieces;
+                }
+            }
+        };
+        let ((), pieces) = futures_lite::future::zip(producer, consumer).await;
+        assert_eq!(pieces, [vec![1, 2], vec![3]]);
     });
 }
 
@@ -145,21 +154,19 @@ fn cancellation_wakes_a_pending_read_without_consuming_or_closing_input() {
             Poll::Ready(Err(BodyError::Cancelled))
         ));
     }
-    block_on(writer.write(b"still ok".to_vec(), &Cancellation::never())).unwrap();
-    assert_eq!(
-        block_on(next_chunk(&mut body, &Cancellation::never())).unwrap(),
-        Some(b"still ok".to_vec())
-    );
+    block_on(writer.write_all(b"still ok", &Cancellation::never())).unwrap();
+    let (data, _) = block_on(next_chunk(&mut body, &Cancellation::never())).unwrap();
+    assert_eq!(data, b"still ok");
 }
 
 #[test]
 fn cancelled_and_dropped_writes_never_enqueue_their_pending_chunk() {
     let cancellation = Cancellation::new();
     let (mut body, mut writer) = BodyReader::bounded(8, 1);
-    block_on(writer.write(vec![1], &Cancellation::never())).unwrap();
+    block_on(writer.write_all(&[1], &Cancellation::never())).unwrap();
     let wakes = Arc::new(WakeCount::default());
     {
-        let mut write = pin!(writer.write(vec![2], &cancellation));
+        let mut write = pin!(writer.write_all(&[2], &cancellation));
         assert!(poll(write.as_mut(), &wakes).is_pending());
         cancellation.cancel();
         assert!(matches!(
@@ -167,16 +174,13 @@ fn cancelled_and_dropped_writes_never_enqueue_their_pending_chunk() {
             Poll::Ready(Err(BodyError::Cancelled))
         ));
     }
-    drop(writer.write(vec![3], &Cancellation::never()));
-    assert_eq!(
-        block_on(next_chunk(&mut body, &Cancellation::never())).unwrap(),
-        Some(vec![1])
-    );
+    drop(writer.write_all(&[3], &Cancellation::never()));
+    let (data, _) = block_on(next_chunk(&mut body, &Cancellation::never())).unwrap();
+    assert_eq!(data, [1]);
     writer.close_write(None);
-    assert_eq!(
-        block_on(next_chunk(&mut body, &Cancellation::never())).unwrap(),
-        None
-    );
+    let (data, end) = block_on(next_chunk(&mut body, &Cancellation::never())).unwrap();
+    assert!(data.is_empty());
+    assert!(end);
 }
 
 #[test]
@@ -184,20 +188,18 @@ fn precancelled_reads_preserve_already_queued_data() {
     let cancellation = Cancellation::new();
     cancellation.cancel();
     let (mut body, mut writer) = BodyReader::bounded(8, 1);
-    block_on(writer.write(vec![1], &Cancellation::never())).unwrap();
+    block_on(writer.write_all(&[1], &Cancellation::never())).unwrap();
     assert!(matches!(
         block_on(next_chunk(&mut body, &cancellation)),
         Err(BodyError::Cancelled)
     ));
-    assert_eq!(
-        block_on(next_chunk(&mut body, &Cancellation::never())).unwrap(),
-        Some(vec![1])
-    );
+    let (data, _) = block_on(next_chunk(&mut body, &Cancellation::never())).unwrap();
+    assert_eq!(data, [1]);
 }
 
 #[test]
 fn unfinished_writer_drop_wakes_input_and_reports_failure() {
-    let (mut body, writer) = BodyReader::<Vec<u8>>::bounded(8, 1);
+    let (mut body, writer) = BodyReader::bounded(8, 1);
     let cancellation = Cancellation::never();
     let wakes = Arc::new(WakeCount::default());
     let mut read = pin!(next_chunk(&mut body, &cancellation));
@@ -215,9 +217,9 @@ fn reader_abandonment_wakes_a_blocked_writer() {
     for drop_reader in [false, true] {
         let cancellation = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(8, 1);
-        block_on(writer.write(vec![1], &cancellation)).unwrap();
+        block_on(writer.write_all(&[1], &cancellation)).unwrap();
         let wakes = Arc::new(WakeCount::default());
-        let mut write = pin!(writer.write(vec![2], &cancellation));
+        let mut write = pin!(writer.write_all(&[2], &cancellation));
         assert!(poll(write.as_mut(), &wakes).is_pending());
         if drop_reader {
             drop(body);
@@ -236,7 +238,7 @@ fn reader_abandonment_wakes_a_blocked_writer() {
 fn explicit_failures_discard_queued_data_and_preserve_the_cause() {
     use std::{error::Error as _, io};
     let (mut body, mut writer) = BodyReader::bounded(8, 2);
-    block_on(writer.write(vec![1], &Cancellation::never())).unwrap();
+    block_on(writer.write_all(&[1], &Cancellation::never())).unwrap();
     writer.close_write(Some(BodyError::new(io::Error::other("producer failed"))));
     writer.close_write(None);
     drop(writer);
@@ -256,7 +258,7 @@ fn independent_threads_make_progress_under_both_queue_limits() {
         block_on(async {
             for n in 0..500u16 {
                 writer
-                    .write(n.to_be_bytes().to_vec(), &Cancellation::never())
+                    .write_all(&n.to_be_bytes(), &Cancellation::never())
                     .await
                     .unwrap();
             }
@@ -265,15 +267,12 @@ fn independent_threads_make_progress_under_both_queue_limits() {
     });
     block_on(async {
         for n in 0..500u16 {
-            assert_eq!(
-                next_chunk(&mut body, &Cancellation::never()).await.unwrap(),
-                Some(n.to_be_bytes().to_vec())
-            );
+            let (data, _) = next_chunk(&mut body, &Cancellation::never()).await.unwrap();
+            assert_eq!(data, n.to_be_bytes());
         }
-        assert_eq!(
-            next_chunk(&mut body, &Cancellation::never()).await.unwrap(),
-            None
-        );
+        let (data, end) = next_chunk(&mut body, &Cancellation::never()).await.unwrap();
+        assert!(data.is_empty());
+        assert!(end);
     });
     producer.join().unwrap();
 }

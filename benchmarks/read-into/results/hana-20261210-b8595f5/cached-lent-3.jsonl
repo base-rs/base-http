@@ -1,0 +1,10 @@
+{"case":"websocket-lent","size":64,"units":32595800,"ns_per_unit":30.80,"gib_per_second":2.117}
+{"case":"websocket-lent","size":4096,"units":3000959,"ns_per_unit":333.28,"gib_per_second":11.468}
+{"case":"websocket-lent","size":65536,"units":216064,"ns_per_unit":4637.16,"gib_per_second":13.165}
+{"case":"websocket-lent","size":1048576,"units":9536,"ns_per_unit":104881.20,"gib_per_second":9.311}
+{"case":"lent-chunk","size":1024,"units":1899520,"ns_per_unit":526.72,"gib_per_second":1.811}
+{"case":"lent-chunk-wrapped","size":1024,"units":1909760,"ns_per_unit":523.65,"gib_per_second":1.821}
+{"case":"lent-frame","size":1024,"units":1840128,"ns_per_unit":543.50,"gib_per_second":1.755}
+{"case":"lent-try","size":1024,"units":2017280,"ns_per_unit":495.91,"gib_per_second":1.923}
+{"case":"lent-try-wrapped","size":1024,"units":2045952,"ns_per_unit":488.95,"gib_per_second":1.950}
+{"case":"lent-try-new","size":1024,"units":1852416,"ns_per_unit":539.87,"gib_per_second":1.767}

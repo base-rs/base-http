@@ -6,7 +6,7 @@
 use base_endpoint::{AddressEndpoint, BindEndpoint, BindOptions};
 use base_http::{
     Method, Request, RequestMetadata, Response, Status,
-    body::{BodyFrame, BufferedBody, ReadableBody},
+    body::{BufferedBody, Frame, ReadableBody},
 };
 use base_http_client::{Client, Endpoint};
 use base_http_server::{Handler, ServerContext};
@@ -106,18 +106,14 @@ async fn run(scheduler: &NativeScheduler, encrypted: bool) -> Result<()> {
     };
     let application = async {
         // Pull a static body, keeping the existing call interface.
-        let request = Request::new(
-            Method::POST,
-            "/upload",
-            BufferedBody::from(message.as_bytes()),
-        );
+        let request = Request::new(Method::POST, "/upload", BufferedBody::from(message.clone()));
         print_response(client.call(request, &lifetime).await?, &lifetime).await?;
 
         // Imperative sequential upload: writes go straight into HTTP framing.
         // Suitable when the peer consumes the upload before sending its body.
         let mut request = client.open(Method::POST, "/upload", &lifetime).await?;
-        request.write(b"Hello ", &lifetime).await?;
-        request.write(b"World", &lifetime).await?;
+        request.write_all(b"Hello ", &lifetime).await?;
+        request.write_all(b"World", &lifetime).await?;
         print_response(request.finish(&lifetime).await?, &lifetime).await?;
 
         // Split for a streaming echo/proxy or a peer sending an early response.
@@ -126,7 +122,7 @@ async fn run(scheduler: &NativeScheduler, encrypted: bool) -> Result<()> {
         metadata.persistent = Some(false);
         let (mut output, response) = client.open_request(metadata, &lifetime).await?.split();
         let upload = async {
-            output.write(message.as_bytes(), &lifetime).await?;
+            output.write_all(message.as_bytes(), &lifetime).await?;
             output.finish(&lifetime).await?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         };
@@ -164,13 +160,15 @@ async fn print_response<B: ReadableBody>(
     cancellation: &Cancellation,
 ) -> Result<()> {
     println!("Response: {}", response.status);
+    let mut frame = Frame::new();
     loop {
-        let frame = response.read(cancellation).await?;
-        let end = frame.is_end();
-        if let BodyFrame::Data { data, .. } = frame {
-            print!("{}", String::from_utf8_lossy(data.as_ref()));
+        response.read(&mut frame, cancellation).await?;
+        while !frame.is_empty() {
+            let data = frame.data();
+            print!("{}", String::from_utf8_lossy(data));
+            frame.advance(data.len());
         }
-        if end {
+        if frame.is_end() {
             break;
         }
     }

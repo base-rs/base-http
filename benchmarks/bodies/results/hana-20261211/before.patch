@@ -1,0 +1,57 @@
+--- a/benchmarks/bodies/src/reads.rs	2026-12-11 01:04:34.578404025 +1300
++++ b/benchmarks/bodies/src/reads.rs	2026-12-11 01:05:33.166765712 +1300
+@@ -1,42 +1,32 @@
+ // Released under the MIT License.
+ // Copyright, 2026, by Samuel Williams.
+ 
+-//! How the benchmark reads a body: into a frame it keeps, trying each read
+-//! without waiting first, as consumers do.
++//! How the benchmark reads a body before body frames: by owned chunks.
+ 
+-use base_http::body::{Frame, ReadableBody};
++use base_http::body::{BodyFrame, ReadableBody};
+ use base_scheduler::Cancellation;
+ 
+-/// A consumer of bodies, keeping its frame across them.
+-pub struct Reader {
+-    frame: Frame<'static>,
+-}
++/// A consumer of bodies; chunks need no state.
++pub struct Reader;
+ 
+ impl Reader {
+-    pub fn new(read_size: usize) -> Self {
+-        Self {
+-            frame: Frame::with_read_size(read_size),
+-        }
++    pub fn new(_: usize) -> Self {
++        Self
+     }
+ 
+-    /// Read `body` to its end, handing each piece of data to `consume`.
++    /// Read `body` to its end, handing each chunk's data to `consume`.
+     pub async fn drain<B: ReadableBody>(&mut self, body: &mut B, mut consume: impl FnMut(&[u8]))
+     where
+         B::Error: std::fmt::Debug,
+     {
+         let never = Cancellation::never();
+-        let frame = &mut self.frame;
+-        frame.reset();
+         loop {
+-            if !body.try_read(frame).unwrap() {
+-                body.read(frame, &never).await.unwrap();
+-            }
+-            while !frame.is_empty() {
+-                let data = frame.data();
+-                consume(data);
+-                frame.advance(data.len());
++            let frame = body.read(&never).await.unwrap();
++            let end = frame.is_end();
++            if let BodyFrame::Data { data, .. } = frame {
++                consume(data.as_ref());
+             }
+-            if frame.is_end() {
++            if end {
+                 return;
+             }
+         }

@@ -4,7 +4,7 @@
 //! The `ReadableBody` suite passes for the fixture bodies and fails for bodies which break each part of the contract.
 use base_http::{
     Fields,
-    body::{BodyError, BodyFrame, BufferedBody, EmptyBody, ReadableBody},
+    body::{BodyError, BufferedBody, EmptyBody, Frame, ReadableBody},
 };
 use base_http_fixtures::{
     Latch,
@@ -51,7 +51,7 @@ mod buffered {
     base_http_fixtures::readable_body_tests!(run: super::buffered);
 }
 
-fn echo(test: impl AsyncFnOnce(Sample<Reply<BufferedBody<&'static [u8]>>>)) {
+fn echo(test: impl AsyncFnOnce(Sample<Reply<BufferedBody>>)) {
     let body = BufferedBody::new([b"Hello".as_slice(), b" World"]);
     block_on(test(Sample::new(Reply::Echo(body), "Hello World")));
 }
@@ -60,7 +60,7 @@ mod echo {
     base_http_fixtures::readable_body_tests!(run: super::echo);
 }
 
-fn stream(test: impl AsyncFnOnce(Sample<Reply<BufferedBody<&'static [u8]>>>)) {
+fn stream(test: impl AsyncFnOnce(Sample<Reply<BufferedBody>>)) {
     let body = BufferedBody::new([b"Hello".as_slice(), b" World"]);
     block_on(test(Sample::new(Reply::Stream(body), "Hello World")));
 }
@@ -91,7 +91,8 @@ fn a_staged_wait_holds_until_released_and_observes_cancellation() {
         assert!(Staged::new([Step::Wait(Latch::new())], None).is_empty());
         let cancellation = Cancellation::new();
         {
-            let mut read = pin!(body.read(&cancellation));
+            let mut frame = Frame::new();
+            let mut read = pin!(body.read(&mut frame, &cancellation));
             assert!(poll_once(read.as_mut()).await.is_none());
             cancellation.cancel();
             assert!(read.await.is_err());
@@ -139,24 +140,31 @@ enum Fault {
     DataAfterEnd,
     // Ignore cancellation.
     IgnoresCancellation,
-    // Consume a frame when a read is cancelled.
+    // Consume data when a read is cancelled.
     CancellationConsumes,
+    // Add data to the frame when a read is cancelled.
+    CancellationFills,
     // Claim to be rewindable but refuse.
     RefusesRewind,
     // Rewind, but replay nothing.
     ForgetfulRewind,
-    // Produce data after the trailers.
-    DataAfterTrailers,
-    // Produce trailers twice.
-    RepeatedTrailers,
     // Omit the expected trailers.
     DroppedTrailers,
+    // Return from a read without adding data or ending.
+    EmptyRead,
+}
+
+/// One step of a faulty body: data, or the end with trailers.
+#[derive(Debug)]
+enum Piece {
+    Data(Vec<u8>),
+    Trailers,
 }
 
 #[derive(Debug)]
 struct Faulty {
     fault: Fault,
-    frames: Vec<BodyFrame<Vec<u8>>>,
+    frames: Vec<Piece>,
     closed: bool,
     rewound: bool,
     ended: bool,
@@ -164,19 +172,10 @@ struct Faulty {
 
 impl Faulty {
     fn sample(fault: Fault) -> Sample<Self> {
-        let data = |bytes: &[u8]| BodyFrame::Data {
-            data: bytes.to_vec(),
-            end: false,
-        };
-        let headers = |end| BodyFrame::Headers {
-            fields: etag(),
-            end,
-        };
+        let data = |bytes: &[u8]| Piece::Data(bytes.to_vec());
         let frames = match fault {
             Fault::WrongData => vec![data(b"wrong")],
-            Fault::UndeclaredTrailers => vec![data(b"data"), headers(true)],
-            Fault::DataAfterTrailers => vec![headers(false), data(b"data")],
-            Fault::RepeatedTrailers => vec![data(b"data"), headers(false), headers(true)],
+            Fault::UndeclaredTrailers => vec![data(b"data"), Piece::Trailers],
             _ => vec![data(b"data")],
         };
         let mut frames = frames;
@@ -203,7 +202,6 @@ impl Faulty {
 }
 
 impl ReadableBody for Faulty {
-    type Data = Vec<u8>;
     type Error = BodyError;
 
     fn is_empty(&self) -> bool {
@@ -237,27 +235,37 @@ impl ReadableBody for Faulty {
         }
     }
 
-    async fn read(&mut self, cancellation: &Cancellation) -> Result<BodyFrame<Vec<u8>>, BodyError> {
+    async fn read(
+        &mut self,
+        frame: &mut Frame<'_>,
+        cancellation: &Cancellation,
+    ) -> Result<(), BodyError> {
         if cancellation.check().is_err() && !self.is(Fault::IgnoresCancellation) {
             if self.is(Fault::CancellationConsumes) {
                 self.frames.pop();
             }
+            if self.is(Fault::CancellationFills) {
+                frame.extend(b"x");
+            }
             return Err(BodyError::Closed);
         }
         if self.rewound {
-            return Ok(BodyFrame::End);
+            frame.end(None);
+            return Ok(());
         }
-        Ok(match self.frames.pop() {
-            Some(frame) => frame,
-            None if self.ended && self.is(Fault::DataAfterEnd) => BodyFrame::Data {
-                data: b"more".to_vec(),
-                end: false,
-            },
+        if self.is(Fault::EmptyRead) {
+            return Ok(());
+        }
+        match self.frames.pop() {
+            Some(Piece::Data(data)) => frame.give(data),
+            Some(Piece::Trailers) => frame.end(Some(etag())),
+            None if self.ended && self.is(Fault::DataAfterEnd) => frame.extend(b"more"),
             None => {
                 self.ended = true;
-                BodyFrame::End
+                frame.end(None);
             }
-        })
+        }
+        Ok(())
     }
 }
 
@@ -274,20 +282,20 @@ macro_rules! faults {
 }
 
 faults! {
-    data_after_close_fails: DataAfterClose => read_after_close, "a read after close must return End";
+    data_after_close_fails: DataAfterClose => read_after_close, "a read after close must mark the end";
     full_after_close_fails: FullAfterClose => empty_after_close, "a closed body must be empty";
     wrong_data_fails: WrongData => read_to_end, "body data";
     data_when_empty_fails: DataWhenEmpty => read_to_end, "an empty body produced data";
     undeclared_trailers_fail: UndeclaredTrailers => read_to_end, "a body without trailers produced them";
     changing_length_fails: ChangingLength => read_to_end, "body length changed while reading";
-    data_after_end_fails: DataAfterEnd => end_is_terminal, "a read after the end must return End";
+    data_after_end_fails: DataAfterEnd => end_is_terminal, "a read after the end must mark the end";
     ignored_cancellation_fails: IgnoresCancellation => cancelled_read_consumes_nothing, "a cancelled read must fail";
     consuming_cancellation_fails: CancellationConsumes => cancelled_read_consumes_nothing, "a cancelled read consumed data";
+    filling_cancellation_fails: CancellationFills => cancelled_read_consumes_nothing, "a cancelled read changed its frame";
     refused_rewind_fails: RefusesRewind => rewind, "rewind must succeed exactly when the body is rewindable";
     forgetful_rewind_fails: ForgetfulRewind => rewind, "rewound body data";
-    data_after_trailers_fails: DataAfterTrailers => read_to_end, "body data follows its trailers";
-    repeated_trailers_fail: RepeatedTrailers => read_to_end, "body has repeated trailers";
     dropped_trailers_fail: DroppedTrailers => read_to_end, "body trailers";
+    empty_read_fails: EmptyRead => read_to_end, "a body read added nothing and did not end";
 }
 
 #[test]

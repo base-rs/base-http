@@ -5,11 +5,12 @@
 //! response head arrives, then the client's driver writes any remainder.
 use crate::{
     Client, Error, RequestBodyWriter, StreamingResponseBody, WritableRequest, driver::checked,
+    writable::Part,
 };
 use base_http::{
     ClientContext, Handler, HandlerContext, InterimHandler, InterimRelay, Request, RequestMetadata,
     Response, ResponseMetadata,
-    body::{Chunk, ReadableBody},
+    body::{Frame, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use futures_util::future::{Either, select};
@@ -23,6 +24,8 @@ use std::{
 /// A request body being written to its exchange's output.
 struct Upload<'scope, B> {
     source: B,
+    // What was read from the source and not yet handed to the sink.
+    frame: Frame<'static>,
     sink: RequestBodyWriter<'scope>,
     cancellation: Cancellation,
 }
@@ -36,17 +39,21 @@ impl<B: ReadableBody> Upload<'_, B> {
             if self.sink.is_ended() {
                 return Ok(());
             }
-            // A read waiting for the source stops when the exchange ends
-            // early, such as when its response is dropped unfinished.
-            let read = async {
-                self.source
-                    .read(&self.cancellation)
-                    .await
-                    .map_err(Error::body)
-            };
-            let frame = checked(read, self.sink.exchange_cancellation()).await?;
+            if self.frame.is_empty() && !self.frame.is_end() {
+                // A read waiting for the source stops when the exchange ends
+                // early, such as when its response is dropped unfinished.
+                if !self.source.try_read(&mut self.frame).map_err(Error::body)? {
+                    let read = async {
+                        self.source
+                            .read(&mut self.frame, &self.cancellation)
+                            .await
+                            .map_err(Error::body)
+                    };
+                    checked(read, self.sink.exchange_cancellation()).await?;
+                }
+            }
             self.sink
-                .start_frame(frame.map_data(Chunk::into_vec), &self.cancellation);
+                .start_part(Part::take(&mut self.frame), &self.cancellation);
         }
     }
 
@@ -183,6 +190,8 @@ impl<'scope> Client<'scope> {
         let (sink, pending) = opened.split();
         let mut upload = Upload {
             source,
+            // Data the source gives is handed on without a copy.
+            frame: Frame::new().with_threshold(0),
             sink,
             cancellation: cancellation.clone(),
         };

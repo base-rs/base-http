@@ -1,0 +1,3 @@
+{"case":"small-chunk","size":1024,"ns_per_unit":386.00,"gib_per_second":2.471}
+{"case":"small-frame-new","size":1024,"ns_per_unit":665.67,"gib_per_second":1.433}
+{"case":"small-frame-reused","size":1024,"ns_per_unit":396.44,"gib_per_second":2.406}

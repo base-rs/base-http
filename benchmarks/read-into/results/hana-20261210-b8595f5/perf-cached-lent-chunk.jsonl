@@ -1,0 +1,2 @@
+{"case":"lent-chunk","size":1024,"units":1882112,"ns_per_unit":531.33,"gib_per_second":1.795}
+{"case":"lent-chunk-wrapped","size":1024,"units":1914880,"ns_per_unit":522.28,"gib_per_second":1.826}

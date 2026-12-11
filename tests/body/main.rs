@@ -2,26 +2,32 @@
 // Copyright, 2026, by Samuel Williams.
 
 mod contract;
+mod coverage;
 mod error;
+mod frame;
 mod readable;
 mod writable;
 
-use base_http::body::{BufferedBody, Chunk, EmptyBody, HeadBody, ReadableBody};
+use base_http::body::{BufferedBody, EmptyBody, Frame, HeadBody, ReadableBody, Shared};
 use base_scheduler::{Cancellation, Cancelled};
 use futures_lite::future::block_on;
 use std::sync::Arc;
 
+// Read once, returning the data the read added and whether it marked the end.
 async fn next_chunk<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
-) -> Result<Option<B::Data>, B::Error> {
-    Ok(match body.read(cancellation).await? {
-        base_http::body::BodyFrame::Data { data, .. } => Some(data),
-        base_http::body::BodyFrame::End => None,
-        base_http::body::BodyFrame::Headers { .. } => {
-            panic!("unexpected fields in a data-only fixture")
-        }
-    })
+) -> Result<(Vec<u8>, bool), B::Error> {
+    let mut frame = Frame::new();
+    body.read(&mut frame, cancellation).await?;
+    assert!(frame.take_trailers().is_none());
+    let mut data = Vec::new();
+    while !frame.is_empty() {
+        let chunk = frame.data();
+        data.extend_from_slice(chunk);
+        frame.advance(chunk.len());
+    }
+    Ok((data, frame.is_end()))
 }
 
 #[test]
@@ -30,88 +36,96 @@ fn buffered_length_survives_consumption_close_and_rewind() {
     assert_eq!(body.length(), Some(10));
     assert!(body.is_ready());
     assert!(!body.is_empty());
-    assert_eq!(body.read_chunk(), Some(b"hello".to_vec()));
+    assert_eq!(body.read_chunk().as_deref(), Some(&b"hello"[..]));
     assert_eq!(body.length(), Some(10));
     body.close(None);
     assert!(body.is_empty());
     assert_eq!(body.read_chunk(), None);
     assert!(body.is_rewindable());
     assert!(body.rewind());
-    assert_eq!(body.read_chunk(), Some(b"hello".to_vec()));
-    assert_eq!(body.read_chunk(), Some(b"world".to_vec()));
+    assert_eq!(body.read_chunk().as_deref(), Some(&b"hello"[..]));
+    assert_eq!(body.read_chunk().as_deref(), Some(&b"world"[..]));
     assert_eq!(body.read_chunk(), None);
     assert_eq!(body.length(), Some(10));
     assert!(body.is_ready());
 }
 
 #[test]
-fn empty_chunks_are_data_even_with_zero_representation_length() {
+fn empty_chunks_are_skipped_and_the_end_comes_with_the_last_data() {
     let mut body = BufferedBody::new([Vec::<u8>::new()]);
     assert_eq!(body.length(), Some(0));
-    assert!(!body.is_empty());
-    assert_eq!(body.read_chunk(), Some(Vec::new()));
+    // A body of only empty chunks is exhausted, since empty chunks are skipped.
     assert!(body.is_empty());
+    // `read_chunk` still reports the empty chunk as given.
+    let chunk = body.read_chunk().expect("an empty chunk is still a chunk");
+    assert!(chunk.is_empty());
     assert_eq!(body.read_chunk(), None);
+    // A read marks the end and adds nothing.
+    let mut frame = Frame::new();
+    block_on(body.read(&mut frame, &Cancellation::never())).unwrap();
+    assert!(frame.is_empty() && frame.is_end());
+
+    // Between and after data, empty chunks are skipped, so the last data's
+    // read marks the end.
+    let mut body = BufferedBody::new([&b"a"[..], b"", b"b", b""]);
+    let never = Cancellation::never();
+    assert_eq!(
+        block_on(next_chunk(&mut body, &never)),
+        Ok((b"a".to_vec(), false))
+    );
+    assert_eq!(
+        block_on(next_chunk(&mut body, &never)),
+        Ok((b"b".to_vec(), true))
+    );
+    assert_eq!(
+        block_on(next_chunk(&mut body, &never)),
+        Ok((Vec::new(), true))
+    );
 }
 
 #[test]
-fn returned_owned_chunks_do_not_mutate_the_replay_source() {
+fn returned_chunks_do_not_mutate_the_replay_source() {
     let mut body = BufferedBody::from(b"hello".to_vec());
-    let mut chunk = body.read_chunk().unwrap();
+    // The body still holds the chunk, so taking its bytes copies them.
+    let mut chunk = body.read_chunk().expect("a chunk").into_vec();
     chunk.fill(b'x');
     body.rewind();
-    assert_eq!(body.read_chunk(), Some(b"hello".to_vec()));
+    assert_eq!(body.read_chunk().as_deref(), Some(&b"hello"[..]));
 }
 
 #[test]
 fn immutable_shared_chunks_do_not_require_copying_payloads() {
     let original: Arc<[u8]> = Arc::from(&b"hello"[..]);
-    let mut body = BufferedBody::from(Arc::clone(&original));
-    let returned = body.read_chunk().unwrap();
-    assert!(Arc::ptr_eq(&original, &returned));
+    let mut body = BufferedBody::from(Shared::from(Arc::clone(&original)));
+    let returned = body.read_chunk().expect("a chunk");
+    assert_eq!(returned.as_ptr(), original.as_ptr());
+    assert_eq!(returned, b"hello");
 }
 
 #[test]
 fn shared_chunks_are_readable_body_data() {
     let original: Arc<[u8]> = Arc::from(&b"hello"[..]);
-    let mut body = BufferedBody::from(Arc::clone(&original));
-    let read = block_on(next_chunk(&mut body, &Cancellation::never()))
-        .unwrap()
-        .unwrap();
-    assert!(Arc::ptr_eq(&original, &read));
-    // A shared buffer may have other owners, so converting it copies.
-    assert_eq!(Chunk::into_vec(read), b"hello");
-}
-
-#[test]
-fn owned_chunks_convert_without_copying() {
-    let chunk = b"hello".to_vec();
-    let address = chunk.as_ptr();
-    let converted = Chunk::into_vec(chunk);
-    assert_eq!(converted.as_ptr(), address);
-    let text = String::from("hello");
-    let address = text.as_ptr();
-    let converted = Chunk::into_vec(text);
-    assert_eq!(converted.as_ptr(), address);
-    let boxed: Box<[u8]> = Box::from(&b"hello"[..]);
-    let address = boxed.as_ptr();
-    let converted = Chunk::into_vec(boxed);
-    assert_eq!(converted.as_ptr(), address);
-    assert_eq!(Chunk::into_vec(&b"hello"[..]), b"hello");
-    assert_eq!(Chunk::into_vec("hello"), b"hello");
-    assert_eq!(
-        Chunk::into_vec(std::borrow::Cow::Borrowed(&b"hello"[..])),
-        b"hello"
-    );
+    let mut body = BufferedBody::from(Shared::from(Arc::clone(&original)));
+    // A frame that takes given data whole holds the shared bytes themselves.
+    let mut frame = Frame::new().with_threshold(0);
+    block_on(body.read(&mut frame, &Cancellation::never())).unwrap();
+    assert_eq!(frame.data().as_ptr(), original.as_ptr());
+    assert_eq!(frame.data(), b"hello");
+    assert!(frame.is_end());
+    // A shared buffer may have other owners, so taking it as a vector copies.
+    let segment = frame.take_segment().expect("the given segment");
+    let vector = segment.into_vec();
+    assert_ne!(vector.as_ptr(), original.as_ptr());
+    assert_eq!(vector, b"hello");
 }
 
 #[test]
 fn buffered_representation_has_an_independent_cursor() {
     let mut body = BufferedBody::new([&b"one"[..], &b"two"[..]]);
-    assert_eq!(body.read_chunk(), Some(&b"one"[..]));
+    assert_eq!(body.read_chunk().as_deref(), Some(&b"one"[..]));
     let mut copy = body.buffered();
-    assert_eq!(copy.read_chunk(), Some(&b"one"[..]));
-    assert_eq!(body.read_chunk(), Some(&b"two"[..]));
+    assert_eq!(copy.read_chunk().as_deref(), Some(&b"one"[..]));
+    assert_eq!(body.read_chunk().as_deref(), Some(&b"two"[..]));
 }
 
 #[test]
@@ -119,10 +133,10 @@ fn append_and_clear_keep_length_and_cursor_consistent() {
     let mut body = BufferedBody::from(b"one".to_vec());
     assert_eq!(body.length(), Some(3));
     body.close(None);
-    body.write(b"two".to_vec());
+    body.write(b"two");
     assert!(!body.is_empty());
     assert_eq!(body.length(), Some(6));
-    assert_eq!(body.read_chunk(), Some(b"two".to_vec()));
+    assert_eq!(body.read_chunk().as_deref(), Some(&b"two"[..]));
     body.clear();
     assert_eq!(body.length(), Some(0));
     assert!(body.is_empty());
@@ -141,7 +155,7 @@ fn unpolled_and_precancelled_reads_leave_the_body_unchanged() {
     assert_eq!(block_on(next_chunk(&mut body, &cancelled)), Err(Cancelled));
     assert_eq!(
         block_on(next_chunk(&mut body, &Cancellation::never())),
-        Ok(Some(b"hello".to_vec()))
+        Ok((b"hello".to_vec(), true))
     );
 }
 
@@ -153,9 +167,10 @@ fn memory_body_reads_need_only_cancellation_and_return_send_futures() {
     let mut body = BufferedBody::from(&b"hello"[..]);
     let cancellation = Cancellation::never();
     let future = require_send(next_chunk(&mut body, &cancellation));
-    assert_eq!(block_on(future), Ok(Some(&b"hello"[..])));
+    // The last data's read marks the end, and a later read marks it again.
+    assert_eq!(block_on(future), Ok((b"hello".to_vec(), true)));
     let future = require_send(next_chunk(&mut body, &cancellation));
-    assert_eq!(block_on(future), Ok(None));
+    assert_eq!(block_on(future), Ok((Vec::new(), true)));
 }
 
 #[test]
@@ -169,7 +184,7 @@ fn head_captures_total_length_and_closes_its_source() {
     assert!(head.is_empty());
     assert_eq!(
         block_on(next_chunk(&mut head, &Cancellation::never())),
-        Ok(None)
+        Ok((Vec::new(), true))
     );
     assert_eq!(head.length(), Some(10));
 }
@@ -182,7 +197,7 @@ fn empty_and_unknown_length_head_remain_distinct() {
     assert!(empty.is_empty());
     assert_eq!(
         block_on(next_chunk(&mut empty, &Cancellation::never())),
-        Ok(None)
+        Ok((Vec::new(), true))
     );
     let mut head = HeadBody::new(None);
     assert_eq!(head.length(), None);
@@ -190,29 +205,40 @@ fn empty_and_unknown_length_head_remain_distinct() {
     assert!(head.is_empty());
     assert_eq!(
         block_on(next_chunk(&mut head, &Cancellation::never())),
-        Ok(None)
+        Ok((Vec::new(), true))
     );
 }
 
 #[test]
 fn buffered_storage_transitions_preserve_slices_replay_and_append_after_eof() {
-    let mut body = BufferedBody::<&[u8]>::default();
-    assert_eq!(body.chunks(), &[] as &[&[u8]]);
+    let mut body = BufferedBody::default();
+    assert!(body.chunks().is_empty());
     body.write(b"one");
-    assert_eq!(body.chunks(), &[&b"one"[..]]);
-    assert_eq!(body.read_chunk(), Some(&b"one"[..]));
+    assert_eq!(body.chunks(), [Shared::from(b"one")]);
+    assert_eq!(body.read_chunk().as_deref(), Some(&b"one"[..]));
     body.write(b"two");
     body.write(b"three");
-    assert_eq!(body.chunks(), &[&b"one"[..], &b"two"[..], &b"three"[..]]);
+    assert_eq!(
+        body.chunks(),
+        [
+            Shared::from(b"one"),
+            Shared::from(b"two"),
+            Shared::from(b"three")
+        ]
+    );
     assert_eq!(body.length(), Some(11));
-    assert_eq!(body.read_chunk(), Some(&b"two"[..]));
+    assert_eq!(body.read_chunk().as_deref(), Some(&b"two"[..]));
     let mut replay = body.buffered();
     body.clear();
     assert!(body.chunks().is_empty());
     body.write(b"");
-    assert_eq!(body.read_chunk(), Some(&b""[..]));
-    assert_eq!(replay.read_chunk(), Some(&b"one"[..]));
-    assert_eq!(BufferedBody::<&[u8]>::new([]).chunks(), &[] as &[&[u8]]);
+    assert_eq!(body.read_chunk().as_deref(), Some(&b""[..]));
+    assert_eq!(replay.read_chunk().as_deref(), Some(&b"one"[..]));
+    assert!(
+        BufferedBody::new(std::iter::empty::<&'static [u8]>())
+            .chunks()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -224,6 +250,6 @@ fn static_bodies_exclude_trailers_and_borrowing_preserves_the_capability() {
     assert!(!borrowed(EmptyBody));
     assert!(!borrowed(HeadBody::new(Some(100))));
     assert!(!borrowed(BufferedBody::from(b"hello".to_vec())));
-    let (body, _writer) = base_http::body::BodyReader::<Vec<u8>>::bounded(128, 4);
+    let (body, _writer) = base_http::body::BodyReader::bounded(128, 4);
     assert!(borrowed(body));
 }

@@ -4,7 +4,7 @@
 use super::{accept, chain, head, payload, peer, remainder, run, run_endpoint, unconnected};
 use base_http::{
     Method, RequestMetadata,
-    body::{BodyFrame, ReadableBody, WritableBody},
+    body::{Frame, ReadableBody, WritableBody},
 };
 use base_http_client::{Endpoint, Error, Options};
 use base_scheduler::Cancellation;
@@ -118,17 +118,14 @@ fn invalid_request_heads_fail_open_and_retire_the_connection() {
 }
 
 // Exercise the writer only through the generic body interface, as a body forwarder would.
-async fn flush_then_end<W: WritableBody<Data = Vec<u8>>>(
-    writer: &mut W,
-    cancellation: &Cancellation,
-) where
+async fn flush_then_end<W: WritableBody>(writer: &mut W, cancellation: &Cancellation)
+where
     W::Error: std::fmt::Debug,
 {
     writer.flush(cancellation).await.unwrap();
-    writer
-        .write_frame(BodyFrame::End, cancellation)
-        .await
-        .unwrap();
+    let mut frame = Frame::new();
+    frame.end(None);
+    writer.write(&mut frame, cancellation).await.unwrap();
 }
 
 #[test]
@@ -150,11 +147,11 @@ fn request_output_flushes_and_rejects_writes_after_its_final_frame() {
     run(address, async |client| {
         let never = Cancellation::never();
         let mut request = client.open(Method::POST, "/upload", &never).await.unwrap();
-        request.write(b"data", &never).await.unwrap();
+        request.write_all(b"data", &never).await.unwrap();
         request.flush(&never).await.unwrap();
         let (mut writer, response) = request.split();
         flush_then_end(&mut writer, &never).await;
-        let error = writer.write(b"late", &never).await.unwrap_err();
+        let error = writer.write_all(b"late", &never).await.unwrap_err();
         assert_eq!(chain(&error), ["HTTP client is closed"]);
         // Closing ended output neither fails nor cancels the exchange.
         writer.close_write(Some(Error::Busy));
@@ -198,6 +195,41 @@ fn aborted_request_output_cancels_the_exchange() {
 }
 
 #[test]
+fn a_read_into_a_full_frame_takes_nothing_from_the_response() {
+    let (address, peer) = peer(|listener| {
+        let mut stream = accept(&listener);
+        head(&mut stream);
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npart")
+            .unwrap();
+    });
+    run(address, async |client| {
+        let never = Cancellation::never();
+        let request = client.open_request(empty_get("/"), &never).await.unwrap();
+        let mut response = request.finish(&never).await.unwrap();
+        let mut slice = [0u8; 1];
+        let mut full = Frame::borrowing(&mut slice);
+        full.spare()[0] = b'x';
+        full.filled(1);
+        assert!(full.is_full());
+        response.body.read(&mut full, &never).await.unwrap();
+        assert_eq!(full.data(), b"x");
+        assert!(!full.is_end());
+        let mut received = Vec::new();
+        let mut frame = Frame::new();
+        while !frame.is_end() {
+            response.body.read(&mut frame, &never).await.unwrap();
+            received.extend_from_slice(frame.data());
+            frame.advance(frame.len());
+        }
+        assert_eq!(received, b"part");
+        client.begin_close();
+    });
+    peer.join().unwrap();
+}
+
+#[test]
 fn reads_after_a_failed_response_read_report_closed() {
     let (address, peer) = peer(|listener| {
         let mut stream = accept(&listener);
@@ -212,12 +244,15 @@ fn reads_after_a_failed_response_read_report_closed() {
         let request = client.open_request(empty_get("/"), &never).await.unwrap();
         let mut response = request.finish(&never).await.unwrap();
         let mut received = Vec::new();
+        let mut frame = Frame::new();
         let error = loop {
-            match response.body.read(&never).await {
-                Ok(frame) => {
+            match response.body.read(&mut frame, &never).await {
+                Ok(()) => {
                     assert!(!frame.is_end());
-                    if let BodyFrame::Data { data, .. } = frame {
-                        received.extend_from_slice(&data);
+                    while !frame.is_empty() {
+                        let data = frame.data();
+                        received.extend_from_slice(data);
+                        frame.advance(data.len());
                     }
                 }
                 Err(error) => break error,
@@ -225,7 +260,7 @@ fn reads_after_a_failed_response_read_report_closed() {
         };
         assert_eq!(received, b"part");
         assert_eq!(chain(&error), ["truncated HTTP/1 message"]);
-        let error = response.body.read(&never).await.unwrap_err();
+        let error = response.body.read(&mut frame, &never).await.unwrap_err();
         assert_eq!(chain(&error), ["HTTP client is closed"]);
         client.begin_close();
     });

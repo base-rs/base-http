@@ -1,0 +1,3 @@
+{"case":"lent-try","size":1024,"units":1884160,"ns_per_unit":530.75,"gib_per_second":1.797}
+{"case":"lent-try-wrapped","size":1024,"units":1995776,"ns_per_unit":501.19,"gib_per_second":1.903}
+{"case":"lent-try-new","size":1024,"units":1838080,"ns_per_unit":544.09,"gib_per_second":1.753}

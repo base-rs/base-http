@@ -3,7 +3,7 @@
 
 use base_http::{
     Method, Request, RequestMetadata,
-    body::{BodyFrame, EmptyBody, ReadableBody},
+    body::{EmptyBody, Frame, ReadableBody},
 };
 use base_http_client::{Client as BaseClient, Endpoint, Options};
 use base_scheduler::{Cancellation, Clock, Parent, Spawn, SpawnScoped};
@@ -215,13 +215,18 @@ impl BenchClient for Base<'_> {
 }
 async fn consume_base(mut body: impl ReadableBody) -> Result<()> {
     let mut offset = 0;
+    // A frame used for one body takes data without copying it.
+    let mut frame = Frame::new().with_threshold(0);
     loop {
-        let frame = body.read(&Cancellation::never()).await?;
-        let end = frame.is_end();
-        if let BodyFrame::Data { data, .. } = frame {
-            check_data(&mut offset, data.as_ref())?;
+        if !body.try_read(&mut frame)? {
+            body.read(&mut frame, &Cancellation::never()).await?;
         }
-        if end {
+        while !frame.is_empty() {
+            let data = frame.data();
+            check_data(&mut offset, data)?;
+            frame.advance(data.len());
+        }
+        if frame.is_end() {
             break;
         }
     }

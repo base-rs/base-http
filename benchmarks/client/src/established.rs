@@ -109,9 +109,9 @@ impl<R: ReadableStream, W: WritableStream> ConnectionClient for BaseConnection<R
         metadata.authority = Some(self.authority.as_str().into());
         metadata.content_length = Some(0);
         self.output.begin_request(&metadata, &cancel).await?;
-        self.output
-            .write_frame(BodyFrame::<Vec<u8>>::End, &cancel)
-            .await?;
+        let mut end = Frame::new();
+        end.end(None);
+        self.output.write(&mut end, &cancel).await?;
         let mut interim =
             base_http::InterimResponses::new(|_: base_http::ResponseMetadata| async {
                 Ok::<_, Infallible>(())

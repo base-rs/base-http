@@ -4,10 +4,10 @@
 
 A received trailer section must be interpreted as a section of its own, never merged with the initial header section. When `base-http` moves field interpretation onto [`base-message`](https://github.com/base-rs/base-message):
 
-- An application interprets the fields of a `BodyFrame::Headers` with a `FieldSection` of its own, separately from the header section. No lookup returns a value combined from both sections, and no trailer value replaces a header value; the `Last` combination, which lets a trailer `date`, `etag`, `expires`, `last-modified`, `if-modified-since` or `if-unmodified-since` replace the header's, is removed rather than ported.
+- An application interprets the trailers a body's frame ends with, `Frame::take_trailers`, with a `FieldSection` of its own, separately from the header section. No lookup returns a value combined from both sections, and no trailer value replaces a header value; the `Last` combination, which lets a trailer `date`, `etag`, `expires`, `last-modified`, `if-modified-since` or `if-unmodified-since` replace the header's, is removed rather than ported.
 - `base-http` provides a section that declares nothing and forbids the fields that must not appear in trailers, for applications to flatten into their trailer sections. Its list starts from the fields the current `headers::Policy` marks as not permitted in trailers, reviewed against [RFC 9110 §6.5.1](https://www.rfc-editor.org/rfc/rfc9110#section-6.5.1) when it is written. A received forbidden field is an error, and declaring one in a section that flattens it is a compile-time error.
 - Trailer fields that a section neither declares nor forbids are ignored, as in a header section. `unknown = "reject"` remains available to an application that wants a strict trailer section.
-- Raw delivery is unchanged: `BodyFrame::Headers` carries raw ordered `Fields`, forwarding a trailer frame needs no interpretation, and the protocol codecs keep enforcing their wire rules, such as removing Connection-nominated fields.
+- Raw delivery is unchanged: a frame's trailers are raw ordered `Fields`, forwarding them needs no interpretation, and the protocol codecs keep enforcing their wire rules, such as removing Connection-nominated fields.
 
 The current `HttpHeaders` does not meet this requirement: `append_trailers` adds the trailer section after a boundary, and `get` and `index` combine both sections. The move onto `base-message` replaces it; until then this document records the agreed target, and changes to `HttpHeaders` should not extend the merged interpretation.
 

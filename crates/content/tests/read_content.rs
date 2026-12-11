@@ -158,6 +158,39 @@ fn reads_url_encoded_content_divided_at_every_position() {
     }
 }
 
+#[derive(Content, Debug)]
+struct Text {
+    #[content(size_limit = 65536)]
+    text: String,
+}
+
+#[test]
+fn reads_a_large_piece_following_an_unfinished_escape() {
+    // The parser keeps the unfinished escape in the frame's own buffer, and
+    // the next piece is large enough to be given to the frame whole, so the
+    // two are gathered before parsing.
+    let mut body = b"text=%C3%A9".to_vec();
+    body.extend(std::iter::repeat_n(b'a', 20000));
+    let mut store = MemoryStore::default();
+    let content_type = "application/x-www-form-urlencoded";
+    let (result, _) = read::<Text>(content_type, TestBody::split(&body, &[7]), &mut store);
+    let text = result.expect("the text is accepted").content.text;
+    assert_eq!(text.len(), 20002);
+    assert!(text.starts_with("é"));
+}
+
+#[test]
+fn reports_a_body_failing_without_waiting() {
+    let mut store = MemoryStore::default();
+    let content_type = "application/x-www-form-urlencoded";
+    let (result, body) = read::<Search>(content_type, TestBody::new([Step::FailTry]), &mut store);
+    assert!(matches!(
+        error(result).kind,
+        ReadErrorKind::Body(BodyError::Abandoned)
+    ));
+    assert_eq!(body.reads, 1);
+}
+
 #[test]
 fn reads_url_encoded_content_one_byte_at_a_time() {
     let body = b"q=caf%C3%A9&page=2";

@@ -7,46 +7,58 @@
 
 use base_http::{
     Fields,
-    body::{BodyFrame, ReadableBody},
+    body::{Frame, ReadableBody},
 };
 use base_scheduler::Cancellation;
 
-/// The frames of a body read to its end.
+/// What a body produced, read to its end.
 #[derive(Clone, Debug, Default)]
 pub struct Collected {
-    /// The concatenated data frames.
+    /// The concatenated data.
     pub data: Vec<u8>,
-    /// The trailing header frame, if any.
+    /// The trailers the body ended with, if any.
     pub trailers: Option<Fields>,
-    /// The number of data frames, including empty ones.
-    pub chunks: usize,
+    /// The number of reads that added data.
+    pub reads: usize,
 }
 
-/// Read `body` until a frame ends it, requiring that headers occur at most once and after all data.
+/// Read `body` into a frame until it ends, trying each read without waiting
+/// first, as consumers do, and requiring that every read adds data or marks
+/// the end.
 pub async fn collect<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
 ) -> Result<Collected, B::Error> {
+    collect_into(body, &mut Frame::new(), true, cancellation).await
+}
+
+/// Read `body` into `frame` until it ends, as [`collect`] does, trying each
+/// read without waiting first when `try_first`.
+pub async fn collect_into<B: ReadableBody>(
+    body: &mut B,
+    frame: &mut Frame<'_>,
+    try_first: bool,
+    cancellation: &Cancellation,
+) -> Result<Collected, B::Error> {
     let mut collected = Collected::default();
     loop {
-        let frame = body.read(cancellation).await?;
-        let end = frame.is_end();
-        match frame {
-            BodyFrame::Data { data, .. } => {
-                assert!(
-                    collected.trailers.is_none(),
-                    "body data follows its trailers"
-                );
-                collected.data.extend_from_slice(data.as_ref());
-                collected.chunks += 1;
-            }
-            BodyFrame::Headers { fields, .. } => {
-                assert!(collected.trailers.is_none(), "body has repeated trailers");
-                collected.trailers = Some(fields);
-            }
-            BodyFrame::End => {}
+        if !(try_first && body.try_read(frame)?) {
+            body.read(frame, cancellation).await?;
         }
-        if end {
+        assert!(
+            !frame.is_empty() || frame.is_end(),
+            "a body read added nothing and did not end"
+        );
+        if !frame.is_empty() {
+            collected.reads += 1;
+        }
+        while !frame.is_empty() {
+            let data = frame.data();
+            collected.data.extend_from_slice(data);
+            frame.advance(data.len());
+        }
+        if frame.is_end() {
+            collected.trailers = frame.take_trailers();
             return Ok(collected);
         }
     }
@@ -96,13 +108,14 @@ fn pairs(fields: &Fields) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-/// After `close(None)`, a read returns `End`.
+/// After `close(None)`, a read marks the end and adds nothing.
 pub async fn read_after_close<B: ReadableBody>(mut sample: Sample<B>) {
     sample.body.close(None);
-    let frame = sample.body.read(&Cancellation::never()).await;
+    let mut frame = Frame::new();
+    let read = sample.body.read(&mut frame, &Cancellation::never()).await;
     assert!(
-        matches!(frame, Ok(BodyFrame::End)),
-        "a read after close must return End"
+        read.is_ok() && frame.is_empty() && frame.is_end(),
+        "a read after close must mark the end"
     );
 }
 
@@ -122,7 +135,7 @@ pub async fn read_to_end<B: ReadableBody>(mut sample: Sample<B>) {
         .expect("read the body");
     assert_eq!(collected.data, sample.data, "body data");
     assert!(
-        !empty || collected.chunks == 0,
+        !empty || collected.reads == 0,
         "an empty body produced data"
     );
     assert!(
@@ -141,28 +154,68 @@ pub async fn read_to_end<B: ReadableBody>(mut sample: Sample<B>) {
     );
 }
 
-/// After a frame ends the body, further reads keep returning `End`.
+/// After a read ends the body, further reads keep marking the end and add nothing.
 pub async fn end_is_terminal<B: ReadableBody>(mut sample: Sample<B>) {
     let never = Cancellation::never();
     collect(&mut sample.body, &never)
         .await
         .expect("read the body");
+    let mut frame = Frame::new();
     for _ in 0..2 {
-        let frame = sample.body.read(&never).await;
+        frame.reset();
+        let read = sample.body.read(&mut frame, &never).await;
         assert!(
-            matches!(frame, Ok(BodyFrame::End)),
-            "a read after the end must return End"
+            read.is_ok() && frame.is_empty() && frame.is_end(),
+            "a read after the end must mark the end"
         );
     }
+}
+
+/// Reading with `read` alone, never trying first, produces the same data.
+pub async fn read_without_trying<B: ReadableBody>(mut sample: Sample<B>) {
+    let collected = collect_into(
+        &mut sample.body,
+        &mut Frame::new(),
+        false,
+        &Cancellation::never(),
+    )
+    .await
+    .expect("read the body");
+    assert_eq!(collected.data, sample.data, "body data");
+}
+
+/// Reading into frames of one byte at a time produces the same data.
+pub async fn read_into_small_frames<B: ReadableBody>(mut sample: Sample<B>) {
+    let mut frame = Frame::with_read_size(1);
+    let collected = collect_into(&mut sample.body, &mut frame, true, &Cancellation::never())
+        .await
+        .expect("read the body");
+    assert_eq!(collected.data, sample.data, "body data");
+}
+
+/// Reading into a frame over a caller's small slice, as a stream adapter
+/// does, produces the same data.
+pub async fn read_into_borrowed_frames<B: ReadableBody>(mut sample: Sample<B>) {
+    let mut slice = [0u8; 3];
+    let mut frame = Frame::borrowing(&mut slice);
+    let collected = collect_into(&mut sample.body, &mut frame, true, &Cancellation::never())
+        .await
+        .expect("read the body");
+    assert_eq!(collected.data, sample.data, "body data");
 }
 
 /// A read with a cancelled token fails without consuming anything.
 pub async fn cancelled_read_consumes_nothing<B: ReadableBody>(mut sample: Sample<B>) {
     let cancelled = Cancellation::new();
     cancelled.cancel();
+    let mut frame = Frame::new();
     assert!(
-        sample.body.read(&cancelled).await.is_err(),
+        sample.body.read(&mut frame, &cancelled).await.is_err(),
         "a cancelled read must fail"
+    );
+    assert!(
+        frame.is_empty() && !frame.is_end(),
+        "a cancelled read changed its frame"
     );
     let collected = collect(&mut sample.body, &Cancellation::never())
         .await
@@ -201,7 +254,7 @@ pub async fn rewind<B: ReadableBody>(mut sample: Sample<B>) {
 /// use base_http::body::BufferedBody;
 /// use base_http_fixtures::body::Sample;
 ///
-/// fn run(test: impl AsyncFnOnce(Sample<BufferedBody<Vec<u8>>>)) {
+/// fn run(test: impl AsyncFnOnce(Sample<BufferedBody>)) {
 ///     let body = BufferedBody::new([b"Hello".to_vec(), b" World".to_vec()]);
 ///     futures_lite::future::block_on(test(Sample::new(body, "Hello World")));
 /// }
@@ -219,6 +272,9 @@ macro_rules! readable_body_tests {
             empty_after_close,
             read_to_end,
             end_is_terminal,
+            read_without_trying,
+            read_into_small_frames,
+            read_into_borrowed_frames,
             cancelled_read_consumes_nothing,
             rewind,
         }

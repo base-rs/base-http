@@ -4,7 +4,7 @@
 use crate::support::{exchange, failing_output, is_invalid, is_io, output, unflushable_output};
 use base_http::{
     Fields, InterimHandler, Protocol, Response, ResponseMetadata, Status, Version,
-    body::{BodyFrame, BufferedBody, ReadableBody},
+    body::{BufferedBody, Frame, ReadableBody},
 };
 use base_http1::Error;
 use base_scheduler::Cancellation;
@@ -15,9 +15,15 @@ const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
 const GET_10: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
 const UPGRADE: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n";
 
-/// A scripted body. `length` and `trailers` are its hints, and `suspend` makes its first read wait once.
+/// What one read of a scripted body adds: data, or the end with any trailers.
+enum Step {
+    Data(Vec<u8>),
+    End(Option<Fields>),
+}
+
+/// A scripted body, which ends once its steps run out. `length` and `trailers` are its hints, and `suspend` makes its first read wait once.
 struct Script {
-    frames: VecDeque<Result<BodyFrame<Vec<u8>>, io::Error>>,
+    steps: VecDeque<Result<Step, io::Error>>,
     length: Option<u64>,
     trailers: bool,
     ready: bool,
@@ -26,9 +32,9 @@ struct Script {
 }
 
 impl Script {
-    fn new(frames: impl IntoIterator<Item = Result<BodyFrame<Vec<u8>>, io::Error>>) -> Self {
+    fn new(steps: impl IntoIterator<Item = Result<Step, io::Error>>) -> Self {
         Self {
-            frames: frames.into_iter().collect(),
+            steps: steps.into_iter().collect(),
             length: None,
             trailers: true,
             ready: true,
@@ -39,7 +45,6 @@ impl Script {
 }
 
 impl ReadableBody for Script {
-    type Data = Vec<u8>;
     type Error = io::Error;
     fn may_have_trailers(&self) -> bool {
         self.trailers
@@ -51,7 +56,7 @@ impl ReadableBody for Script {
         self.length
     }
     fn close(&mut self, _: Option<io::Error>) {}
-    async fn read(&mut self, _: &Cancellation) -> Result<BodyFrame<Vec<u8>>, io::Error> {
+    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), io::Error> {
         if std::mem::take(&mut self.suspend) {
             yield_now().await;
         }
@@ -59,15 +64,20 @@ impl ReadableBody for Script {
         if let Some(cancellation) = &self.cancel {
             cancellation.cancel();
         }
-        self.frames.pop_front().unwrap_or(Ok(BodyFrame::End))
+        match self.steps.pop_front().unwrap_or(Ok(Step::End(None)))? {
+            Step::Data(data) => frame.give(data),
+            Step::End(trailers) => frame.end(trailers),
+        }
+        Ok(())
     }
 }
 
-fn data(bytes: &[u8]) -> Result<BodyFrame<Vec<u8>>, io::Error> {
-    Ok(BodyFrame::Data {
-        data: bytes.to_vec(),
-        end: false,
-    })
+fn data(bytes: &[u8]) -> Result<Step, io::Error> {
+    Ok(Step::Data(bytes.to_vec()))
+}
+
+fn end(trailers: Fields) -> Result<Step, io::Error> {
+    Ok(Step::End(Some(trailers)))
 }
 
 fn write<B: ReadableBody>(
@@ -207,14 +217,14 @@ fn invalid_responses_are_rejected_before_any_output() {
 
 #[test]
 fn reset_content_and_transfer_encoding_select_their_framing() {
-    let mut empty = Response::new(Status::RESET_CONTENT, BufferedBody::<Vec<u8>>::default());
+    let mut empty = Response::new(Status::RESET_CONTENT, BufferedBody::default());
     assert_eq!(
         write(GET, &mut empty).unwrap(),
         "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n"
     );
 
     // A Trailer field is only a hint, so a body without trailers keeps fixed-length framing.
-    let mut announced = Response::new(Status::RESET_CONTENT, BufferedBody::<Vec<u8>>::default());
+    let mut announced = Response::new(Status::RESET_CONTENT, BufferedBody::default());
     announced.fields.add("Trailer", "x-digest").unwrap();
     assert_eq!(
         write(GET, &mut announced).unwrap(),
@@ -237,10 +247,7 @@ fn reset_content_and_transfer_encoding_select_their_framing() {
 
 #[test]
 fn an_upgrade_replaces_the_application_upgrade_field_with_the_selected_protocol() {
-    let mut response = Response::new(
-        Status::SWITCHING_PROTOCOLS,
-        BufferedBody::<Vec<u8>>::default(),
-    );
+    let mut response = Response::new(Status::SWITCHING_PROTOCOLS, BufferedBody::default());
     response.fields.add("Server", "example").unwrap();
     response.fields.add("upgrade", "ECHO").unwrap();
     assert_eq!(
@@ -255,13 +262,7 @@ fn trailers_on_an_http_10_body_are_dropped_after_its_data() {
     let trailed = |length| {
         let mut trailers = Fields::new();
         trailers.add("x-digest", "1").unwrap();
-        let mut body = Script::new([
-            data(b"hi"),
-            Ok(BodyFrame::Headers {
-                fields: trailers,
-                end: true,
-            }),
-        ]);
+        let mut body = Script::new([data(b"hi"), end(trailers)]);
         body.length = length;
         Response::new(Status::OK, body)
     };
@@ -293,13 +294,7 @@ fn trailers_on_an_http_10_body_are_dropped_after_its_data() {
     // Dropped trailers are still validated, as chunked framing would.
     let mut trailers = Fields::new();
     trailers.add("content-length", "2").unwrap();
-    let mut body = Script::new([
-        data(b"hi"),
-        Ok(BodyFrame::Headers {
-            fields: trailers,
-            end: true,
-        }),
-    ]);
+    let mut body = Script::new([data(b"hi"), end(trailers)]);
     body.length = Some(2);
     let mut response = Response::new(Status::OK, body);
     let error = write(GET_10, &mut response).expect_err("an invalid trailer");
@@ -314,13 +309,7 @@ fn trailers_on_an_http_10_body_are_dropped_after_its_data() {
 fn unannounced_trailers_on_an_http_11_fixed_body_are_rejected() {
     let mut trailers = Fields::new();
     trailers.add("x-digest", "1").unwrap();
-    let mut body = Script::new([
-        data(b"hi"),
-        Ok(BodyFrame::Headers {
-            fields: trailers,
-            end: true,
-        }),
-    ]);
+    let mut body = Script::new([data(b"hi"), end(trailers)]);
     body.length = Some(2);
     body.trailers = false;
     let mut response = Response::new(Status::OK, body);
@@ -483,12 +472,81 @@ fn http_10_tunnels_refuse_trailers() {
         Status::OK,
         Script::new([
             data(b"raw"),
-            Ok(BodyFrame::Headers {
-                fields: Fields::try_from_pairs([("x-digest", "1")]).unwrap(),
-                end: true,
-            }),
+            end(Fields::try_from_pairs([("x-digest", "1")]).unwrap()),
         ]),
     );
     let result = write(b"CONNECT example:443 HTTP/1.0\r\n\r\n", &mut response);
     assert!(is_invalid(result, "trailers require chunked framing"));
+}
+
+#[test]
+fn finishing_output_ends_it_after_complete_messages() {
+    let never = Cancellation::never();
+    let (mut output, bytes) = output();
+    assert!(output.is_complete());
+    let mut response = Response::new(Status::OK, BufferedBody::from(&b"hi"[..]));
+    assert!(block_on(output.write_response(&exchange(GET), &mut response, &never)).unwrap());
+    assert!(output.is_complete());
+    // This transport cannot end its output alone, which finishing reports;
+    // the output is ended either way.
+    assert!(is_io(
+        block_on(output.finish(&never)),
+        io::ErrorKind::Unsupported
+    ));
+    assert!(!output.is_usable());
+    assert_eq!(
+        *bytes.lock().unwrap(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    );
+
+    // A message cut short leaves output incomplete.
+    let mut body = Script::new([data(b"hi")]);
+    body.length = Some(4);
+    let mut response = Response::new(Status::OK, body);
+    let (mut output, _) = crate::support::output();
+    assert!(matches!(
+        block_on(output.write_response(&exchange(GET), &mut response, &never)),
+        Err(Error::LengthMismatch)
+    ));
+    assert!(!output.is_complete());
+}
+
+#[test]
+fn a_failed_body_read_is_reported_as_the_bodys_error() {
+    let mut response = Response::new(
+        Status::OK,
+        Script::new([data(b"partial"), Err(io::Error::other("stopped"))]),
+    );
+    let error = write(GET, &mut response).expect_err("a failed body");
+    assert!(
+        matches!(&error, Error::Body(source) if source.to_string() == "stopped"),
+        "{error:?}"
+    );
+}
+
+// Interim responses are sent as written, and a 100 Continue sent before a
+// switch is not sent again with it.
+#[test]
+fn an_interim_continue_is_sent_once() {
+    const EXPECT: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: echo\r\nExpect: 100-continue\r\n\r\n";
+    let never = Cancellation::never();
+    let (mut output, bytes) = output();
+    let mut hints = ResponseMetadata::new(Status::EARLY_HINTS);
+    hints.fields.add("link", "</style.css>").unwrap();
+    for interim in [hints, ResponseMetadata::new(Status::CONTINUE)] {
+        block_on(
+            output
+                .interim(Version::Http11)
+                .on_interim_response(interim, &never),
+        )
+        .unwrap();
+    }
+    assert!(output.is_usable() && output.is_complete());
+    let mut response = Response::new(Status::SWITCHING_PROTOCOLS, Script::new([]));
+    response.protocol = Some(Protocol::new("echo").unwrap());
+    block_on(output.write_response(&exchange(EXPECT), &mut response, &never)).unwrap();
+    assert_eq!(
+        *bytes.lock().unwrap(),
+        b"HTTP/1.1 103 Early Hints\r\nlink: </style.css>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: upgrade\r\n\r\n"
+    );
 }

@@ -3,8 +3,6 @@
 
 use std::fmt;
 
-use base_http::body::Chunk;
-
 use super::{
     ControlKind, MAX_CONTROL_PAYLOAD, MessageKind, Role,
     frame::{BINARY, CLOSE, CONTINUATION, MAX_HEADER, PING, PONG, TEXT},
@@ -51,12 +49,6 @@ impl FrameHeader {
 impl AsRef<[u8]> for FrameHeader {
     fn as_ref(&self) -> &[u8] {
         &self.bytes[..usize::from(self.length)]
-    }
-}
-
-impl Chunk for FrameHeader {
-    fn into_vec(self) -> Vec<u8> {
-        self.as_ref().to_vec()
     }
 }
 

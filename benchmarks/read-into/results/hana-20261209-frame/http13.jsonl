@@ -1,0 +1,14 @@
+{"case":"http1-length-chunk","size":0,"ns_per_unit":5316665.44,"gib_per_second":11.755}
+{"case":"http1-length-into","size":4096,"ns_per_unit":4345204.91,"gib_per_second":14.384}
+{"case":"http1-length-into","size":16384,"ns_per_unit":3825646.55,"gib_per_second":16.337}
+{"case":"http1-length-into","size":65536,"ns_per_unit":3655612.52,"gib_per_second":17.097}
+{"case":"http1-length-into","size":1048576,"ns_per_unit":4149534.44,"gib_per_second":15.062}
+{"case":"http1-length-frame","size":16384,"ns_per_unit":3866842.83,"gib_per_second":16.163}
+{"case":"http1-length-frame","size":65536,"ns_per_unit":3670331.59,"gib_per_second":17.028}
+{"case":"http1-chunked-chunk","size":0,"ns_per_unit":5259379.05,"gib_per_second":11.884}
+{"case":"http1-chunked-into","size":4096,"ns_per_unit":5153872.47,"gib_per_second":12.127}
+{"case":"http1-chunked-into","size":16384,"ns_per_unit":4128926.48,"gib_per_second":15.137}
+{"case":"http1-chunked-into","size":65536,"ns_per_unit":4056613.09,"gib_per_second":15.407}
+{"case":"http1-chunked-into","size":1048576,"ns_per_unit":4118741.09,"gib_per_second":15.175}
+{"case":"http1-chunked-frame","size":16384,"ns_per_unit":4144361.78,"gib_per_second":15.081}
+{"case":"http1-chunked-frame","size":65536,"ns_per_unit":4053920.69,"gib_per_second":15.417}

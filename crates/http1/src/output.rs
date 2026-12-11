@@ -5,7 +5,7 @@ use crate::{Error, Exchange, wire};
 use base_endpoint::stream::WritableStream;
 use base_http::{
     InterimHandler, Response, ResponseMetadata, Status, Version,
-    body::{BodyFrame, ReadableBody},
+    body::{Frame, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use std::{
@@ -55,6 +55,9 @@ async fn send_all<W: WritableStream>(
 pub struct ResponseWriter<W> {
     writer: W,
     pending: Vec<u8>,
+    // The frame bodies are read into, kept across messages, boxed so that a
+    // message takes it and puts it back by moving a pointer.
+    frame: Option<Box<Frame<'static>>>,
     usable: bool,
     // Whether every message begun has been written whole.
     complete: bool,
@@ -66,6 +69,7 @@ impl<W: WritableStream> ResponseWriter<W> {
         Self {
             writer,
             pending: Vec::new(),
+            frame: None,
             usable: true,
             complete: true,
             continue_sent: false,
@@ -340,38 +344,61 @@ impl<W: WritableStream> ResponseWriter<W> {
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
         if !matches!(encoding.framing, Framing::Absent) {
-            loop {
-                if !body.is_ready() {
-                    self.flush(cancellation).await?;
-                }
-                let frame = {
-                    let reading = pin!(body.read(cancellation));
-                    let mut read = pin!(wait(reading, cancellation));
-                    let ready = poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
-                    match ready {
-                        Poll::Ready(result) => result,
-                        Poll::Pending => {
-                            self.flush(cancellation).await?;
-                            read.await
-                        }
-                    }
-                }?
-                .map_err(|e| {
-                    if cancellation.is_cancelled() {
-                        Error::Cancelled
-                    } else {
-                        Error::Body(Box::new(e))
-                    }
-                })?;
-                let end = frame.is_end();
-                encoding.write_frame(self, frame, cancellation).await?;
-                if end {
-                    break;
-                }
-            }
+            // The frame is kept for the next message; a write that is dropped
+            // takes it along, and the next message allocates another. Given
+            // data stays given, and the batch copies small data once.
+            let mut frame = self
+                .frame
+                .take()
+                .unwrap_or_else(|| Box::new(Frame::new().with_threshold(0)));
+            let result = self
+                .write_frames(body, &mut encoding, &mut frame, cancellation)
+                .await;
+            frame.reset();
+            self.frame = Some(frame);
+            result?;
         }
         self.flush(cancellation).await?;
         Ok(())
+    }
+
+    async fn write_frames<B: ReadableBody>(
+        &mut self,
+        body: &mut B,
+        encoding: &mut BodyEncoder,
+        frame: &mut Frame<'static>,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
+        let failed = |error: B::Error| {
+            if cancellation.is_cancelled() {
+                Error::Cancelled
+            } else {
+                Error::Body(Box::new(error))
+            }
+        };
+        loop {
+            // Input already buffered is taken without a read's future.
+            if !body.try_read(frame).map_err(failed)? {
+                if !body.is_ready() {
+                    self.flush(cancellation).await?;
+                }
+                let reading = pin!(body.read(frame, cancellation));
+                let mut read = pin!(wait(reading, cancellation));
+                let ready = poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
+                match ready {
+                    Poll::Ready(result) => result,
+                    Poll::Pending => {
+                        self.flush(cancellation).await?;
+                        read.await
+                    }
+                }?
+                .map_err(failed)?;
+            }
+            encoding.write(self, frame, cancellation).await?;
+            if frame.is_end() {
+                return Ok(());
+            }
+        }
     }
 
     /// End the output, telling the peer no more follows while input keeps
@@ -476,57 +503,53 @@ impl BodyEncoder {
         self.discard_trailers = discard;
         self
     }
-    pub(crate) async fn write_frame<W: WritableStream, D: AsRef<[u8]>>(
+    /// Write all of the frame's data, advancing it, and finish the body when
+    /// the frame is ended, with its trailers.
+    pub(crate) async fn write<W: WritableStream>(
         &mut self,
         output: &mut ResponseWriter<W>,
-        frame: BodyFrame<D>,
+        frame: &mut Frame<'_>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        let end = frame.is_end();
-        match frame {
-            BodyFrame::Data { data, .. } => {
-                if self.trailers.is_some() {
-                    return Err(Error::Invalid("data after trailing headers"));
-                }
-                let bytes = data.as_ref();
-                // No transport carries `u64::MAX` bytes, so saturation only guards the arithmetic.
-                self.total = self.total.saturating_add(bytes.len() as u64);
-                if self.forbid_content && self.total != 0 {
-                    return Err(Error::Invalid("content on 205"));
-                }
-                if let Framing::Fixed(length) | Framing::Chunked(Some(length)) = self.framing
-                    && self.total > length
-                {
-                    return Err(Error::LengthMismatch);
-                }
-                if !bytes.is_empty() {
-                    if matches!(self.framing, Framing::Chunked(_)) {
-                        output
-                            .write_all(format!("{:x}\r\n", bytes.len()).as_bytes(), cancellation)
-                            .await?;
-                        output.write_all(bytes, cancellation).await?;
-                        output.write_all(b"\r\n", cancellation).await?;
-                    } else {
-                        output.write_all(bytes, cancellation).await?;
-                    }
-                }
+        let length = frame.len();
+        if length != 0 {
+            // No transport carries `u64::MAX` bytes, so saturation only guards the arithmetic.
+            self.total = self.total.saturating_add(length as u64);
+            if self.forbid_content {
+                return Err(Error::Invalid("content on 205"));
             }
-            BodyFrame::Headers { fields, .. } => {
-                if self.trailers.is_some() {
-                    return Err(Error::Invalid("repeated trailing headers"));
-                }
+            if let Framing::Fixed(limit) | Framing::Chunked(Some(limit)) = self.framing
+                && self.total > limit
+            {
+                return Err(Error::LengthMismatch);
+            }
+            let chunked = matches!(self.framing, Framing::Chunked(_));
+            if chunked {
+                output
+                    .write_all(format!("{length:x}\r\n").as_bytes(), cancellation)
+                    .await?;
+            }
+            while !frame.is_empty() {
+                let data = frame.data();
+                output.write_all(data, cancellation).await?;
+                let n = data.len();
+                frame.advance(n);
+            }
+            if chunked {
+                output.write_all(b"\r\n", cancellation).await?;
+            }
+        }
+        if frame.is_end() {
+            if let Some(trailers) = frame.take_trailers() {
                 if !matches!(self.framing, Framing::Chunked(_)) && !self.discard_trailers {
                     return Err(Error::Invalid("trailers require chunked framing"));
                 }
-                validate_trailer_fields(fields.pairs())?;
-                wire::output_fields(fields.pairs())?;
-                self.trailers = Some(fields);
+                validate_trailer_fields(trailers.pairs())?;
+                wire::output_fields(trailers.pairs())?;
+                self.trailers = Some(trailers);
             }
-            BodyFrame::End => {}
-        }
-        if end {
-            if let Framing::Fixed(length) | Framing::Chunked(Some(length)) = self.framing
-                && self.total != length
+            if let Framing::Fixed(limit) | Framing::Chunked(Some(limit)) = self.framing
+                && self.total != limit
             {
                 return Err(Error::LengthMismatch);
             }
@@ -812,7 +835,7 @@ mod tests {
         const SWITCHING: usize = b"HTTP/1.1 101 Switching Protocols\r\n".len();
         // Each response leaves one free byte in the batch before the generated field.
         let full = |start: usize| filler(OUTPUT_BATCH_LIMIT - 1 - start);
-        type Case = (&'static [u8], Response<BufferedBody<Vec<u8>>>);
+        type Case = (&'static [u8], Response<BufferedBody>);
         let mut cases: Vec<Case> = Vec::new();
 
         let mut upgrade = Response::new(Status::SWITCHING_PROTOCOLS, BufferedBody::default());
@@ -870,7 +893,7 @@ mod tests {
         }
 
         // A body that may have trailers generates chunked framing.
-        let (body, _writer) = base_http::body::BodyReader::<Vec<u8>>::bounded(1, 1);
+        let (body, _writer) = base_http::body::BodyReader::bounded(1, 1);
         let mut chunked = Response::new(Status::OK, body);
         let (name, value) = full(OK);
         chunked.fields.add(name, value).unwrap();
@@ -900,12 +923,16 @@ mod tests {
         }
     }
 
+    // An ended frame holding `data` and `trailers`.
+    fn ended(data: &[u8], trailers: Option<Fields>) -> Frame<'static> {
+        let mut frame = Frame::from(data.to_vec());
+        frame.end(trailers);
+        frame
+    }
+
     #[test]
     fn body_frames_crossing_the_batch_limit_send_the_batch_first() {
-        let data = |bytes: &[u8]| BodyFrame::Data {
-            data: bytes.to_vec(),
-            end: false,
-        };
+        let data = |bytes: &[u8]| Frame::from(bytes.to_vec());
         let mut trailers = Fields::new();
         trailers
             .add("x-digest", vec![b'v'; OUTPUT_BATCH_LIMIT + 1])
@@ -920,28 +947,21 @@ mod tests {
             (
                 Framing::Chunked(None),
                 OUTPUT_BATCH_LIMIT - 2,
-                BodyFrame::End,
+                ended(b"", None),
             ),
             (
                 Framing::Chunked(None),
                 OUTPUT_BATCH_LIMIT - 4,
-                BodyFrame::End,
+                ended(b"", None),
             ),
-            (
-                Framing::Chunked(None),
-                1,
-                BodyFrame::Headers {
-                    fields: trailers,
-                    end: true,
-                },
-            ),
+            (Framing::Chunked(None), 1, ended(b"", Some(trailers))),
         ];
-        for (index, (framing, pending, frame)) in cases.into_iter().enumerate() {
+        for (index, (framing, pending, mut frame)) in cases.into_iter().enumerate() {
             let never = Cancellation::never();
             let mut output = ResponseWriter::new(Refusing);
             block_on(output.write_all(&vec![b'.'; pending], &never)).unwrap();
             let mut encoder = BodyEncoder::new(framing, false);
-            let result = block_on(encoder.write_frame(&mut output, frame, &never));
+            let result = block_on(encoder.write(&mut output, &mut frame, &never));
             assert!(is_broken_pipe(result), "case {index}");
         }
     }
@@ -951,11 +971,8 @@ mod tests {
         let never = Cancellation::never();
         let mut output = ResponseWriter::new(Refusing);
         let mut encoder = BodyEncoder::new(Framing::Fixed(0), false);
-        let frame = BodyFrame::Data {
-            data: Vec::new(),
-            end: true,
-        };
-        block_on(encoder.write_frame(&mut output, frame, &never)).unwrap();
+        let mut frame = ended(b"", None);
+        block_on(encoder.write(&mut output, &mut frame, &never)).unwrap();
         block_on(output.flush(&never)).unwrap();
         block_on(output.close()).unwrap();
     }
