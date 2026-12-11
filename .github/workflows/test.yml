@@ -48,6 +48,23 @@ jobs:
       - run: cargo test --locked --all-features --manifest-path benchmarks/hello/Cargo.toml
       - run: cargo test --locked --all-features --manifest-path benchmarks/client/Cargo.toml
 
+  # The body frame keeps its segments' addresses beside their owners, the one
+  # place base-http uses unsafe code; Miri checks it under both aliasing models.
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Check the body frame under Stacked Borrows
+        run: cargo miri test --locked -p base-http --lib "body::"
+      - name: Check the body frame under Tree Borrows
+        env:
+          MIRIFLAGS: -Zmiri-tree-borrows
+        run: cargo miri test --locked -p base-http --lib "body::"
+
   # Benchmark packages have their own lockfiles, outside the workspace, so build,
   # lint and test them separately; otherwise they drift from the libraries.
   benchmarks:
@@ -56,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        benchmark: [hello, client]
+        benchmark: [hello, client, bodies]
     defaults:
       run:
         working-directory: benchmarks/${{ matrix.benchmark }}
@@ -119,7 +136,7 @@ jobs:
 
   test-result:
     if: always()
-    needs: [test, msrv, benchmarks, license, releases]
+    needs: [test, msrv, miri, benchmarks, license, releases]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

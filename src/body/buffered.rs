@@ -3,32 +3,33 @@
 // Copyright, 2020, by Bryan Powell.
 // Copyright, 2025, by William T. Nelson.
 
-use super::{BodyFrame, Chunk, ReadableBody};
+use super::{Frame, ReadableBody, Shared};
 use base_scheduler::{Cancellation, Cancelled};
 
 /// An in-memory, replayable sequence of chunks.
 ///
-/// Reads clone each chunk, following Socketry's buffered body. The application
-/// chooses its owner: a `Vec<u8>` yields independent data, whereas an immutable
-/// shared owner can clone cheaply. Closing preserves the chunks for rewinding.
+/// Reads give each chunk to the reader's frame as [`Shared`] bytes, following
+/// Socketry's buffered body, so a cached or static body is written from where
+/// it is, and closing preserves the chunks for rewinding. A `Vec<u8>` chunk is
+/// kept behind an `Arc` without a copy when the body is built.
 #[derive(Clone, Debug)]
-pub struct BufferedBody<D = Vec<u8>> {
-    chunks: Chunks<D>,
+pub struct BufferedBody {
+    chunks: Chunks,
     index: usize,
     length: Option<u64>,
 }
 
-// Keep the common static response allocation-free without changing the public
-// slice view or the replay cursor. Multiple chunks retain their original order.
+// Keep the common single-chunk response allocation-free beyond its chunk.
+// Multiple chunks retain their original order.
 #[derive(Clone, Debug)]
-enum Chunks<D> {
+enum Chunks {
     Empty,
-    One(D),
-    Many(Vec<D>),
+    One(Shared),
+    Many(Vec<Shared>),
 }
 
-impl<D> Chunks<D> {
-    fn as_slice(&self) -> &[D] {
+impl Chunks {
+    fn as_slice(&self) -> &[Shared] {
         match self {
             Self::Empty => &[],
             Self::One(chunk) => std::slice::from_ref(chunk),
@@ -36,7 +37,7 @@ impl<D> Chunks<D> {
         }
     }
 
-    fn push(&mut self, chunk: D) {
+    fn push(&mut self, chunk: Shared) {
         match self {
             Self::Empty => *self = Self::One(chunk),
             Self::Many(chunks) => chunks.push(chunk),
@@ -50,9 +51,9 @@ impl<D> Chunks<D> {
     }
 }
 
-impl<D: AsRef<[u8]> + Clone + Send> BufferedBody<D> {
-    pub fn new(chunks: impl IntoIterator<Item = D>) -> Self {
-        let mut iter = chunks.into_iter();
+impl BufferedBody {
+    pub fn new<C: Into<Shared>>(chunks: impl IntoIterator<Item = C>) -> Self {
+        let mut iter = chunks.into_iter().map(Into::into);
         let chunks = match iter.next() {
             None => Chunks::Empty,
             Some(first) => match iter.next() {
@@ -65,7 +66,7 @@ impl<D: AsRef<[u8]> + Clone + Send> BufferedBody<D> {
             },
         };
         let length = chunks.as_slice().iter().try_fold(0u64, |sum, chunk| {
-            u64::try_from(chunk.as_ref().len())
+            u64::try_from(chunk.len())
                 .ok()
                 .and_then(|length| sum.checked_add(length))
         });
@@ -77,12 +78,12 @@ impl<D: AsRef<[u8]> + Clone + Send> BufferedBody<D> {
     }
 
     /// All original chunks, including data already read.
-    pub fn chunks(&self) -> &[D] {
+    pub fn chunks(&self) -> &[Shared] {
         self.chunks.as_slice()
     }
 
     /// Read immediately available memory without scheduling an operation.
-    pub fn read_chunk(&mut self) -> Option<D> {
+    pub fn read_chunk(&mut self) -> Option<Shared> {
         let chunk = self.chunks.as_slice().get(self.index)?.clone();
         self.index += 1;
         Some(chunk)
@@ -98,10 +99,11 @@ impl<D: AsRef<[u8]> + Clone + Send> BufferedBody<D> {
     }
 
     /// Append a chunk, including after earlier chunks have been read or closed.
-    pub fn write(&mut self, chunk: D) {
+    pub fn write(&mut self, chunk: impl Into<Shared>) {
+        let chunk = chunk.into();
         self.length = self
             .length
-            .zip(u64::try_from(chunk.as_ref().len()).ok())
+            .zip(u64::try_from(chunk.len()).ok())
             .and_then(|(length, added)| length.checked_add(added));
         self.chunks.push(chunk);
     }
@@ -111,9 +113,30 @@ impl<D: AsRef<[u8]> + Clone + Send> BufferedBody<D> {
         self.index = 0;
         self.length = Some(0);
     }
+
+    // Give the next nonempty chunk to the frame, marking the end with the
+    // last, as every read does.
+    #[inline]
+    fn fill(&mut self, frame: &mut Frame<'_>) {
+        let chunks = self.chunks.as_slice();
+        while let Some(chunk) = chunks.get(self.index) {
+            if frame.is_full() {
+                return;
+            }
+            self.index += 1;
+            if !chunk.is_empty() {
+                frame.give_shared(chunk.clone());
+                break;
+            }
+        }
+        if chunks[self.index..].iter().all(|chunk| chunk.is_empty()) {
+            self.index = chunks.len();
+            frame.end(None);
+        }
+    }
 }
 
-impl<D> Default for BufferedBody<D> {
+impl Default for BufferedBody {
     fn default() -> Self {
         Self {
             chunks: Chunks::Empty,
@@ -123,14 +146,25 @@ impl<D> Default for BufferedBody<D> {
     }
 }
 
-impl<D: AsRef<[u8]> + Clone + Send> From<D> for BufferedBody<D> {
-    fn from(chunk: D) -> Self {
+macro_rules! from_chunk {
+    ($($type:ty),*) => {
+        $(impl From<$type> for BufferedBody {
+            fn from(chunk: $type) -> Self {
+                Self::new([chunk])
+            }
+        })*
+    };
+}
+
+from_chunk!(Shared, Vec<u8>, String, &'static [u8], &'static str);
+
+impl<const N: usize> From<&'static [u8; N]> for BufferedBody {
+    fn from(chunk: &'static [u8; N]) -> Self {
         Self::new([chunk])
     }
 }
 
-impl<D: Chunk + Clone> ReadableBody for BufferedBody<D> {
-    type Data = D;
+impl ReadableBody for BufferedBody {
     type Error = Cancelled;
 
     fn may_have_trailers(&self) -> bool {
@@ -142,7 +176,9 @@ impl<D: Chunk + Clone> ReadableBody for BufferedBody<D> {
     }
 
     fn is_empty(&self) -> bool {
-        self.index >= self.chunks.as_slice().len()
+        self.chunks.as_slice()[self.index.min(self.chunks.as_slice().len())..]
+            .iter()
+            .all(|chunk| chunk.is_empty())
     }
 
     fn length(&self) -> Option<u64> {
@@ -164,15 +200,19 @@ impl<D: Chunk + Clone> ReadableBody for BufferedBody<D> {
 
     async fn read(
         &mut self,
+        frame: &mut Frame<'_>,
         cancellation: &Cancellation,
-    ) -> Result<BodyFrame<Self::Data>, Self::Error> {
+    ) -> Result<(), Cancelled> {
         cancellation.check()?;
-        Ok(match self.read_chunk() {
-            Some(data) => BodyFrame::Data {
-                data,
-                end: self.is_empty(),
-            },
-            None => BodyFrame::End,
-        })
+        self.fill(frame);
+        Ok(())
+    }
+
+    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Cancelled> {
+        if frame.is_full() {
+            return Ok(false);
+        }
+        self.fill(frame);
+        Ok(true)
     }
 }

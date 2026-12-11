@@ -3,7 +3,6 @@
 
 //! The `wire` codec: every rule of RFC 6455's framing that the decoder enforces,
 //! at every split of its input between chunks, and the encoder's output.
-use base_http::body::Chunk;
 use base_http_websocket::wire::{
     CloseCode, ClosePayload, ControlKind, Data, Decoder, Encoder, Event, MAX_CONTROL_PAYLOAD,
     Message, MessageKind, Payload, ProtocolError, Role, apply_mask, mask_into,
@@ -471,7 +470,7 @@ fn headers_use_the_shortest_length() {
     let mut client = Encoder::new(Role::Client);
     let header = client.data(MessageKind::Text, true, 3, Some(KEY));
     assert_eq!(header.as_ref(), [0x81, 0x83, 0x37, 0xfa, 0x21, 0x3d]);
-    assert_eq!(header.into_vec(), header.as_ref());
+    assert_eq!(header.as_ref().to_vec(), header.as_ref());
     assert_eq!(
         format!("{header:?}"),
         "FrameHeader([129, 131, 55, 250, 33, 61])"
@@ -525,7 +524,7 @@ fn what_a_client_encodes_a_server_decodes() {
     let header = encoder.control(ControlKind::Close, length, Some(keys[2]));
     stream.extend_from_slice(header.as_ref());
     apply_mask(close.as_mut(), keys[2], 0);
-    stream.extend(close.into_vec());
+    stream.extend_from_slice(close.as_ref());
     assert_eq!(
         both(Role::Server, &[stream]).unwrap(),
         [

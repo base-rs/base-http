@@ -11,8 +11,9 @@ use crate::{
 };
 use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
-    InterimHandler, InterimResponses, Method, Path, RequestMetadata, Response, ResponseMetadata,
-    body::{BodyFrame, ReadableBody, WritableBody},
+    Fields, InterimHandler, InterimResponses, Method, Path, RequestMetadata, Response,
+    ResponseMetadata,
+    body::{Frame, ReadableBody, Segment, WritableBody},
 };
 use base_http1::{RequestWriter, ResponseReader};
 use base_scheduler::Cancellation;
@@ -28,8 +29,48 @@ use std::{
     task::{Context, Poll},
 };
 
-trait Push: Sink<(BodyFrame<Vec<u8>>, Cancellation), Error = Error> + Recycle {}
-impl<T: Sink<(BodyFrame<Vec<u8>>, Cancellation), Error = Error> + Recycle> Push for T {}
+/// Body data moving through the client's sink and response stream whole: at
+/// most one segment, then whether it ended the body, with any trailers.
+#[derive(Debug, Default)]
+pub(crate) struct Part {
+    pub data: Option<Segment>,
+    pub end: bool,
+    pub trailers: Option<Fields>,
+}
+
+impl Part {
+    /// The front segment of `frame`'s data, and its end when nothing follows.
+    pub(crate) fn take(frame: &mut Frame<'_>) -> Self {
+        let data = frame.take_segment();
+        let end = frame.is_end() && frame.is_empty();
+        let trailers = if end { frame.take_trailers() } else { None };
+        Self {
+            data,
+            end,
+            trailers,
+        }
+    }
+
+    /// Give this part to `frame`.
+    pub(crate) fn give(self, frame: &mut Frame<'_>) {
+        if let Some(data) = self.data {
+            frame.give_segment(data);
+        }
+        if self.end {
+            frame.end(self.trailers);
+        }
+    }
+
+    /// A frame holding this part, without copying it.
+    fn into_frame(self) -> Frame<'static> {
+        let mut frame = Frame::new().with_threshold(0);
+        self.give(&mut frame);
+        frame
+    }
+}
+
+trait Push: Sink<(Part, Cancellation), Error = Error> + Recycle {}
+impl<T: Sink<(Part, Cancellation), Error = Error> + Recycle> Push for T {}
 trait Receive: Stream<Item = Result<ResponseEvent, Error>> + Recycle {}
 impl<T: Stream<Item = Result<ResponseEvent, Error>> + Recycle> Receive for T {}
 pub(crate) trait OpeningOperation<'scope>:
@@ -179,19 +220,21 @@ pub struct WritableRequest<'scope> {
     response: PendingResponse<'scope>,
 }
 impl<'scope> WritableRequest<'scope> {
+    /// Write all of the frame's data, as [`RequestBodyWriter::write`] does.
     pub async fn write(
         &mut self,
-        data: impl Into<Vec<u8>>,
+        frame: &mut Frame<'_>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        self.output.write(data, cancellation).await
+        self.output.write(frame, cancellation).await
     }
-    pub async fn write_frame(
+    /// Write a copy of `bytes`.
+    pub async fn write_all(
         &mut self,
-        frame: BodyFrame<Vec<u8>>,
+        bytes: &[u8],
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        self.output.write_frame(frame, cancellation).await
+        self.output.write_all(bytes, cancellation).await
     }
     pub async fn flush(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         self.output.flush(cancellation).await
@@ -211,9 +254,10 @@ impl<'scope> WritableRequest<'scope> {
     }
 }
 
-/// Direct request output. Vectors move into the encoder; slices are copied by
-/// `Into<Vec<u8>>`. One boxed sink retains in-flight state, without allocating
-/// a future or crossing a producer queue for each frame.
+/// Direct request output. Data given to a frame moves into the encoder without
+/// a copy; data in a frame's own buffer is copied. One boxed sink retains
+/// in-flight state, without allocating a future or crossing a producer queue
+/// for each write.
 #[must_use = "finish request output or explicitly abort it"]
 pub struct RequestBodyWriter<'scope> {
     sink: Option<PushSink<'scope>>,
@@ -235,54 +279,58 @@ impl Drop for Writing<'_, '_> {
     }
 }
 impl RequestBodyWriter<'_> {
+    /// Write all of the frame's data, a segment at a time, advancing the
+    /// frame, and finish the request when the frame is ended, with its
+    /// trailers. Given data moves to the encoder without a copy.
     pub async fn write(
         &mut self,
-        data: impl Into<Vec<u8>>,
+        frame: &mut Frame<'_>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        self.write_frame(
-            BodyFrame::Data {
-                data: data.into(),
-                end: false,
-            },
-            cancellation,
-        )
-        .await
+        loop {
+            if cancellation.is_cancelled() || self.exchange.cancellation.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if self.ended {
+                return Err(Error::Closed);
+            }
+            if frame.is_empty() && !frame.is_end() {
+                return Ok(());
+            }
+            let part = Part::take(frame);
+            let end = part.end;
+            let mut guard = Writing {
+                sink: &mut self.sink,
+                cancellation: self.exchange.cancellation.clone(),
+                armed: true,
+            };
+            checked(
+                guard
+                    .sink
+                    .as_mut()
+                    .expect("unended output retains its sink until the exchange is cancelled")
+                    .send((part, cancellation.clone())),
+                cancellation,
+            )
+            .await?;
+            guard.armed = false;
+            drop(guard);
+            if end {
+                self.ended = true;
+                self.sink.take();
+                self.completion = Some(Ok(()));
+                return Ok(());
+            }
+        }
     }
-    pub async fn write_frame(
+    /// Write a copy of `bytes`.
+    pub async fn write_all(
         &mut self,
-        frame: BodyFrame<Vec<u8>>,
+        bytes: &[u8],
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        if cancellation.is_cancelled() || self.exchange.cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if self.ended {
-            return Err(Error::Closed);
-        }
-        let end = frame.is_end();
-        let mut guard = Writing {
-            sink: &mut self.sink,
-            cancellation: self.exchange.cancellation.clone(),
-            armed: true,
-        };
-        checked(
-            guard
-                .sink
-                .as_mut()
-                .expect("unended output retains its sink until the exchange is cancelled")
-                .send((frame, cancellation.clone())),
-            cancellation,
-        )
-        .await?;
-        guard.armed = false;
-        drop(guard);
-        if end {
-            self.ended = true;
-            self.sink.take();
-            self.completion = Some(Ok(()));
-        }
-        Ok(())
+        self.write(&mut Frame::from(bytes.to_vec()), cancellation)
+            .await
     }
     /// Every accepted frame is already flushed to the transport. After normal
     /// `close_write`, also wait for final framing. This does not promise that
@@ -318,7 +366,9 @@ impl RequestBodyWriter<'_> {
     }
     pub async fn finish(mut self, cancellation: &Cancellation) -> Result<(), Error> {
         if !self.ended {
-            self.write_frame(BodyFrame::End, cancellation).await?;
+            let mut end = Frame::new();
+            end.end(None);
+            self.write(&mut end, cancellation).await?;
         }
         self.wait_finished(cancellation).await
     }
@@ -376,26 +426,28 @@ impl RequestBodyWriter<'_> {
     pub(crate) fn is_ended(&self) -> bool {
         self.ended
     }
-    /// Start writing `frame` once [`poll_writable`](Self::poll_writable) is
-    /// ready, before the final frame.
-    pub(crate) fn start_frame(&mut self, frame: BodyFrame<Vec<u8>>, cancellation: &Cancellation) {
-        self.ended = frame.is_end();
+    /// Start writing `part` once [`poll_writable`](Self::poll_writable) is
+    /// ready, before the final part.
+    pub(crate) fn start_part(&mut self, part: Part, cancellation: &Cancellation) {
+        self.ended = part.end;
         self.sink
             .as_mut()
             .expect("output retains its sink until its final frame is written")
-            .start_send_unpin((frame, cancellation.clone()))
+            .start_send_unpin((part, cancellation.clone()))
             .expect("a ready sink accepts a write");
     }
 }
 impl WritableBody for RequestBodyWriter<'_> {
-    type Data = Vec<u8>;
     type Error = Error;
-    async fn write_frame(
+    async fn write(
         &mut self,
-        frame: BodyFrame<Vec<u8>>,
+        frame: &mut Frame<'_>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        Self::write_frame(self, frame, cancellation).await
+        Self::write(self, frame, cancellation).await
+    }
+    async fn write_all(&mut self, bytes: &[u8], cancellation: &Cancellation) -> Result<(), Error> {
+        Self::write_all(self, bytes, cancellation).await
     }
     async fn flush(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         Self::flush(self, cancellation).await
@@ -453,7 +505,7 @@ impl<'scope> Future for PendingResponse<'scope> {
                     },
                 )))
             }
-            Ok(ResponseEvent::Frame(_)) => unreachable!("first response event is metadata"),
+            Ok(ResponseEvent::Part(_)) => unreachable!("first response event is metadata"),
             Err(error) => {
                 self.cancellation.cancel();
                 self.stream.take();
@@ -471,7 +523,7 @@ impl Drop for PendingResponse<'_> {
 }
 enum ResponseEvent {
     Metadata(ResponseMetadata, Option<u64>, bool, bool),
-    Frame(BodyFrame<Vec<u8>>),
+    Part(Part),
 }
 
 /// Pull input backed by the connection's HTTP reader, with no response frame
@@ -488,7 +540,6 @@ pub struct StreamingResponseBody<'scope> {
     failure: Option<Error>,
 }
 impl ReadableBody for StreamingResponseBody<'_> {
-    type Data = Vec<u8>;
     type Error = Error;
     fn length(&self) -> Option<u64> {
         self.length
@@ -510,7 +561,11 @@ impl ReadableBody for StreamingResponseBody<'_> {
         self.empty = true;
         self.failure = error;
     }
-    async fn read(&mut self, cancellation: &Cancellation) -> Result<BodyFrame<Vec<u8>>, Error> {
+    async fn read(
+        &mut self,
+        frame: &mut Frame<'_>,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -518,7 +573,12 @@ impl ReadableBody for StreamingResponseBody<'_> {
             return Err(failure.clone());
         }
         if self.empty {
-            return Ok(BodyFrame::End);
+            frame.end(None);
+            return Ok(());
+        }
+        // A full frame takes nothing, so no event is taken from the stream.
+        if frame.is_full() {
+            return Ok(());
         }
         let event = checked(
             async {
@@ -534,12 +594,13 @@ impl ReadableBody for StreamingResponseBody<'_> {
         )
         .await;
         match event {
-            Ok(ResponseEvent::Frame(frame)) => {
-                if frame.is_end() {
+            Ok(ResponseEvent::Part(part)) => {
+                if part.end {
                     self.empty = true;
                     self.stream.take();
                 }
-                Ok(frame)
+                part.give(frame);
+                Ok(())
             }
             Ok(ResponseEvent::Metadata(..)) => unreachable!("response metadata is delivered once"),
             Err(error) => {
@@ -740,10 +801,11 @@ where
         let writing = writing_cache.take(|| {
             owned_sink(
                 output,
-                move |mut owner, (frame, cancellation): (BodyFrame<Vec<u8>>, Cancellation)| {
+                move |mut owner, (part, cancellation): (Part, Cancellation)| {
                     let lifetime = writing_lifetime.clone();
                     async move {
-                        let end = frame.is_end();
+                        let end = part.end;
+                        let mut frame = part.into_frame();
                         checked(
                             checked(
                                 async {
@@ -753,7 +815,7 @@ where
                                         .expect(
                                             "request output drops its sink after the final frame",
                                         )
-                                        .write_frame(frame, &owner.completion.cancellation)
+                                        .write(&mut frame, &owner.completion.cancellation)
                                         .await
                                         .map_err(Error::from)
                                 },
@@ -794,18 +856,22 @@ where
                     yield ResponseEvent::Metadata(metadata, length, trailers, true);
                 } else {
                     yield ResponseEvent::Metadata(metadata, length, trailers, false);
+                    let mut frame = Frame::new();
                     loop {
-                        let frame = checked(
-                            async { body.read(&receive_cancel).await.map_err(Error::from) },
-                            &lifetime,
-                        ).await?;
-                        if frame.is_end() {
+                        if frame.is_empty() && !frame.is_end() {
+                            checked(
+                                async { body.read(&mut frame, &receive_cancel).await.map_err(Error::from) },
+                                &lifetime,
+                            ).await?;
+                        }
+                        let part = Part::take(&mut frame);
+                        if part.end {
                             drop(body);
                             input.complete();
-                            yield ResponseEvent::Frame(frame);
+                            yield ResponseEvent::Part(part);
                             break;
                         }
-                        yield ResponseEvent::Frame(frame);
+                        yield ResponseEvent::Part(part);
                     }
                 }
             }

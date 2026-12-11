@@ -2,7 +2,7 @@
 // Copyright, 2020-2026, by Samuel Williams.
 // Copyright, 2025, by William T. Nelson.
 
-use super::{BodyFrame, ReadableBody};
+use super::{Frame, ReadableBody};
 use base_scheduler::{Cancellation, Cancelled};
 
 /// An empty body retaining the representation length for a HEAD response.
@@ -25,7 +25,6 @@ impl HeadBody {
 }
 
 impl ReadableBody for HeadBody {
-    type Data = Vec<u8>;
     type Error = Cancelled;
 
     fn may_have_trailers(&self) -> bool {
@@ -48,9 +47,16 @@ impl ReadableBody for HeadBody {
 
     async fn read(
         &mut self,
+        frame: &mut Frame<'_>,
         cancellation: &Cancellation,
-    ) -> Result<BodyFrame<Self::Data>, Self::Error> {
+    ) -> Result<(), Self::Error> {
         cancellation.check()?;
-        Ok(BodyFrame::End)
+        frame.end(None);
+        Ok(())
+    }
+
+    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Self::Error> {
+        frame.end(None);
+        Ok(true)
     }
 }

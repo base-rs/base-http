@@ -4,7 +4,7 @@
 //! The shared `ReadableBody` contract, applied to each body type this crate provides.
 use base_http::{
     Fields,
-    body::{BodyFrame, BodyReader, BufferedBody, EmptyBody, HeadBody},
+    body::{BodyReader, BufferedBody, EmptyBody, Frame, HeadBody},
 };
 use base_http_fixtures::body::Sample;
 use base_scheduler::Cancellation;
@@ -18,7 +18,7 @@ mod empty {
     base_http_fixtures::readable_body_tests!(run: super::empty);
 }
 
-fn buffered(test: impl AsyncFnOnce(Sample<BufferedBody<Vec<u8>>>)) {
+fn buffered(test: impl AsyncFnOnce(Sample<BufferedBody>)) {
     let body = BufferedBody::new([b"Hello".to_vec(), Vec::new(), b" World".to_vec()]);
     block_on(test(Sample::new(body, "Hello World")));
 }
@@ -36,19 +36,18 @@ mod head {
 }
 
 // A reader whose writer queued data and trailers, then finished.
-fn reader(test: impl AsyncFnOnce(Sample<BodyReader<Vec<u8>>>)) {
+fn reader(test: impl AsyncFnOnce(Sample<BodyReader>)) {
     block_on(async {
         let never = Cancellation::never();
         let (body, mut writer) = BodyReader::with_length(64, 8, 11);
-        writer.write(b"Hello".to_vec(), &never).await.unwrap();
-        writer.write(b" World".to_vec(), &never).await.unwrap();
+        writer.write_all(b"Hello", &never).await.unwrap();
+        writer.write_all(b" World", &never).await.unwrap();
         let mut fields = Fields::new();
         fields.add("etag", "abcd").unwrap();
         let sample = Sample::new(body, "Hello World").with_trailers(&fields);
-        writer
-            .write_frame(BodyFrame::Headers { fields, end: true }, &never)
-            .await
-            .unwrap();
+        let mut frame = Frame::new();
+        frame.end(Some(fields));
+        writer.write(&mut frame, &never).await.unwrap();
         test(sample).await;
     });
 }

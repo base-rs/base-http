@@ -12,15 +12,11 @@ fn body_errors_describe_each_failure() {
         (BodyError::Closed, "body output is closed"),
         (BodyError::Abandoned, "body abandoned before completion"),
         (
-            BodyError::InvalidFrame,
-            "body data or headers after trailing headers",
-        ),
-        (
             BodyError::ChunkTooLarge {
                 length: 5,
                 limit: 4,
             },
-            "body frame has 5 bytes, exceeding queue limit 4",
+            "body data has 5 bytes, exceeding queue limit 4",
         ),
     ];
     for (error, message) in cases {

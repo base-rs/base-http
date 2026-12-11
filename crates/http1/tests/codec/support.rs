@@ -2,6 +2,10 @@
 // Copyright, 2026, by Samuel Williams.
 
 use base_endpoint::stream::{ReadableStream, WritableStream};
+use base_http::{
+    Fields,
+    body::{Frame, ReadableBody},
+};
 use base_http1::{Error, Exchange, RequestReader, ResponseWriter};
 use base_scheduler::{Cancellation, OperationResult};
 use futures_lite::future::block_on;
@@ -179,4 +183,45 @@ pub fn is_io(result: Result<impl Sized, Error>, kind: io::ErrorKind) -> bool {
 
 pub fn is_invalid(result: Result<impl Sized, Error>, reason: &str) -> bool {
     matches!(result, Err(Error::Invalid(r)) if r == reason)
+}
+
+/// What a body produced when read to its end.
+#[derive(Debug, Default)]
+pub struct Collected {
+    pub data: Vec<u8>,
+    pub trailers: Option<Fields>,
+    /// The number of reads that added data.
+    pub reads: usize,
+}
+
+/// Read `body` to its end into `frame`, taking the data after each read.
+pub async fn collect_into<B: ReadableBody>(
+    body: &mut B,
+    frame: &mut Frame<'_>,
+    cancellation: &Cancellation,
+) -> Result<Collected, B::Error> {
+    let mut collected = Collected::default();
+    loop {
+        body.read(frame, cancellation).await?;
+        if !frame.is_empty() {
+            collected.reads += 1;
+        }
+        while !frame.is_empty() {
+            let data = frame.data();
+            collected.data.extend_from_slice(data);
+            frame.advance(data.len());
+        }
+        if frame.is_end() {
+            collected.trailers = frame.take_trailers();
+            return Ok(collected);
+        }
+    }
+}
+
+/// Read `body` to its end into a new frame.
+pub async fn collect<B: ReadableBody>(
+    body: &mut B,
+    cancellation: &Cancellation,
+) -> Result<Collected, B::Error> {
+    collect_into(body, &mut Frame::new(), cancellation).await
 }

@@ -3,12 +3,12 @@
 
 use crate::{
     observer,
-    support::{Input, Segments, failing_input, input, is_invalid, is_io},
+    support::{Input, Segments, collect, failing_input, input, is_invalid, is_io},
 };
 use base_http::{
     Fields, InterimResponses, Method, Protocol, Request, RequestMetadata, ResponseMetadata,
     Version,
-    body::{BodyFrame, BodyReader, BufferedBody, ReadableBody},
+    body::{BodyReader, BufferedBody, Frame, ReadableBody},
 };
 use base_http1::{Error, Options, RequestWriter, ResponseReader};
 use base_scheduler::{
@@ -139,11 +139,16 @@ fn not_active(result: Result<(), Error>) -> bool {
     matches!(result, Err(Error::Invalid("request output is not active")))
 }
 
-fn data(bytes: &[u8]) -> BodyFrame<Vec<u8>> {
-    BodyFrame::Data {
-        data: bytes.to_vec(),
-        end: false,
-    }
+// A frame holding `bytes`, as a producer writes data.
+fn data(bytes: &[u8]) -> Frame<'static> {
+    Frame::from(bytes.to_vec())
+}
+
+// An empty frame that ends the body.
+fn end() -> Frame<'static> {
+    let mut frame = Frame::new();
+    frame.end(None);
+    frame
 }
 
 #[test]
@@ -359,11 +364,11 @@ fn the_body_length_overrides_a_contradicted_typed_declaration() {
         // Without one, a raw Transfer-Encoding chunks a body of known length and keeps its trailers.
         let (body, mut producer) = BodyReader::with_length(64, 4, 2);
         producer
-            .write(b"hi".to_vec(), &Cancellation::never())
+            .write_all(b"hi", &Cancellation::never())
             .await
             .unwrap();
         producer
-            .write_frame(trailer(), &Cancellation::never())
+            .write(&mut trailer(), &Cancellation::never())
             .await
             .unwrap();
         let mut post = Request::new(Method::POST, "/", body);
@@ -381,11 +386,11 @@ fn the_body_length_overrides_a_contradicted_typed_declaration() {
     });
 }
 
-fn trailer() -> BodyFrame<Vec<u8>> {
-    BodyFrame::Headers {
-        fields: fields(&[("x-digest", b"1")]),
-        end: true,
-    }
+// An empty frame that ends the body with a trailer.
+fn trailer() -> Frame<'static> {
+    let mut frame = Frame::new();
+    frame.end(Some(fields(&[("x-digest", b"1")])));
+    frame
 }
 
 // HTTP/1.0 has no chunked framing, so a request body of known length is sent with it, and any trailers it produces are dropped.
@@ -394,8 +399,8 @@ fn http_10_requests_send_known_length_bodies_and_drop_their_trailers() {
     block_on(async {
         let never = Cancellation::never();
         let (body, mut producer) = BodyReader::with_length(64, 4, 2);
-        producer.write(b"hi".to_vec(), &never).await.unwrap();
-        producer.write_frame(trailer(), &never).await.unwrap();
+        producer.write_all(b"hi", &never).await.unwrap();
+        producer.write(&mut trailer(), &never).await.unwrap();
         assert!(body.may_have_trailers());
         let mut post = Request::new(Method::POST, "/", body);
         post.authority = Some("example".into());
@@ -435,8 +440,8 @@ fn http_10_requests_send_known_length_bodies_and_drop_their_trailers() {
         metadata.content_length = Some(2);
         let (mut writer, output) = request_writer();
         writer.begin_request(&metadata, &never).await.unwrap();
-        writer.write_frame(data(b"hi"), &never).await.unwrap();
-        writer.write_frame(trailer(), &never).await.unwrap();
+        writer.write(&mut data(b"hi"), &never).await.unwrap();
+        writer.write(&mut trailer(), &never).await.unwrap();
         assert_eq!(
             output.bytes(),
             "POST / HTTP/1.0\r\nContent-Length: 2\r\n\r\nhi"
@@ -451,8 +456,8 @@ fn http_11_requests_of_known_length_drop_their_trailers() {
     block_on(async {
         let never = Cancellation::never();
         let (body, mut producer) = BodyReader::with_length(64, 4, 2);
-        producer.write(b"hi".to_vec(), &never).await.unwrap();
-        producer.write_frame(trailer(), &never).await.unwrap();
+        producer.write_all(b"hi", &never).await.unwrap();
+        producer.write(&mut trailer(), &never).await.unwrap();
         let mut post = Request::new(Method::POST, "/", body);
         post.authority = Some("example".into());
         let (mut writer, output) = request_writer();
@@ -470,8 +475,8 @@ fn http_11_requests_of_known_length_drop_their_trailers() {
         metadata.fields = fields(&[("Trailer", b"x-digest")]);
         let (mut writer, output) = request_writer();
         writer.begin_request(&metadata, &never).await.unwrap();
-        writer.write_frame(data(b"hi"), &never).await.unwrap();
-        writer.write_frame(trailer(), &never).await.unwrap();
+        writer.write(&mut data(b"hi"), &never).await.unwrap();
+        writer.write(&mut trailer(), &never).await.unwrap();
         assert_eq!(
             output.bytes(),
             "POST / HTTP/1.1\r\nTrailer: x-digest\r\nHost: example\r\nContent-Length: 2\r\n\r\nhi"
@@ -488,20 +493,18 @@ fn http_11_requests_of_known_length_drop_their_trailers() {
 
         // Dropped trailers are still validated.
         writer.begin_request(&metadata, &never).await.unwrap();
-        writer.write_frame(data(b"hi"), &never).await.unwrap();
-        let forbidden = BodyFrame::<Vec<u8>>::Headers {
-            fields: fields(&[("content-length", b"2")]),
-            end: true,
-        };
-        assert!(writer.write_frame(forbidden, &never).await.is_err());
+        writer.write(&mut data(b"hi"), &never).await.unwrap();
+        let mut forbidden = Frame::new();
+        forbidden.end(Some(fields(&[("content-length", b"2")])));
+        assert!(writer.write(&mut forbidden, &never).await.is_err());
         assert!(!writer.is_reusable());
 
         // Without a length the request is chunked and keeps its trailers.
         metadata.content_length = None;
         let (mut writer, output) = request_writer();
         writer.begin_request(&metadata, &never).await.unwrap();
-        writer.write_frame(data(b"hi"), &never).await.unwrap();
-        writer.write_frame(trailer(), &never).await.unwrap();
+        writer.write(&mut data(b"hi"), &never).await.unwrap();
+        writer.write(&mut trailer(), &never).await.unwrap();
         assert!(
             output
                 .bytes()
@@ -516,7 +519,7 @@ fn http_10_requests_refuse_bodies_of_unknown_length() {
     block_on(async {
         let never = Cancellation::never();
         let (body, mut producer) = BodyReader::bounded(64, 4);
-        producer.write(b"hi".to_vec(), &never).await.unwrap();
+        producer.write_all(b"hi", &never).await.unwrap();
         let mut post = Request::new(Method::POST, "/", body);
         post.authority = Some("example".into());
         post.version = Some(Version::Http10);
@@ -528,7 +531,7 @@ fn http_10_requests_refuse_bodies_of_unknown_length() {
         assert!(output.bytes().is_empty());
         assert!(writer.is_reusable());
         // Writing the request closed its body.
-        assert!(producer.write(b"!".to_vec(), &never).await.is_err());
+        assert!(producer.write_all(b"!", &never).await.is_err());
     });
 }
 
@@ -684,7 +687,7 @@ fn failed_request_heads_never_accept_body_frames() {
         assert!(writer.is_reusable());
         assert!(not_active(
             writer
-                .write_frame(data(b"abc"), &Cancellation::never())
+                .write(&mut data(b"abc"), &Cancellation::never())
                 .await
         ));
         assert!(output.bytes().is_empty());
@@ -700,7 +703,7 @@ fn failed_request_heads_never_accept_body_frames() {
         ));
         assert!(not_active(
             writer
-                .write_frame(data(b"abc"), &Cancellation::never())
+                .write(&mut data(b"abc"), &Cancellation::never())
                 .await
         ));
         assert!(output.bytes().is_empty());
@@ -715,13 +718,11 @@ fn failed_request_heads_never_accept_body_frames() {
         assert!(!writer.is_reusable());
         assert!(not_active(
             writer
-                .write_frame(data(b"abc"), &Cancellation::never())
+                .write(&mut data(b"abc"), &Cancellation::never())
                 .await
         ));
         assert!(not_active(
-            writer
-                .write_frame(BodyFrame::<Vec<u8>>::End, &Cancellation::never())
-                .await
+            writer.write(&mut end(), &Cancellation::never()).await
         ));
         assert_eq!(
             output.bytes(),
@@ -737,7 +738,7 @@ fn imperative_request_frames_require_an_active_flushed_body() {
         let (mut writer, output) = request_writer();
         assert!(not_active(
             writer
-                .write_frame(data(b"abc"), &Cancellation::never())
+                .write(&mut data(b"abc"), &Cancellation::never())
                 .await
         ));
         writer
@@ -747,24 +748,22 @@ fn imperative_request_frames_require_an_active_flushed_body() {
         let cancelled = Cancellation::new();
         cancelled.cancel();
         assert!(matches!(
-            writer.write_frame(data(b"abc"), &cancelled).await,
+            writer.write(&mut data(b"abc"), &cancelled).await,
             Err(Error::Cancelled)
         ));
         writer
-            .write_frame(data(b"abc"), &Cancellation::never())
+            .write(&mut data(b"abc"), &Cancellation::never())
             .await
             .unwrap();
         writer.flush(&Cancellation::never()).await.unwrap();
         assert!(!writer.is_reusable());
         output.fail_flushes(1);
         assert!(matches!(
-            writer
-                .write_frame(data(b"de"), &Cancellation::never())
-                .await,
+            writer.write(&mut data(b"de"), &Cancellation::never()).await,
             Err(Error::Io(_))
         ));
         assert!(not_active(
-            writer.write_frame(data(b"f"), &Cancellation::never()).await
+            writer.write(&mut data(b"f"), &Cancellation::never()).await
         ));
         assert!(!writer.is_reusable());
         assert_eq!(
@@ -784,9 +783,7 @@ fn imperative_request_frames_require_an_active_flushed_body() {
             Err(Error::Io(_))
         ));
         assert!(not_active(
-            writer
-                .write_frame(BodyFrame::<Vec<u8>>::End, &Cancellation::never())
-                .await
+            writer.write(&mut end(), &Cancellation::never()).await
         ));
         assert!(!writer.is_reusable());
     });
@@ -922,7 +919,7 @@ fn read_status(
         let mut response = reader
             .read_response(request, &mut observer(), &never)
             .await?;
-        while !response.body.read(&never).await?.is_end() {}
+        collect(&mut response.body, &never).await?;
         Ok(response.status.as_u16())
     })
 }
@@ -1011,12 +1008,11 @@ fn input_failures_are_reported_for_heads_and_tunnels() {
             .read_response(&connect, &mut observer(), &never)
             .await
             .unwrap();
-        let BodyFrame::Data { data, .. } = response.body.read(&never).await.unwrap() else {
-            panic!("expected raw data");
-        };
-        assert_eq!(data, b"raw");
+        let mut frame = Frame::new();
+        response.body.read(&mut frame, &never).await.unwrap();
+        assert_eq!((frame.data(), frame.is_end()), (&b"raw"[..], false));
         assert!(is_io(
-            response.body.read(&never).await,
+            response.body.read(&mut frame, &never).await,
             io::ErrorKind::ConnectionReset
         ));
     });
@@ -1028,13 +1024,9 @@ async fn complete<R: base_endpoint::stream::ReadableStream>(reader: &mut Respons
         .read_response(&get, &mut observer(), &Cancellation::never())
         .await
         .unwrap();
-    while !response
-        .body
-        .read(&Cancellation::never())
+    collect(&mut response.body, &Cancellation::never())
         .await
-        .unwrap()
-        .is_end()
-    {}
+        .unwrap();
 }
 
 #[test]
@@ -1113,17 +1105,23 @@ fn only_chunked_response_bodies_may_have_trailers() {
                 .await
                 .unwrap();
             assert_eq!(response.body.may_have_trailers(), trailers, "{bytes:?}");
-            let mut headers = false;
-            loop {
-                let frame = response.body.read(&never).await.unwrap();
-                headers |= matches!(frame, BodyFrame::Headers { .. });
-                if frame.is_end() {
-                    break;
-                }
-            }
-            assert_eq!(headers, trailers, "{bytes:?}");
+            let collected = collect(&mut response.body, &never).await.unwrap();
+            assert_eq!(collected.data, b"hi", "{bytes:?}");
+            assert_eq!(collected.trailers.is_some(), trailers, "{bytes:?}");
             // Received trailers stay out of the header section.
             assert!(!response.fields.contains("x-digest"), "{bytes:?}");
         }
+    });
+}
+
+#[test]
+fn closing_either_client_lane_ends_its_use() {
+    block_on(async {
+        let (mut writer, _) = request_writer();
+        writer.close().await.unwrap();
+        assert!(!writer.is_reusable());
+        let mut reader = response_reader(b"HTTP/1.1 204 No Content\r\n\r\n");
+        reader.close().await.unwrap();
+        assert!(!reader.is_reusable());
     });
 }

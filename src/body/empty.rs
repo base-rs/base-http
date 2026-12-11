@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{BodyFrame, ReadableBody};
+use super::{Frame, ReadableBody};
 use base_scheduler::{Cancellation, Cancelled};
 
 /// A ready body with no data and a representation length of zero.
@@ -9,7 +9,6 @@ use base_scheduler::{Cancellation, Cancelled};
 pub struct EmptyBody;
 
 impl ReadableBody for EmptyBody {
-    type Data = Vec<u8>;
     type Error = Cancelled;
 
     fn may_have_trailers(&self) -> bool {
@@ -32,9 +31,16 @@ impl ReadableBody for EmptyBody {
 
     async fn read(
         &mut self,
+        frame: &mut Frame<'_>,
         cancellation: &Cancellation,
-    ) -> Result<BodyFrame<Self::Data>, Self::Error> {
+    ) -> Result<(), Self::Error> {
         cancellation.check()?;
-        Ok(BodyFrame::End)
+        frame.end(None);
+        Ok(())
+    }
+
+    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Self::Error> {
+        frame.end(None);
+        Ok(true)
     }
 }

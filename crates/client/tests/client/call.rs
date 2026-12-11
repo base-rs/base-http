@@ -4,7 +4,7 @@
 use super::{Tracked, accept, chain, head, payload, peer, remainder, run_endpoint, unconnected};
 use base_http::{
     Method, Protocol, Request, Scheme,
-    body::{EmptyBody, ReadableBody},
+    body::{EmptyBody, Frame, ReadableBody},
 };
 use base_http_client::{Endpoint, Error, Options};
 use base_scheduler::Cancellation;
@@ -109,6 +109,79 @@ fn calls_skip_interim_responses_and_report_response_framing() {
     peer.join().unwrap();
 }
 
+/// The ways a reader may read a response body: trying first or not, into
+/// frames of the default size, of one byte, or over a small borrowed slice.
+const READERS: usize = 4;
+
+async fn collect_response(
+    body: &mut impl ReadableBody<Error = Error>,
+    reader: usize,
+) -> base_http_fixtures::body::Collected {
+    use base_http_fixtures::body::collect_into;
+    let never = Cancellation::never();
+    let mut slice = [0; 3];
+    let mut frame = match reader {
+        0 | 1 => Frame::new(),
+        2 => Frame::with_read_size(1),
+        _ => Frame::borrowing(&mut slice),
+    };
+    collect_into(body, &mut frame, reader != 1, &never)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn streaming_response_bodies_read_into_any_frame() {
+    let (address, peer) = peer(|listener| {
+        let mut stream = accept(&listener);
+        for _ in 0..READERS {
+            assert!(head(&mut stream).starts_with("GET /fixed HTTP/1.1\r\n"));
+            stream
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nHello World")
+                .unwrap();
+            assert!(head(&mut stream).starts_with("GET /chunked HTTP/1.1\r\n"));
+            stream
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n6\r\n World\r\n0\r\nX-Digest: 1\r\n\r\n",
+                )
+                .unwrap();
+        }
+        assert!(remainder(&mut stream).is_empty());
+    });
+    run_endpoint(Endpoint::new(address), Options::default(), async |client| {
+        let never = Cancellation::never();
+        for reader in 0..READERS {
+            let mut response = client
+                .call(Request::new(Method::GET, "/fixed", EmptyBody), &never)
+                .await
+                .unwrap();
+            let collected = collect_response(&mut response.body, reader).await;
+            assert_eq!(collected.data, b"Hello World", "reader {reader}");
+            assert!(collected.trailers.is_none());
+            drop(response);
+
+            let mut response = client
+                .call(Request::new(Method::GET, "/chunked", EmptyBody), &never)
+                .await
+                .unwrap();
+            let collected = collect_response(&mut response.body, reader).await;
+            assert_eq!(collected.data, b"Hello World", "reader {reader}");
+            let trailers = collected.trailers.expect("the response has trailers");
+            assert!(trailers.contains("x-digest"));
+            // After its end, the body keeps marking the end.
+            let mut frame = Frame::new();
+            response.body.read(&mut frame, &never).await.unwrap();
+            assert!(frame.is_empty() && frame.is_end());
+        }
+        // Every response was read to its end, so the one connection was reused.
+        assert_eq!(client.pool_stats().live, 1);
+        client.begin_close();
+    });
+    peer.join().unwrap();
+}
+
 #[test]
 fn closing_a_response_body_abandons_its_connection() {
     let (address, peer) = peer(|listener| {
@@ -135,7 +208,8 @@ fn closing_a_response_body_abandons_its_connection() {
             .await
             .unwrap();
         response.body.close(Some(Error::Abandoned));
-        assert!(response.body.read(&never).await.is_err());
+        let mut frame = Frame::new();
+        assert!(response.body.read(&mut frame, &never).await.is_err());
         let mut response = client
             .call(Request::new(Method::GET, "/next", EmptyBody), &never)
             .await
@@ -162,10 +236,11 @@ fn truncated_response_bodies_report_the_protocol_failure() {
             .call(Request::new(Method::GET, "/", EmptyBody), &never)
             .await
             .unwrap();
-        // A failure discards queued frames, so the prefix may not be observed.
+        // A failure discards queued data, so the prefix may not be observed.
+        let mut frame = Frame::new();
         let error = loop {
-            match response.body.read(&never).await {
-                Ok(frame) => assert!(!frame.is_end()),
+            match response.body.read(&mut frame, &never).await {
+                Ok(()) => assert!(!frame.is_end()),
                 Err(error) => break error,
             }
         };

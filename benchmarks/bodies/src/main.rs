@@ -1,0 +1,339 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! Body reading and writing through the HTTP/1 codec, from and to memory, as
+//! [body frames](../../design/body-frames.md) measure each step against the
+//! previous release:
+//!
+//! - `read`: a 64 MiB request body with `Content-Length`, and chunked in 8 KiB
+//!   and 64 KiB chunks, read 16 KiB and 64 KiB at a time.
+//! - `forward`: the same body echoed as a response through `ResponseWriter`,
+//!   as a proxy forwards it.
+//! - `small`: 1,024 requests of 1 KiB on one connection, read as the server
+//!   reads them, through `LentInput`, by one reader kept across requests and by
+//!   a reader created for each, with `Content-Length` and chunked.
+//! - `respond`: responses written through `ResponseWriter`, each answering a
+//!   request, with a body the application builds for it, a cached body shared
+//!   by every response, and a static body, of 1 KiB, 64 KiB, 1 MiB and
+//!   16 MiB, each body built in the timed region.
+//!
+//! Every input comes from memory, at most 256 KiB per read, as a socket's
+//! receive buffer would hold, and every output is copied into memory, as a
+//! `write` system call would copy it. Transport reads and writes are counted,
+//! as system calls would be. Each case prints one JSON line. Run it
+//! pinned to one CPU:
+//! `taskset -c 3 target/release/base-http-bodies-benchmark [SECONDS [FILTER]]`.
+
+mod reads;
+
+use base_endpoint::stream::{ReadableStream, WritableStream};
+use base_http::{
+    Response, Status,
+    body::{BufferedBody, ReadableBody},
+};
+use base_http1::{LentInput, Options, RequestReader, ResponseWriter};
+use base_scheduler::{Cancellation, OperationResult};
+use futures_lite::future::block_on;
+use reads::Reader;
+use std::{
+    hint::black_box,
+    io,
+    sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+// Transport reads, as system calls would be counted.
+static READS: AtomicU64 = AtomicU64::new(0);
+
+const STEP: usize = 256 * 1024;
+
+// Input read from memory, at most `STEP` bytes per read.
+struct Memory<'a>(&'a [u8]);
+
+impl ReadableStream for Memory<'_> {
+    async fn read_into(&mut self, buffer: &mut [u8], _: &Cancellation) -> OperationResult<usize> {
+        Ok(self.try_read_into(buffer)?)
+    }
+
+    fn try_read_into(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        READS.fetch_add(1, Ordering::Relaxed);
+        let n = self.0.len().min(buffer.len()).min(STEP);
+        buffer[..n].copy_from_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        Ok(n)
+    }
+
+    async fn close(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// An output that copies what it is given into a scratch buffer it reuses, as
+// a `write` system call would, counting the writes.
+struct Sink {
+    scratch: Vec<u8>,
+    written: usize,
+    writes: usize,
+}
+
+impl Sink {
+    fn new() -> Self {
+        Self {
+            scratch: vec![0; STEP],
+            written: 0,
+            writes: 0,
+        }
+    }
+
+    fn copy(&mut self, bytes: &[u8]) -> usize {
+        let n = bytes.len().min(self.scratch.len());
+        self.scratch[..n].copy_from_slice(&bytes[..n]);
+        black_box(&self.scratch);
+        self.written += n;
+        self.writes += 1;
+        n
+    }
+}
+
+impl WritableStream for &mut Sink {
+    async fn write(&mut self, bytes: &[u8], _: &Cancellation) -> OperationResult<usize> {
+        Ok(self.copy(bytes))
+    }
+
+    async fn flush(&mut self, _: &Cancellation) -> OperationResult<()> {
+        Ok(())
+    }
+
+    async fn close(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn selected(case: &str) -> bool {
+    case.contains(&std::env::args().nth(2).unwrap_or_default())
+}
+
+// Run `round` until `budget` passes, each returning units and bytes, and
+// print one JSON line.
+fn measure(case: &str, size: usize, budget: Duration, mut round: impl FnMut() -> (u64, u64)) {
+    if !selected(case) {
+        return;
+    }
+    let (mut units, mut bytes, mut elapsed) = (0, 0, Duration::ZERO);
+    READS.store(0, Ordering::Relaxed);
+    while elapsed < budget {
+        let start = Instant::now();
+        let (u, b) = round();
+        elapsed += start.elapsed();
+        units += u;
+        bytes += b;
+    }
+    let seconds = elapsed.as_secs_f64();
+    println!(
+        "{{\"case\":\"{case}\",\"size\":{size},\"units\":{units},\"ns_per_unit\":{:.2},\"gib_per_second\":{:.3},\"reads_per_unit\":{:.2}}}",
+        seconds * 1e9 / units as f64,
+        bytes as f64 / seconds / (1u64 << 30) as f64,
+        READS.load(Ordering::Relaxed) as f64 / units as f64,
+    );
+}
+
+// A request carrying `body`, with `Content-Length` or in chunks of `chunk`.
+fn request(body: &[u8], chunk: Option<usize>) -> Vec<u8> {
+    let mut input = b"POST / HTTP/1.1\r\nhost: example\r\n".to_vec();
+    match chunk {
+        None => {
+            input.extend(format!("content-length: {}\r\n\r\n", body.len()).as_bytes());
+            input.extend(body);
+        }
+        Some(size) => {
+            input.extend(b"transfer-encoding: chunked\r\n\r\n");
+            for piece in body.chunks(size) {
+                input.extend(format!("{:x}\r\n", piece.len()).as_bytes());
+                input.extend(piece);
+                input.extend(b"\r\n");
+            }
+            input.extend(b"0\r\n\r\n");
+        }
+    }
+    input
+}
+
+fn read(budget: Duration) {
+    let body = vec![7u8; 64 << 20];
+    let bytes = body.len() as u64;
+    for (framing, chunk) in [
+        ("length", None),
+        ("chunked-8k", Some(8 * 1024)),
+        ("chunked-64k", Some(64 * 1024)),
+    ] {
+        let input = request(&body, chunk);
+        for size in [16 * 1024, 64 * 1024] {
+            let mut reader = Reader::new(size);
+            measure(&format!("read-{framing}"), size, budget, || {
+                block_on(async {
+                    let never = Cancellation::never();
+                    let mut requests =
+                        RequestReader::new(Memory(&input), Options::default()).unwrap();
+                    let (mut request, _) = requests.read_request(&never).await.unwrap().unwrap();
+                    let mut read = 0;
+                    reader
+                        .drain(&mut request.body, |data| {
+                            black_box(data);
+                            read += data.len();
+                        })
+                        .await;
+                    assert_eq!(read as u64, bytes);
+                });
+                (1, bytes)
+            });
+        }
+    }
+}
+
+fn forward(budget: Duration) {
+    let body = vec![7u8; 64 << 20];
+    let bytes = body.len() as u64;
+    for (framing, chunk) in [("length", None), ("chunked", Some(64 * 1024))] {
+        let input = request(&body, chunk);
+        let mut sink = Sink::new();
+        measure(&format!("forward-{framing}"), 0, budget, || {
+            sink.written = 0;
+            block_on(async {
+                let never = Cancellation::never();
+                let mut requests = RequestReader::new(Memory(&input), Options::default()).unwrap();
+                let (request, exchange) = requests.read_request(&never).await.unwrap().unwrap();
+                // The request body is the response body, as an echo or a
+                // proxy forwards it.
+                let mut response = Response::new(Status::OK, request.body);
+                let mut writer = ResponseWriter::new(&mut sink);
+                writer
+                    .write_response(&exchange, &mut response, &never)
+                    .await
+                    .unwrap();
+            });
+            assert!(sink.written as u64 >= bytes);
+            (1, bytes)
+        });
+    }
+}
+
+fn small(budget: Duration) {
+    let body = vec![7u8; 1024];
+    let count = 1024;
+    let bytes = (count * body.len()) as u64;
+    for (framing, chunk) in [("length", None), ("chunked", Some(1024))] {
+        let input = request(&body, chunk).repeat(count);
+        for kept in [true, false] {
+            let case = format!("small-{framing}-{}", if kept { "kept" } else { "each" });
+            let mut reader = Reader::new(16 * 1024);
+            measure(&case, 1024, budget, || {
+                block_on(async {
+                    let never = Cancellation::never();
+                    let mut lent = LentInput::new(
+                        RequestReader::new(Memory(&input), Options::default()).unwrap(),
+                    );
+                    let mut read = 0;
+                    while let Some((request, _)) = lent.read_request(&never).await.unwrap() {
+                        let mut body = request.body;
+                        let mut fresh;
+                        let reader = if kept {
+                            &mut reader
+                        } else {
+                            fresh = Reader::new(16 * 1024);
+                            &mut fresh
+                        };
+                        reader
+                            .drain(&mut body, |data| {
+                                black_box(data);
+                                read += data.len();
+                            })
+                            .await;
+                    }
+                    assert_eq!(read as u64, bytes);
+                });
+                (count as u64, bytes)
+            });
+        }
+    }
+}
+
+const GET: &[u8] = b"GET / HTTP/1.1\r\nhost: example\r\n\r\n";
+
+fn respond(budget: Duration) {
+    for size in [1024, 64 * 1024, 1 << 20, 16 << 20] {
+        let cached: Arc<[u8]> = Arc::from(vec![7u8; size]);
+        let fixed: &'static [u8] = Vec::leak(vec![7u8; size]);
+        // Built by the application for each response.
+        respond_with("respond-owned", size, budget, || {
+            BufferedBody::from(vec![7u8; size])
+        });
+        // Cached, shared by every response.
+        respond_with("respond-shared", size, budget, || {
+            BufferedBody::new([cached.clone()])
+        });
+        respond_with("respond-static", size, budget, || BufferedBody::from(fixed));
+    }
+}
+
+// Write responses with bodies from `make`, each answering a request.
+fn respond_with<B: ReadableBody>(case: &str, size: usize, budget: Duration, make: impl Fn() -> B) {
+    // The filter may name a size too, as `respond-static/1024`.
+    if !selected(&format!("{case}/{size}")) {
+        return;
+    }
+    let count = ((64usize << 20) / size).clamp(1, 4096);
+    let input = GET.repeat(count);
+    let (mut units, mut total, mut writes, mut elapsed) = (0, 0, 0, Duration::ZERO);
+    let mut sink = Sink::new();
+    while elapsed < budget {
+        sink.written = 0;
+        sink.writes = 0;
+        // Each response's body is built and dropped in the timed region, as
+        // an application's would be.
+        let start = Instant::now();
+        block_on(async {
+            let never = Cancellation::never();
+            let mut requests = RequestReader::new(Memory(&input), Options::default()).unwrap();
+            let mut writer = ResponseWriter::new(&mut sink);
+            for _ in 0..count {
+                let (_, exchange) = requests.read_request(&never).await.unwrap().unwrap();
+                let mut response = Response::new(Status::OK, make());
+                writer
+                    .write_response(&exchange, &mut response, &never)
+                    .await
+                    .unwrap();
+            }
+        });
+        elapsed += start.elapsed();
+        assert!(sink.written >= count * size);
+        units += count as u64;
+        total += (count * size) as u64;
+        writes += sink.writes as u64;
+    }
+    let seconds = elapsed.as_secs_f64();
+    println!(
+        "{{\"case\":\"{case}\",\"size\":{size},\"units\":{units},\"ns_per_unit\":{:.2},\"gib_per_second\":{:.3},\"writes_per_unit\":{:.2}}}",
+        seconds * 1e9 / units as f64,
+        total as f64 / seconds / (1u64 << 30) as f64,
+        writes as f64 / units as f64,
+    );
+}
+
+fn main() {
+    // Freed buffers would otherwise return memory to the system mid-measurement.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only sets an allocator parameter, before any thread starts.
+    unsafe {
+        libc::mallopt(libc::M_TRIM_THRESHOLD, i32::MAX);
+    }
+    let seconds: f64 = std::env::args()
+        .nth(1)
+        .map(|seconds| seconds.parse().expect("seconds per case"))
+        .unwrap_or(1.0);
+    let budget = Duration::from_secs_f64(seconds);
+    read(budget);
+    forward(budget);
+    small(budget);
+    respond(budget);
+}

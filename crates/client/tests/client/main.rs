@@ -7,12 +7,13 @@ mod support;
 mod call;
 mod connection;
 mod graceful;
+mod handoff;
 mod idle;
 mod options;
 
 use base_http::{
     Method, Request,
-    body::{BodyFrame, BufferedBody, EmptyBody, ReadableBody},
+    body::{EmptyBody, Frame, ReadableBody},
 };
 use base_http_client::{Client, Endpoint, Options};
 use base_scheduler::Cancellation;
@@ -75,6 +76,48 @@ fn run<'scope>(
     });
 }
 
+/// A body of known length borrowing its bytes, as a body local to the
+/// driver's scope may.
+struct Borrowed<'a> {
+    data: &'a [u8],
+    length: u64,
+}
+impl<'a> Borrowed<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            length: data.len() as u64,
+        }
+    }
+}
+impl ReadableBody for Borrowed<'_> {
+    type Error = std::convert::Infallible;
+    fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+    fn length(&self) -> Option<u64> {
+        Some(self.length)
+    }
+    fn may_have_trailers(&self) -> bool {
+        false
+    }
+    fn close(&mut self, _: Option<Self::Error>) {
+        self.data = &[];
+    }
+    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
+        // Copy what fits, ending with the last of the data.
+        let spare = frame.spare_up_to(self.data.len());
+        let length = spare.len().min(self.data.len());
+        spare[..length].copy_from_slice(&self.data[..length]);
+        frame.filled(length);
+        self.data = &self.data[length..];
+        if self.data.is_empty() {
+            frame.end(None);
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn post_then_get_reuses_one_connection_with_heterogeneous_bodies() {
     let (address, peer) = peer(|listener| {
@@ -105,11 +148,7 @@ fn post_then_get_reuses_one_connection_with_heterogeneous_bodies() {
     let message = String::from("Hello World");
     let scheduler = NativeScheduler::new().unwrap();
     run(&scheduler, address, Options::default(), async |client| {
-        let request = Request::new(
-            Method::POST,
-            "/upload",
-            BufferedBody::from(message.as_bytes()),
-        );
+        let request = Request::new(Method::POST, "/upload", Borrowed::new(message.as_bytes()));
         let mut response = client.call(request, &Cancellation::never()).await.unwrap();
         assert_eq!(payload(&mut response.body).await, b"one");
         let mut response = client
@@ -182,7 +221,10 @@ fn response_finishes_before_upload_and_use_remains_charged() {
             "unfinished upload retains the active use"
         );
         producer
-            .write(b"late upload".to_vec(), &Cancellation::never())
+            .write(
+                &mut Frame::from(b"late upload".to_vec()),
+                &Cancellation::never(),
+            )
             .await
             .unwrap();
         producer.close_write(None);
@@ -284,15 +326,21 @@ fn interim_responses_and_trailers_preserve_order() {
         );
         let mut headers = base_http::HttpHeaders::new(response.fields.clone());
         let mut bytes = Vec::new();
+        let mut frame = Frame::new();
         loop {
-            let frame = response.read(&Cancellation::never()).await.unwrap();
-            let end = frame.is_end();
-            match frame {
-                BodyFrame::Data { data, .. } => bytes.extend_from_slice(&data),
-                BodyFrame::Headers { fields, .. } => headers.append_trailers(fields).unwrap(),
-                BodyFrame::End => (),
+            response
+                .read(&mut frame, &Cancellation::never())
+                .await
+                .unwrap();
+            while !frame.is_empty() {
+                let data = frame.data();
+                bytes.extend_from_slice(data);
+                frame.advance(data.len());
             }
-            if end {
+            if frame.is_end() {
+                if let Some(fields) = frame.take_trailers() {
+                    headers.append_trailers(fields).unwrap();
+                }
                 break;
             }
         }
@@ -411,10 +459,9 @@ fn cancelled_pool_waiter_does_not_cancel_occupied_connection() {
 
 struct Stalled;
 impl ReadableBody for Stalled {
-    type Data = Vec<u8>;
     type Error = std::convert::Infallible;
     fn close(&mut self, _: Option<Self::Error>) {}
-    async fn read(&mut self, _: &Cancellation) -> Result<BodyFrame<Vec<u8>>, Self::Error> {
+    async fn read(&mut self, _: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
         std::future::pending().await
     }
 }
@@ -501,7 +548,10 @@ fn upload_keeps_progressing_while_response_queue_is_full() {
             .unwrap();
         for _ in 0..SIZE / (16 * 1024) {
             producer
-                .write(vec![b'u'; 16 * 1024], &Cancellation::never())
+                .write(
+                    &mut Frame::from(vec![b'u'; 16 * 1024]),
+                    &Cancellation::never(),
+                )
                 .await
                 .unwrap();
         }
@@ -518,13 +568,13 @@ fn upload_keeps_progressing_while_response_queue_is_full() {
 
 struct Tracked(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 impl ReadableBody for Tracked {
-    type Data = Vec<u8>;
     type Error = std::convert::Infallible;
     fn close(&mut self, _: Option<Self::Error>) {
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    async fn read(&mut self, _: &Cancellation) -> Result<BodyFrame<Vec<u8>>, Self::Error> {
-        Ok(BodyFrame::End)
+    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
+        frame.end(None);
+        Ok(())
     }
 }
 #[test]

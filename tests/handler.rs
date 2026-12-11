@@ -7,7 +7,7 @@
 use base_http::{
     ClientContext, Fields, Handler, HandlerContext, InterimRelay, Method, Peer, Request,
     RequestOptions, Response, ResponseMetadata, ServerContext, Status,
-    body::{BodyFrame, BufferedBody, Chunk, ReadableBody},
+    body::{BufferedBody, Frame, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use futures_lite::future::{block_on, zip};
@@ -60,19 +60,24 @@ impl<'h, C: HandlerContext, H: Handler<'h, C>> Handler<'h, C> for Tagged<H> {
 struct Answering<H>(H);
 enum Either<A> {
     Delegated(A),
-    Answered(BufferedBody<Vec<u8>>),
+    Answered(BufferedBody),
 }
 impl<A: ReadableBody> ReadableBody for Either<A> {
-    type Data = Vec<u8>;
     type Error = io::Error;
-    async fn read(&mut self, cancellation: &Cancellation) -> Result<BodyFrame<Vec<u8>>, io::Error> {
+    async fn read(
+        &mut self,
+        frame: &mut Frame<'_>,
+        cancellation: &Cancellation,
+    ) -> Result<(), io::Error> {
         match self {
             Self::Delegated(body) => body
-                .read(cancellation)
+                .read(frame, cancellation)
                 .await
-                .map(|frame| frame.map_data(Chunk::into_vec))
                 .map_err(io::Error::other),
-            Self::Answered(body) => body.read(cancellation).await.map_err(io::Error::other),
+            Self::Answered(body) => body
+                .read(frame, cancellation)
+                .await
+                .map_err(io::Error::other),
         }
     }
     fn close(&mut self, error: Option<io::Error>) {
@@ -106,10 +111,14 @@ impl<'h, C: HandlerContext, H: Handler<'h, C>> Handler<'h, C> for Answering<H> {
 
 fn read_all<B: ReadableBody>(body: &mut B) -> Vec<u8> {
     let mut data = Vec::new();
-    while let BodyFrame::Data { data: chunk, .. } =
-        block_on(body.read(&Cancellation::never())).unwrap()
-    {
-        data.extend_from_slice(chunk.as_ref());
+    let mut frame = Frame::new();
+    while !frame.is_end() {
+        block_on(body.read(&mut frame, &Cancellation::never())).unwrap();
+        while !frame.is_empty() {
+            let chunk = frame.data();
+            data.extend_from_slice(chunk);
+            frame.advance(chunk.len());
+        }
     }
     data
 }
@@ -237,7 +246,7 @@ fn a_layer_gives_its_delegate_a_narrower_cancellation() {
     let mut context = client_context();
     let outer = Cancellation::new();
     let refused = block_on(stack.call(
-        Request::new(Method::GET, "/", BufferedBody::<Vec<u8>>::default()),
+        Request::new(Method::GET, "/", BufferedBody::default()),
         &mut context,
         &outer,
     ));
@@ -264,7 +273,7 @@ fn a_borrowed_request_body_passes_through_layers_without_copying() {
 fn generic_middleware_sends_interim_responses_through_either_context() {
     let stack = Hinting(Echo);
     let never = Cancellation::never();
-    let request = || Request::new(Method::GET, "/", BufferedBody::<Vec<u8>>::default());
+    let request = || Request::new(Method::GET, "/", BufferedBody::default());
 
     let observed = Arc::new(Mutex::new(Vec::new()));
     let seen = observed.clone();
@@ -306,7 +315,7 @@ fn a_server_middleware_reads_the_peer() {
     let relay = InterimRelay::new();
     let mut context = ServerContext::new(Arc::new(peer), relay.sender());
     let response = block_on(PeerTagged(Echo).call(
-        Request::new(Method::GET, "/", BufferedBody::<Vec<u8>>::default()),
+        Request::new(Method::GET, "/", BufferedBody::default()),
         &mut context,
         &Cancellation::never(),
     ))

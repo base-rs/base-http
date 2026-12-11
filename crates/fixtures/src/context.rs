@@ -39,7 +39,7 @@ pub struct Hello;
 
 impl<'h> Handler<'h, ServerContext> for Hello {
     type Error = Infallible;
-    type Body<B: ReadableBody + 'h> = BufferedBody<&'static [u8]>;
+    type Body<B: ReadableBody + 'h> = BufferedBody;
 
     async fn call<B: ReadableBody + 'h>(
         &self,

@@ -2,7 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 #![doc = include_str!("../readme.md")]
-#![forbid(unsafe_code)]
+// Unsafe code is allowed only in the body frame's module, `body::frame`.
+#![deny(unsafe_code)]
 
 pub mod body;
 pub mod fields;

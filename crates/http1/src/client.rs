@@ -8,7 +8,7 @@ use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
     InterimHandler, InterimResponses, Method, Protocol, Request, RequestMetadata, Response,
     ResponseMetadata, Status, Version,
-    body::{BodyFrame, ReadableBody},
+    body::{Frame, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use std::io;
@@ -93,11 +93,13 @@ impl<W: WritableStream> RequestWriter<W> {
         Ok(())
     }
 
-    /// Directly encode and flush one frame. Taking the encoder before awaiting
-    /// makes a dropped, partially completed write permanently non-resumable.
-    pub async fn write_frame<D: AsRef<[u8]>>(
+    /// Directly encode and flush all of the frame's data, advancing it, and
+    /// finish the request when the frame is ended. Taking the encoder before
+    /// awaiting makes a dropped, partially completed write permanently
+    /// non-resumable.
+    pub async fn write(
         &mut self,
-        frame: BodyFrame<D>,
+        frame: &mut Frame<'_>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
         cancellation.check()?;
@@ -106,9 +108,8 @@ impl<W: WritableStream> RequestWriter<W> {
             .take()
             .ok_or(Error::Invalid("request output is not active"))?;
         let end = frame.is_end();
-        let flush = !matches!(&frame, BodyFrame::End) || body.end_requires_output();
-        body.write_frame(&mut self.output, frame, cancellation)
-            .await?;
+        let flush = !frame.is_empty() || (end && body.end_requires_output());
+        body.write(&mut self.output, frame, cancellation).await?;
         if flush {
             self.output.flush(cancellation).await?;
         }

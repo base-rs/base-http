@@ -3,8 +3,6 @@
 
 use std::fmt;
 
-use base_http::body::Chunk;
-
 use super::{MAX_CONTROL_PAYLOAD, ProtocolError};
 
 /// A close frame's status code.
@@ -148,12 +146,6 @@ impl AsRef<[u8]> for ClosePayload {
 impl AsMut<[u8]> for ClosePayload {
     fn as_mut(&mut self) -> &mut [u8] {
         &mut self.bytes[..usize::from(self.length)]
-    }
-}
-
-impl Chunk for ClosePayload {
-    fn into_vec(self) -> Vec<u8> {
-        self.as_ref().to_vec()
     }
 }
 

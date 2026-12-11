@@ -1,0 +1,5 @@
+{"case":"stream-chunk","size":16384,"units":157,"ns_per_unit":6404164.36,"gib_per_second":9.759}
+{"case":"stream-frame","size":16384,"units":250,"ns_per_unit":4009125.96,"gib_per_second":15.589}
+{"case":"stream-into","size":16384,"units":270,"ns_per_unit":3705761.22,"gib_per_second":16.866}
+{"case":"stream-shared-chunk","size":16384,"units":299,"ns_per_unit":3350682.93,"gib_per_second":18.653}
+{"case":"stream-shared-frame","size":16384,"units":289,"ns_per_unit":3464079.27,"gib_per_second":18.042}

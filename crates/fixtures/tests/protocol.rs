@@ -4,7 +4,7 @@
 //! Each protocol case fails, at the assertion it exists for, against an application which breaks that case.
 use base_http::{
     Method, Request, Response, ResponseMetadata, Status, Version,
-    body::{BodyReader, BufferedBody, ReadableBody},
+    body::{BodyReader, BufferedBody, Frame, ReadableBody},
 };
 use base_http_fixtures::{
     ServerFixture, body,
@@ -74,9 +74,9 @@ impl<'h> Handler<'h, ServerContext> for Sabotaged {
                     .call(route(request, "/"), context, cancellation)
                     .await;
             }
-            // Lose the first chunk of the stream.
+            // Lose the first read of the stream.
             (_, "/duplex") => {
-                let _ = request.body.read(cancellation).await;
+                let _ = request.body.read(&mut Frame::new(), cancellation).await;
                 return Ok(Response::new(Status::OK, Reply::Echo(request.body)));
             }
             // Echo with the request's length, so the response is not chunked.
@@ -211,7 +211,7 @@ fn a_misrouted_application_is_not_found() {
         .handler(Misrouted(App::new()))
         .timeout(Duration::from_millis(200))
         .run(async |context| {
-            let request = context.request(Method::GET, "/", BufferedBody::<Vec<u8>>::default());
+            let request = context.request(Method::GET, "/", BufferedBody::default());
             let response = context
                 .client()
                 .call(request, &Cancellation::never())
@@ -262,7 +262,10 @@ fn a_sequential_duplex_stream_stalls() {
                 while written.get() < SEQUENTIAL_BODY {
                     writer
                         .write(
-                            protocol::duplex_data(written.get(), protocol::DUPLEX_CHUNK),
+                            &mut Frame::from(protocol::duplex_data(
+                                written.get(),
+                                protocol::DUPLEX_CHUNK,
+                            )),
                             &Cancellation::never(),
                         )
                         .await

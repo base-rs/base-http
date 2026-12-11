@@ -7,7 +7,7 @@
 use crate::{Context, Latch, Scheduler, body};
 use base_http::{
     ClientContext, Fields, Method, Request, Response, ResponseMetadata, Status, Version,
-    body::{BodyError, BodyFrame, BodyReader, BufferedBody, ReadableBody},
+    body::{BodyError, BodyReader, BufferedBody, Frame, ReadableBody},
 };
 use base_http_server::{Handler, HandlerContext, ServerContext};
 use base_scheduler::Cancellation;
@@ -24,7 +24,6 @@ use std::{
 
 /// The size of the large download, as in `AProtocol`'s "huge body".
 pub const LARGE_BODY: u64 = 8 * 1024 * 1024;
-const LARGE_CHUNK: u64 = 64 * 1024;
 /// The size of each direction of the two-way stream in [`duplex_stream`], many times [`DUPLEX_WINDOW`].
 pub const DUPLEX_BODY: u64 = 16 * 1024 * 1024;
 /// The size of each chunk [`duplex_stream`] uploads.
@@ -76,7 +75,7 @@ impl App {
     }
 }
 
-fn text(status: Status, text: impl Into<Vec<u8>>) -> Response<BufferedBody<Vec<u8>>> {
+fn text(status: Status, text: impl Into<Vec<u8>>) -> Response<BufferedBody> {
     Response::new(status, BufferedBody::from(text.into()))
 }
 
@@ -212,7 +211,6 @@ impl Staged {
 }
 
 impl ReadableBody for Staged {
-    type Data = Vec<u8>;
     type Error = BodyError;
 
     fn may_have_trailers(&self) -> bool {
@@ -233,19 +231,30 @@ impl ReadableBody for Staged {
         self.steps.clear();
     }
 
-    async fn read(&mut self, cancellation: &Cancellation) -> Result<BodyFrame<Vec<u8>>, BodyError> {
+    async fn read(
+        &mut self,
+        frame: &mut Frame<'_>,
+        cancellation: &Cancellation,
+    ) -> Result<(), BodyError> {
         cancellation.check()?;
         loop {
             // Keep a wait queued until it completes, so a dropped read does not skip it.
             if let Some(Step::Wait(latch)) = self.steps.front() {
                 latch.wait(cancellation).await?;
             }
-            return Ok(match self.steps.pop_front() {
+            // A full frame can take nothing more in this read.
+            if frame.is_full() {
+                return Ok(());
+            }
+            match self.steps.pop_front() {
                 Some(Step::Wait(_)) => continue,
-                Some(Step::Data(data)) => BodyFrame::Data { data, end: false },
-                Some(Step::Trailers(fields)) => BodyFrame::Headers { fields, end: true },
-                None => BodyFrame::End,
-            });
+                // Empty data adds nothing, which a read must not return.
+                Some(Step::Data(data)) if data.is_empty() => continue,
+                Some(Step::Data(data)) => frame.give(data),
+                Some(Step::Trailers(fields)) => frame.end(Some(fields)),
+                None => frame.end(None),
+            }
+            return Ok(());
         }
     }
 }
@@ -254,7 +263,7 @@ impl ReadableBody for Staged {
 #[derive(Debug)]
 pub enum Reply<B> {
     /// A static body.
-    Buffered(BufferedBody<Vec<u8>>),
+    Buffered(BufferedBody),
     /// The request body, streamed back.
     Echo(B),
     /// The request body, streamed back without its length and reporting that it may have trailers, so an HTTP/1.1 response is chunked.
@@ -280,10 +289,25 @@ impl Zeroes {
             remaining: length,
         }
     }
+
+    // Fill the frame's spare room with zeroes, or mark the end.
+    fn read(&mut self, frame: &mut Frame<'_>) {
+        if self.remaining != 0 {
+            let spare = frame.spare_up_to(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+            let n = spare
+                .len()
+                .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+            spare[..n].fill(0);
+            frame.filled(n);
+            self.remaining -= n as u64;
+        }
+        if self.remaining == 0 {
+            frame.end(None);
+        }
+    }
 }
 
 impl<B: ReadableBody> ReadableBody for Reply<B> {
-    type Data = Vec<u8>;
     type Error = BodyError;
 
     fn is_ready(&self) -> bool {
@@ -333,26 +357,35 @@ impl<B: ReadableBody> ReadableBody for Reply<B> {
         }
     }
 
-    async fn read(&mut self, cancellation: &Cancellation) -> Result<BodyFrame<Vec<u8>>, BodyError> {
+    async fn read(
+        &mut self,
+        frame: &mut Frame<'_>,
+        cancellation: &Cancellation,
+    ) -> Result<(), BodyError> {
         match self {
-            Self::Buffered(body) => Ok(body.read(cancellation).await?),
-            Self::Echo(body) | Self::Stream(body) => Ok(body
-                .read(cancellation)
-                .await
-                .map_err(BodyError::new)?
-                .map_data(|data| data.as_ref().to_vec())),
-            Self::Staged(body) => body.read(cancellation).await,
+            Self::Buffered(body) => Ok(body.read(frame, cancellation).await?),
+            Self::Echo(body) | Self::Stream(body) => {
+                body.read(frame, cancellation).await.map_err(BodyError::new)
+            }
+            Self::Staged(body) => body.read(frame, cancellation).await,
             Self::Zeroes(body) => {
                 cancellation.check()?;
-                if body.remaining == 0 {
-                    return Ok(BodyFrame::End);
-                }
-                let length = body.remaining.min(LARGE_CHUNK);
-                body.remaining -= length;
-                Ok(BodyFrame::Data {
-                    data: vec![0; length as usize],
-                    end: body.remaining == 0,
-                })
+                body.read(frame);
+                Ok(())
+            }
+        }
+    }
+
+    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, BodyError> {
+        match self {
+            Self::Buffered(body) => body.try_read(frame).map_err(Into::into),
+            Self::Echo(body) | Self::Stream(body) => body.try_read(frame).map_err(BodyError::new),
+            Self::Staged(_) => Ok(false),
+            // A full frame takes nothing, which is no progress.
+            Self::Zeroes(_) if frame.is_full() => Ok(false),
+            Self::Zeroes(body) => {
+                body.read(frame);
+                Ok(true)
             }
         }
     }
@@ -367,7 +400,7 @@ pub async fn get<S: Scheduler, H: Borrow<App>>(context: &Context<'_, S, H>) {
     let mut response = context
         .client()
         .call(
-            context.request(Method::GET, "/", BufferedBody::<Vec<u8>>::default()),
+            context.request(Method::GET, "/", BufferedBody::default()),
             &never(),
         )
         .await
@@ -388,7 +421,7 @@ pub async fn head<S: Scheduler, H: Borrow<App>>(context: &Context<'_, S, H>) {
     let mut response = context
         .client()
         .call(
-            context.request(Method::HEAD, "/", BufferedBody::<Vec<u8>>::default()),
+            context.request(Method::HEAD, "/", BufferedBody::default()),
             &never(),
         )
         .await
@@ -497,7 +530,10 @@ async fn duplex<S: Scheduler, H: Borrow<App>>(
                 echoed.await;
             }
             writer
-                .write(duplex_data(offset, DUPLEX_CHUNK), &never())
+                .write(
+                    &mut Frame::from(duplex_data(offset, DUPLEX_CHUNK)),
+                    &never(),
+                )
                 .await
                 .expect("write the request body");
             offset += DUPLEX_CHUNK as u64;
@@ -513,10 +549,14 @@ async fn duplex<S: Scheduler, H: Borrow<App>>(
         assert_eq!(response.status, Status::OK);
         framing(response.body.may_have_trailers(), response.body.length());
         let mut echoed = Vec::new();
+        let mut frame = Frame::new();
         let read = loop {
-            match response.body.read(&never()).await {
-                Ok(frame) => {
-                    let frame = frame.map_data(|data| echoed.extend_from_slice(&data));
+            match response.body.read(&mut frame, &never()).await {
+                Ok(()) => {
+                    while !frame.is_empty() {
+                        echoed.extend_from_slice(frame.data());
+                        frame.advance(frame.data().len());
+                    }
                     received.set(echoed.len() as u64);
                     progress.notify(usize::MAX);
                     if frame.is_end() {
@@ -567,7 +607,7 @@ pub async fn interim_response<S: Scheduler, H: Borrow<App>>(context: &Context<'_
     // The client implements the shared request interface for a client context.
     let mut response = Handler::call(
         context.client(),
-        context.request(Method::GET, "/interim", BufferedBody::<Vec<u8>>::default()),
+        context.request(Method::GET, "/interim", BufferedBody::default()),
         &mut client_context,
         &never(),
     )
@@ -591,7 +631,7 @@ pub async fn large_body<S: Scheduler, H: Borrow<App>>(context: &Context<'_, S, H
     let mut response = context
         .client()
         .call(
-            context.request(Method::GET, "/large", BufferedBody::<Vec<u8>>::default()),
+            context.request(Method::GET, "/large", BufferedBody::default()),
             &never(),
         )
         .await
@@ -608,7 +648,7 @@ pub async fn broken_server<S: Scheduler, H: Borrow<App>>(context: &Context<'_, S
     let mut response = context
         .client()
         .call(
-            context.request(Method::GET, "/broken", BufferedBody::<Vec<u8>>::default()),
+            context.request(Method::GET, "/broken", BufferedBody::default()),
             &never(),
         )
         .await
@@ -629,11 +669,7 @@ pub async fn incorrect_length<S: Scheduler, H: Borrow<App>>(context: &Context<'_
     let mut response = context
         .client()
         .call(
-            context.request(
-                Method::GET,
-                "/incorrect-length",
-                BufferedBody::<Vec<u8>>::default(),
-            ),
+            context.request(Method::GET, "/incorrect-length", BufferedBody::default()),
             &never(),
         )
         .await
@@ -671,7 +707,7 @@ pub async fn request_trailer<S: Scheduler, H: Borrow<App>>(context: &Context<'_,
     request.fields.add("trailer", "etag").expect("valid field");
     let produce = async {
         writer
-            .write(b"Hello".to_vec(), &never())
+            .write_all(b"Hello", &never())
             .await
             .expect("write the request body");
         app.request_received()
@@ -680,14 +716,10 @@ pub async fn request_trailer<S: Scheduler, H: Borrow<App>>(context: &Context<'_,
             .expect("wait for the request");
         let mut trailers = Fields::new();
         trailers.add("etag", "abcd").expect("valid field");
+        let mut end = Frame::new();
+        end.end(Some(trailers));
         writer
-            .write_frame(
-                BodyFrame::Headers {
-                    fields: trailers,
-                    end: true,
-                },
-                &never(),
-            )
+            .write(&mut end, &never())
             .await
             .expect("write the request trailer");
     };
@@ -712,11 +744,7 @@ pub async fn response_trailer<S: Scheduler, H: Borrow<App>>(context: &Context<'_
     let mut response = context
         .client()
         .call(
-            context.request(
-                Method::GET,
-                "/response-trailer",
-                BufferedBody::<Vec<u8>>::default(),
-            ),
+            context.request(Method::GET, "/response-trailer", BufferedBody::default()),
             &never(),
         )
         .await
@@ -725,9 +753,14 @@ pub async fn response_trailer<S: Scheduler, H: Borrow<App>>(context: &Context<'_
     assert_eq!(response.status, Status::OK);
     assert!(response.fields.contains("trailer"));
     assert!(!response.fields.contains("etag"));
-    let frame = response.body.read(&never()).await.expect("read data");
+    let mut frame = Frame::new();
+    response
+        .body
+        .read(&mut frame, &never())
+        .await
+        .expect("read data");
     assert!(
-        matches!(&frame, BodyFrame::Data { data, end: false } if data == b"response trailer"),
+        frame.data() == b"response trailer" && !frame.is_end(),
         "unexpected frame: {frame:?}"
     );
     app.release_response();

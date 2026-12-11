@@ -2,6 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 mod client;
+mod frames;
 mod input;
 mod output;
 mod support;
@@ -9,7 +10,7 @@ mod support;
 use base_http::{
     Fields, HttpHeaders, InterimHandler, InterimResponses, Method, Request, RequestMetadata,
     Response, ResponseMetadata, Status, Version,
-    body::{BodyFrame, BodyReader, BufferedBody, ReadableBody},
+    body::{BodyReader, BufferedBody, Frame, ReadableBody},
 };
 use base_http1::{Error, Exchange, RequestReader, RequestWriter, ResponseReader, ResponseWriter};
 use base_scheduler::{
@@ -24,27 +25,35 @@ use std::{
 };
 
 // Explicit collection belongs to the caller; production message reads return
-// owned frames without mutating the initial fields.
+// owned trailers without mutating the initial fields. A read's data is returned
+// even when it also ends the body, after which a read only ends it again.
 async fn read_data<B: ReadableBody<Error = Error>>(
     body: &mut B,
     fields: &mut HttpHeaders,
     cancellation: &Cancellation,
-) -> Result<Option<B::Data>, Error> {
-    loop {
-        match body.read(cancellation).await? {
-            BodyFrame::Data { data, .. } => return Ok(Some(data)),
-            BodyFrame::Headers {
-                fields: trailers,
-                end,
-            } => {
-                fields.append_trailers(trailers)?;
-                if end {
-                    return Ok(None);
-                }
-            }
-            BodyFrame::End => return Ok(None),
-        }
+) -> Result<Option<Vec<u8>>, Error> {
+    let mut frame = Frame::new();
+    body.read(&mut frame, cancellation).await?;
+    let data = frame.data_mut().to_vec();
+    if let Some(trailers) = frame.take_trailers() {
+        fields.append_trailers(trailers)?;
     }
+    if data.is_empty() {
+        assert!(frame.is_end(), "a read adds data or ends the body");
+        return Ok(None);
+    }
+    Ok(Some(data))
+}
+
+// Read once, expecting the read to end the body with trailers and no data.
+async fn read_trailers<B: ReadableBody<Error = Error>>(
+    body: &mut B,
+    cancellation: &Cancellation,
+) -> Fields {
+    let mut frame = Frame::new();
+    body.read(&mut frame, cancellation).await.unwrap();
+    assert!(frame.is_empty() && frame.is_end(), "expected trailers");
+    frame.take_trailers().expect("expected trailers")
 }
 
 struct Input {
@@ -359,12 +368,11 @@ fn every_successful_connect_uses_raw_framing_including_204_and_205() {
 
 struct PendingBody(Arc<std::sync::atomic::AtomicBool>);
 impl ReadableBody for PendingBody {
-    type Data = Vec<u8>;
     type Error = std::convert::Infallible;
     fn close(&mut self, _: Option<Self::Error>) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }
-    async fn read(&mut self, _: &Cancellation) -> Result<BodyFrame<Vec<u8>>, Self::Error> {
+    async fn read(&mut self, _: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
         std::future::pending().await
     }
 }
@@ -423,12 +431,11 @@ fn every_short_write_is_retried_in_order() {
 fn generated_framing_does_not_mutate_the_semantic_head_or_truncate_large_lengths() {
     struct Representation;
     impl ReadableBody for Representation {
-        type Data = Vec<u8>;
         type Error = base_scheduler::Cancelled;
         fn length(&self) -> Option<u64> {
             Some(u64::MAX)
         }
-        async fn read(&mut self, _: &Cancellation) -> Result<BodyFrame<Vec<u8>>, Self::Error> {
+        async fn read(&mut self, _: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
             panic!("HEAD and 304 must not read representation data")
         }
         fn close(&mut self, _: Option<Self::Error>) {}
@@ -492,13 +499,16 @@ fn known_length_body_trailers_select_chunked_framing_and_stay_out_of_metadata() 
 
 struct Unknown(BufferedBody);
 impl ReadableBody for Unknown {
-    type Data = Vec<u8>;
     type Error = base_scheduler::Cancelled;
     fn close(&mut self, error: Option<Self::Error>) {
         self.0.close(error)
     }
-    async fn read(&mut self, cancel: &Cancellation) -> Result<BodyFrame<Vec<u8>>, Self::Error> {
-        self.0.read(cancel).await
+    async fn read(
+        &mut self,
+        frame: &mut Frame<'_>,
+        cancel: &Cancellation,
+    ) -> Result<(), Self::Error> {
+        self.0.read(frame, cancel).await
     }
 }
 
@@ -553,7 +563,7 @@ fn zero_write_progress_is_an_error() {
 fn abandoning_started_output_prevents_further_responses() {
     block_on(async {
         let (mut output, _) = output(2);
-        let (body, _writer) = BodyReader::<Vec<u8>>::bounded(16, 1);
+        let (body, _writer) = BodyReader::bounded(16, 1);
         let mut response = Response::new(Status::OK, body);
         let exchange = exchange();
         let never = Cancellation::never();
@@ -1392,19 +1402,18 @@ struct ReadyButSuspendingBody {
     completed_waits: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl ReadableBody for ReadyButSuspendingBody {
-    type Data = &'static [u8];
     type Error = std::convert::Infallible;
     fn is_ready(&self) -> bool {
         true
     }
     fn close(&mut self, _: Option<Self::Error>) {}
-    async fn read(&mut self, _: &Cancellation) -> Result<BodyFrame<Self::Data>, Self::Error> {
+    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
         self.reads += 1;
         match self.reads {
-            1 => Ok(BodyFrame::Data {
-                data: b"one",
-                end: false,
-            }),
+            1 => {
+                frame.extend(b"one");
+                Ok(())
+            }
             2 => {
                 struct Guard(Arc<std::sync::atomic::AtomicUsize>);
                 impl Drop for Guard {
@@ -1421,12 +1430,13 @@ impl ReadableBody for ReadyButSuspendingBody {
                     }
                 })
                 .await;
-                Ok(BodyFrame::Data {
-                    data: b"two",
-                    end: false,
-                })
+                frame.extend(b"two");
+                Ok(())
             }
-            _ => Ok(BodyFrame::End),
+            _ => {
+                frame.end(None);
+                Ok(())
+            }
         }
     }
 }
@@ -1592,7 +1602,6 @@ struct ManyReadyChunks {
     closed: bool,
 }
 impl ReadableBody for ManyReadyChunks {
-    type Data = &'static [u8];
     type Error = std::convert::Infallible;
     fn is_ready(&self) -> bool {
         true
@@ -1600,16 +1609,14 @@ impl ReadableBody for ManyReadyChunks {
     fn close(&mut self, _: Option<Self::Error>) {
         self.closed = true;
     }
-    async fn read(&mut self, _: &Cancellation) -> Result<BodyFrame<Self::Data>, Self::Error> {
+    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
         if self.remaining == 0 {
             std::future::pending().await
         } else {
             self.remaining -= 1;
-            Ok(BodyFrame::Data {
-                data: b"x",
-                end: false,
-            })
+            frame.extend(b"x");
         }
+        Ok(())
     }
 }
 
@@ -1874,23 +1881,22 @@ fn request_trailer_frames_remain_owned_across_close_drop_and_reuse() {
                 let mut input = reader(b"POST /one HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nx-tail: first\r\nx-tail: repeated\r\n\r\nPOST /two HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nxPOST /three HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nx-tail: third\r\n\r\nGET /four HTTP/1.1\r\nHost: x\r\n\r\n", step);
                 let (mut request, _) = input.read_request(&cancellation).await.unwrap().unwrap();
                 let mut request_headers = HttpHeaders::new(request.fields.clone());
-                let BodyFrame::Headers {
-                    fields: trailers,
-                    end: true,
-                } = request.body.read(&cancellation).await.unwrap()
-                else {
-                    panic!("expected owned trailers")
-                };
+                let mut frame = Frame::new();
+                request.body.read(&mut frame, &cancellation).await.unwrap();
+                assert!(
+                    frame.is_empty() && frame.is_end(),
+                    "expected owned trailers"
+                );
+                let trailers = frame.take_trailers().expect("expected owned trailers");
                 assert!(!request_headers.has_trailers());
                 if disposition == 1 || disposition == 2 {
                     if disposition == 2 {
                         request.body.close(None);
                     }
                     request_headers.append_trailers(trailers).unwrap();
-                    assert!(matches!(
-                        request.body.read(&cancellation).await.unwrap(),
-                        BodyFrame::End
-                    ));
+                    let mut frame = Frame::new();
+                    request.body.read(&mut frame, &cancellation).await.unwrap();
+                    assert!(frame.is_empty() && frame.is_end());
                     let values: Vec<_> = request_headers
                         .trailers()
                         .iter()
@@ -1965,23 +1971,22 @@ fn response_trailer_frames_remain_owned_across_interims_and_reuse() {
                     .await
                     .unwrap();
                 let mut response_headers = HttpHeaders::new(response.fields.clone());
-                let BodyFrame::Headers {
-                    fields: trailers,
-                    end: true,
-                } = response.body.read(&cancellation).await.unwrap()
-                else {
-                    panic!("expected owned trailers")
-                };
+                let mut frame = Frame::new();
+                response.body.read(&mut frame, &cancellation).await.unwrap();
+                assert!(
+                    frame.is_empty() && frame.is_end(),
+                    "expected owned trailers"
+                );
+                let trailers = frame.take_trailers().expect("expected owned trailers");
                 assert!(!response_headers.has_trailers());
                 if disposition == 1 || disposition == 2 {
                     if disposition == 2 {
                         response.body.close(None);
                     }
                     response_headers.append_trailers(trailers).unwrap();
-                    assert!(matches!(
-                        response.body.read(&cancellation).await.unwrap(),
-                        BodyFrame::End
-                    ));
+                    let mut frame = Frame::new();
+                    response.body.read(&mut frame, &cancellation).await.unwrap();
+                    assert!(frame.is_empty() && frame.is_end());
                     let values: Vec<_> = response_headers
                         .trailers()
                         .iter()
@@ -2057,17 +2062,23 @@ fn completed_body_read_future_is_dropped_before_output_writes_its_chunk() {
         sync::atomic::{AtomicBool, Ordering},
         task::{Context, Poll},
     };
-    struct Reading {
-        result: Option<BodyFrame<Vec<u8>>>,
+    // Gives the body's data, unless it was delivered, and ends the body.
+    struct Reading<'a, 'b> {
+        frame: &'a mut Frame<'b>,
+        delivered: bool,
         released: Arc<AtomicBool>,
     }
-    impl Future for Reading {
-        type Output = Result<BodyFrame<Vec<u8>>, std::convert::Infallible>;
+    impl Future for Reading<'_, '_> {
+        type Output = Result<(), std::convert::Infallible>;
         fn poll(mut self: std::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
-            Poll::Ready(Ok(self.result.take().unwrap()))
+            if !self.delivered {
+                self.frame.give(vec![b'a'; 32768]);
+            }
+            self.frame.end(None);
+            Poll::Ready(Ok(()))
         }
     }
-    impl Drop for Reading {
+    impl Drop for Reading<'_, '_> {
         fn drop(&mut self) {
             self.released.store(true, Ordering::Release);
         }
@@ -2077,7 +2088,6 @@ fn completed_body_read_future_is_dropped_before_output_writes_its_chunk() {
         released: Arc<AtomicBool>,
     }
     impl ReadableBody for Body {
-        type Data = Vec<u8>;
         type Error = std::convert::Infallible;
         fn is_ready(&self) -> bool {
             true
@@ -2096,19 +2106,13 @@ fn completed_body_read_future_is_dropped_before_output_writes_its_chunk() {
         }
         fn read(
             &mut self,
+            frame: &mut Frame<'_>,
             _: &Cancellation,
-        ) -> impl Future<Output = Result<BodyFrame<Vec<u8>>, Self::Error>> + Send {
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send {
             self.released.store(false, Ordering::Release);
-            let result = if std::mem::replace(&mut self.delivered, true) {
-                BodyFrame::End
-            } else {
-                BodyFrame::Data {
-                    data: vec![b'a'; 32768],
-                    end: true,
-                }
-            };
             Reading {
-                result: Some(result),
+                frame,
+                delivered: std::mem::replace(&mut self.delivered, true),
                 released: self.released.clone(),
             }
         }
@@ -2150,13 +2154,13 @@ fn empty_request_trailers_publish_the_boundary_only_once() {
                 let mut input = reader(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n", step);
                 let (mut request, _) = input.read_request(&cancellation).await.unwrap().unwrap();
                 let mut request_headers = HttpHeaders::new(request.fields.clone());
-                let BodyFrame::Headers {
-                    fields: trailers,
-                    end: true,
-                } = request.body.read(&cancellation).await.unwrap()
-                else {
-                    panic!("expected owned trailers")
-                };
+                let mut frame = Frame::new();
+                request.body.read(&mut frame, &cancellation).await.unwrap();
+                assert!(
+                    frame.is_empty() && frame.is_end(),
+                    "expected owned trailers"
+                );
+                let trailers = frame.take_trailers().expect("expected owned trailers");
                 assert!(!request_headers.has_trailers());
                 if close {
                     request.body.close(None);
@@ -2165,10 +2169,9 @@ fn empty_request_trailers_publish_the_boundary_only_once() {
                 assert!(request_headers.has_trailers());
                 assert!(request_headers.trailers().is_empty());
                 request_headers.clear();
-                assert!(matches!(
-                    request.body.read(&cancellation).await.unwrap(),
-                    BodyFrame::End
-                ));
+                let mut frame = Frame::new();
+                request.body.read(&mut frame, &cancellation).await.unwrap();
+                assert!(frame.is_empty() && frame.is_end());
                 assert!(!request_headers.has_trailers());
                 drop(request);
                 let (mut request, _) = input.read_request(&cancellation).await.unwrap().unwrap();
@@ -2198,13 +2201,13 @@ fn empty_response_trailers_publish_the_boundary_only_once() {
                     .await
                     .unwrap();
                 let mut response_headers = HttpHeaders::new(response.fields.clone());
-                let BodyFrame::Headers {
-                    fields: trailers,
-                    end: true,
-                } = response.body.read(&cancellation).await.unwrap()
-                else {
-                    panic!("expected owned trailers")
-                };
+                let mut frame = Frame::new();
+                response.body.read(&mut frame, &cancellation).await.unwrap();
+                assert!(
+                    frame.is_empty() && frame.is_end(),
+                    "expected owned trailers"
+                );
+                let trailers = frame.take_trailers().expect("expected owned trailers");
                 assert!(!response_headers.has_trailers());
                 if close {
                     response.body.close(None);
@@ -2213,10 +2216,9 @@ fn empty_response_trailers_publish_the_boundary_only_once() {
                 assert!(response_headers.has_trailers());
                 assert!(response_headers.trailers().is_empty());
                 response_headers.clear();
-                assert!(matches!(
-                    response.body.read(&cancellation).await.unwrap(),
-                    BodyFrame::End
-                ));
+                let mut frame = Frame::new();
+                response.body.read(&mut frame, &cancellation).await.unwrap();
+                assert!(frame.is_empty() && frame.is_end());
                 assert!(!response_headers.has_trailers());
                 drop(response);
                 let mut response = input
@@ -2236,19 +2238,41 @@ fn empty_response_trailers_publish_the_boundary_only_once() {
     }
 }
 
+// What one read of `Frames` adds: data, then, when the read ends the body, its
+// trailers.
+struct Piece {
+    data: Vec<u8>,
+    end: Option<Option<Fields>>,
+}
+
+impl Piece {
+    fn data(data: &[u8]) -> Self {
+        Self {
+            data: data.to_vec(),
+            end: None,
+        }
+    }
+
+    fn last(data: &[u8], trailers: Option<Fields>) -> Self {
+        Self {
+            data: data.to_vec(),
+            end: Some(trailers),
+        }
+    }
+}
+
 // Panics on an extra read: end flags must be consumed by the protocol writer.
 struct Frames {
-    frames: std::collections::VecDeque<BodyFrame<Vec<u8>>>,
+    pieces: std::collections::VecDeque<Piece>,
     length: Option<u64>,
     reads: usize,
 }
 impl ReadableBody for Frames {
     fn may_have_trailers(&self) -> bool {
-        self.frames
+        self.pieces
             .iter()
-            .any(|frame| matches!(frame, BodyFrame::Headers { .. }))
+            .any(|piece| matches!(piece.end, Some(Some(_))))
     }
-    type Data = Vec<u8>;
     type Error = std::convert::Infallible;
     fn is_ready(&self) -> bool {
         true
@@ -2257,9 +2281,16 @@ impl ReadableBody for Frames {
         self.length
     }
     fn close(&mut self, _: Option<Self::Error>) {}
-    async fn read(&mut self, _: &Cancellation) -> Result<BodyFrame<Vec<u8>>, Self::Error> {
+    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
         self.reads += 1;
-        Ok(self.frames.pop_front().expect("read after final frame"))
+        let piece = self.pieces.pop_front().expect("read after final frame");
+        if !piece.data.is_empty() {
+            frame.give(piece.data);
+        }
+        if let Some(trailers) = piece.end {
+            frame.end(trailers);
+        }
+        Ok(())
     }
 }
 
@@ -2271,11 +2302,7 @@ fn final_data_frames_finish_fixed_and_chunked_output_without_an_extra_read() {
             let mut response = Response::new(
                 Status::OK,
                 Frames {
-                    frames: [BodyFrame::Data {
-                        data: b"hello".to_vec(),
-                        end: true,
-                    }]
-                    .into(),
+                    pieces: [Piece::last(b"hello", None)].into(),
                     length,
                     reads: 0,
                 },
@@ -2299,11 +2326,7 @@ fn final_data_frames_finish_fixed_and_chunked_output_without_an_extra_read() {
         let mut response = Response::new(
             Status::OK,
             Frames {
-                frames: [BodyFrame::Data {
-                    data: b"short".to_vec(),
-                    end: true,
-                }]
-                .into(),
+                pieces: [Piece::last(b"short", None)].into(),
                 length: Some(6),
                 reads: 0,
             },
@@ -2317,31 +2340,23 @@ fn final_data_frames_finish_fixed_and_chunked_output_without_an_extra_read() {
     });
 }
 
+// Trailers end the body, either with its last data or in a read of their own.
 #[test]
-fn output_serializes_owned_header_frames_with_immediate_or_separate_completion() {
+fn output_serializes_owned_trailers_with_the_last_data_or_after_it() {
     block_on(async {
-        for end in [false, true] {
+        for separate in [false, true] {
             let (mut output, bytes) = output(1);
             let fields =
                 Fields::try_from_pairs([("x-result", "yes"), ("x-result", "again")]).unwrap();
-            let mut frames = std::collections::VecDeque::from([
-                BodyFrame::Data {
-                    data: Vec::new(),
-                    end: false,
-                },
-                BodyFrame::Data {
-                    data: b"data".to_vec(),
-                    end: false,
-                },
-                BodyFrame::Headers { fields, end },
-            ]);
-            if !end {
-                frames.push_back(BodyFrame::End);
-            }
+            let pieces = if separate {
+                vec![Piece::data(b"data"), Piece::last(b"", Some(fields))]
+            } else {
+                vec![Piece::last(b"data", Some(fields))]
+            };
             let mut response = Response::new(
                 Status::OK,
                 Frames {
-                    frames,
+                    pieces: pieces.into(),
                     length: None,
                     reads: 0,
                 },
@@ -2351,7 +2366,7 @@ fn output_serializes_owned_header_frames_with_immediate_or_separate_completion()
                 .write_response(&exchange(), &mut response, &Cancellation::never())
                 .await
                 .unwrap();
-            assert_eq!(response.body.reads, if end { 3 } else { 4 });
+            assert_eq!(response.body.reads, if separate { 2 } else { 1 });
             assert!(response.fields.is_empty());
             assert!(!response.fields.contains("x-result"));
             assert!(
@@ -2365,48 +2380,14 @@ fn output_serializes_owned_header_frames_with_immediate_or_separate_completion()
 }
 
 #[test]
-fn invalid_frame_order_and_forbidden_trailers_poison_output() {
+fn forbidden_trailers_poison_output() {
     block_on(async {
-        for extra in [
-            BodyFrame::Data {
-                data: vec![1],
-                end: true,
-            },
-            BodyFrame::Headers {
-                fields: Fields::new(),
-                end: true,
-            },
-        ] {
-            let (mut output, _) = output(usize::MAX);
-            let mut response = Response::new(
-                Status::OK,
-                Frames {
-                    frames: [
-                        BodyFrame::Headers {
-                            fields: Fields::new(),
-                            end: false,
-                        },
-                        extra,
-                    ]
-                    .into(),
-                    length: None,
-                    reads: 0,
-                },
-            );
-            assert!(matches!(
-                output
-                    .write_response(&exchange(), &mut response, &Cancellation::never())
-                    .await,
-                Err(Error::Invalid(_))
-            ));
-            assert!(!output.is_usable());
-        }
         let (mut output, _) = output(usize::MAX);
         let fields = Fields::try_from_pairs([("Content-Length", "1")]).unwrap();
         let mut response = Response::new(
             Status::OK,
             Frames {
-                frames: [BodyFrame::Headers { fields, end: true }].into(),
+                pieces: [Piece::last(b"", Some(fields))].into(),
                 length: None,
                 reads: 0,
             },
@@ -2429,13 +2410,12 @@ fn incoming_final_frames_leave_the_next_request_unread_and_the_head_untouched() 
             let mut input = reader(b"POST /fixed HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nonePOST /chunked HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\nx-tail: owned\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n", step);
             let (mut request, exchange) = input.read_request(&cancel).await.unwrap().unwrap();
             let mut data = Vec::new();
+            let mut frame = Frame::new();
             loop {
-                let frame = request.read(&cancel).await.unwrap();
+                request.read(&mut frame, &cancel).await.unwrap();
+                data.extend_from_slice(frame.data_mut());
                 let end = frame.is_end();
-                let BodyFrame::Data { data: chunk, .. } = frame else {
-                    panic!("fixed body must end with data")
-                };
-                data.extend(chunk);
+                frame.reset();
                 if end {
                     break;
                 }
@@ -2445,15 +2425,14 @@ fn incoming_final_frames_leave_the_next_request_unread_and_the_head_untouched() 
             drop(request);
             let (mut request, _) = input.read_request(&cancel).await.unwrap().unwrap();
             let mut data = Vec::new();
+            let mut frame = Frame::new();
             let trailers = loop {
-                match request.read(&cancel).await.unwrap() {
-                    BodyFrame::Data {
-                        data: chunk,
-                        end: false,
-                    } => data.extend(chunk),
-                    BodyFrame::Headers { fields, end: true } => break fields,
-                    _ => panic!("expected final headers"),
+                request.read(&mut frame, &cancel).await.unwrap();
+                data.extend_from_slice(frame.data_mut());
+                if frame.is_end() {
+                    break frame.take_trailers().expect("expected final trailers");
                 }
+                frame.reset();
             };
             assert_eq!(data, b"two");
             assert!(!request.fields.contains("x-tail"));
@@ -2467,16 +2446,16 @@ fn incoming_final_frames_leave_the_next_request_unread_and_the_head_untouched() 
 
 fn trailing_body(chunks: impl IntoIterator<Item = Vec<u8>>, fields: Fields) -> Frames {
     let mut length = 0;
-    let mut frames: std::collections::VecDeque<_> = chunks
+    let mut pieces: std::collections::VecDeque<_> = chunks
         .into_iter()
         .map(|data| {
             length += data.len() as u64;
-            BodyFrame::Data { data, end: false }
+            Piece::data(&data)
         })
         .collect();
-    frames.push_back(BodyFrame::Headers { fields, end: true });
+    pieces.push_back(Piece::last(b"", Some(fields)));
     Frames {
-        frames,
+        pieces,
         length: Some(length),
         reads: 0,
     }
@@ -2570,7 +2549,9 @@ fn response_controls_are_extracted_and_bodyless_lengths_are_retained() {
             assert_eq!(response.body.length(), Some(length));
             assert_eq!(response.protocol, protocol);
             assert_eq!(response.fields.pairs().iter().map(|field| field.name()).collect::<Vec<_>>(), ["X-Keep"]);
-            assert!(matches!(response.read(&Cancellation::never()).await.unwrap(), BodyFrame::End));
+            let mut frame = Frame::new();
+            response.read(&mut frame, &Cancellation::never()).await.unwrap();
+            assert!(frame.is_end() && frame.is_empty());
         }
         let mut input = response_reader(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n", 1);
         let mut request = RequestMetadata::new(Method::GET);
@@ -2711,11 +2692,7 @@ fn connection_nominations_filter_both_field_sections_without_leaking_to_the_next
             let mut input = reader(b"POST /one HTTP/1.1\r\nHost: example\r\nConnection: x-hop, ,\r\nTE: trailers\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Hop: hidden\r\nX-Keep: kept\r\n\r\nPOST /two HTTP/1.1\r\nHost: example\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Hop: visible\r\n\r\n", step);
             let (mut request, _) = input.read_request(&cancellation).await.unwrap().unwrap();
             assert!(request.fields.is_empty());
-            let BodyFrame::Headers { fields, end: true } =
-                request.read(&cancellation).await.unwrap()
-            else {
-                panic!("expected trailers")
-            };
+            let fields = read_trailers(&mut request.body, &cancellation).await;
             assert_eq!(
                 fields
                     .pairs()
@@ -2726,11 +2703,7 @@ fn connection_nominations_filter_both_field_sections_without_leaking_to_the_next
             );
             drop(request);
             let (mut request, _) = input.read_request(&cancellation).await.unwrap().unwrap();
-            let BodyFrame::Headers { fields, end: true } =
-                request.read(&cancellation).await.unwrap()
-            else {
-                panic!("expected trailers")
-            };
+            let fields = read_trailers(&mut request.body, &cancellation).await;
             assert_eq!(fields.values("x-hop").next(), Some(b"visible".as_slice()));
             drop(request);
             assert!(input.is_reusable());
@@ -2742,11 +2715,7 @@ fn connection_nominations_filter_both_field_sections_without_leaking_to_the_next
                 .await
                 .unwrap();
             assert!(response.fields.is_empty());
-            let BodyFrame::Headers { fields, end: true } =
-                response.read(&cancellation).await.unwrap()
-            else {
-                panic!("expected trailers")
-            };
+            let fields = read_trailers(&mut response.body, &cancellation).await;
             assert_eq!(
                 fields
                     .pairs()
@@ -2760,11 +2729,7 @@ fn connection_nominations_filter_both_field_sections_without_leaking_to_the_next
                 .read_response(&metadata, &mut observer(), &cancellation)
                 .await
                 .unwrap();
-            let BodyFrame::Headers { fields, end: true } =
-                response.read(&cancellation).await.unwrap()
-            else {
-                panic!("expected trailers")
-            };
+            let fields = read_trailers(&mut response.body, &cancellation).await;
             assert_eq!(fields.values("x-hop").next(), Some(b"visible".as_slice()));
             drop(response);
             assert!(input.is_reusable());
@@ -2772,10 +2737,17 @@ fn connection_nominations_filter_both_field_sections_without_leaking_to_the_next
     });
 }
 
+// An ended frame holding `data`, as a producer writes a body's last data.
+fn ended(data: &[u8], trailers: Option<Fields>) -> Frame<'static> {
+    let mut frame = Frame::from(data.to_vec());
+    frame.end(trailers);
+    frame
+}
+
 #[test]
 fn imperative_request_output_handles_short_writes_and_both_terminal_frame_shapes() {
     for step in 1..20 {
-        for terminal_headers in [false, true] {
+        for terminal_trailers in [false, true] {
             block_on(async {
                 let cancel = Cancellation::never();
                 let (mut output, bytes) = client_output(step);
@@ -2789,26 +2761,14 @@ fn imperative_request_output_handles_short_writes_and_both_terminal_frame_shapes
                         .unwrap()
                         .ends_with(b"Transfer-Encoding: chunked\r\n\r\n")
                 );
-                output
-                    .write_frame(
-                        BodyFrame::Data {
-                            data: b"ab",
-                            end: false,
-                        },
-                        &cancel,
-                    )
-                    .await
-                    .unwrap();
+                let mut frame = Frame::from(b"ab".to_vec());
+                output.write(&mut frame, &cancel).await.unwrap();
+                assert!(frame.is_empty());
                 assert!(bytes.lock().unwrap().ends_with(b"2\r\nab\r\n"));
-                if terminal_headers {
+                if terminal_trailers {
+                    let fields = Fields::try_from_pairs([("x-tail", "done")]).unwrap();
                     output
-                        .write_frame(
-                            BodyFrame::<&[u8]>::Headers {
-                                fields: Fields::try_from_pairs([("x-tail", "done")]).unwrap(),
-                                end: true,
-                            },
-                            &cancel,
-                        )
+                        .write(&mut ended(b"", Some(fields)), &cancel)
                         .await
                         .unwrap();
                     assert!(
@@ -2818,29 +2778,16 @@ fn imperative_request_output_handles_short_writes_and_both_terminal_frame_shapes
                             .ends_with(b"0\r\nx-tail: done\r\n\r\n")
                     );
                 } else {
-                    output
-                        .write_frame(
-                            BodyFrame::Data {
-                                data: b"c",
-                                end: true,
-                            },
-                            &cancel,
-                        )
-                        .await
-                        .unwrap();
+                    let mut frame = ended(b"c", None);
+                    output.write(&mut frame, &cancel).await.unwrap();
+                    assert!(frame.is_empty());
                     assert!(bytes.lock().unwrap().ends_with(b"1\r\nc\r\n0\r\n\r\n"));
                 }
                 assert!(output.is_reusable());
                 metadata.content_length = Some(3);
                 output.begin_request(&metadata, &cancel).await.unwrap();
                 output
-                    .write_frame(
-                        BodyFrame::Data {
-                            data: b"xyz",
-                            end: true,
-                        },
-                        &cancel,
-                    )
+                    .write(&mut ended(b"xyz", None), &cancel)
                     .await
                     .unwrap();
                 assert!(output.is_reusable());
@@ -2856,54 +2803,34 @@ fn imperative_request_output_handles_short_writes_and_both_terminal_frame_shapes
 }
 
 #[test]
-fn imperative_request_output_rejects_invalid_trailer_order_and_fields() {
+fn imperative_request_output_rejects_forbidden_trailers_and_writes_after_the_end() {
     block_on(async {
-        for invalid in [false, true] {
-            let cancel = Cancellation::never();
-            let (mut output, _) = client_output(2);
-            let mut metadata = RequestMetadata::new(Method::POST);
-            metadata.authority = Some("example".into());
-            output.begin_request(&metadata, &cancel).await.unwrap();
-            if invalid {
-                assert!(
-                    output
-                        .write_frame(
-                            BodyFrame::<Vec<u8>>::Headers {
-                                fields: Fields::try_from_pairs([("Content-Length", "0")]).unwrap(),
-                                end: true,
-                            },
-                            &cancel
-                        )
-                        .await
-                        .is_err()
-                );
-            } else {
-                output
-                    .write_frame(
-                        BodyFrame::<Vec<u8>>::Headers {
-                            fields: Fields::new(),
-                            end: false,
-                        },
-                        &cancel,
-                    )
-                    .await
-                    .unwrap();
-                assert!(
-                    output
-                        .write_frame(
-                            BodyFrame::Data {
-                                data: b"late",
-                                end: true
-                            },
-                            &cancel
-                        )
-                        .await
-                        .is_err()
-                );
-            }
-            assert!(!output.is_reusable());
-            assert!(output.begin_request(&metadata, &cancel).await.is_err());
-        }
+        let cancel = Cancellation::never();
+        let (mut output, _) = client_output(2);
+        let mut metadata = RequestMetadata::new(Method::POST);
+        metadata.authority = Some("example".into());
+        output.begin_request(&metadata, &cancel).await.unwrap();
+        let fields = Fields::try_from_pairs([("Content-Length", "0")]).unwrap();
+        assert!(
+            output
+                .write(&mut ended(b"", Some(fields)), &cancel)
+                .await
+                .is_err()
+        );
+        assert!(!output.is_reusable());
+        assert!(output.begin_request(&metadata, &cancel).await.is_err());
+
+        // Once the body has ended, nothing more can be written to it.
+        let (mut output, bytes) = client_output(2);
+        output.begin_request(&metadata, &cancel).await.unwrap();
+        output.write(&mut ended(b"", None), &cancel).await.unwrap();
+        let written = bytes.lock().unwrap().len();
+        assert!(matches!(
+            output.write(&mut ended(b"late", None), &cancel).await,
+            Err(Error::Invalid("request output is not active"))
+        ));
+        assert_eq!(bytes.lock().unwrap().len(), written);
+        assert!(output.is_reusable());
     });
 }
 
@@ -2975,7 +2902,7 @@ fn outbound_validation_preserves_target_host_and_connection_rules() {
 #[test]
 fn the_body_length_overrides_a_typed_declaration_when_data_is_sent() {
     block_on(async {
-        let send = |request: &'static [u8], mut response: Response<BufferedBody<&'static [u8]>>| async move {
+        let send = |request: &'static [u8], mut response: Response<BufferedBody>| async move {
             let (mut writer, bytes) = output(64);
             writer
                 .write_response(
@@ -3028,14 +2955,10 @@ fn the_body_length_overrides_a_typed_declaration_when_data_is_sent() {
         );
 
         let (reader, mut writer) = BodyReader::bounded(1024, 16);
+        let mut frame = Frame::from(b"hello".to_vec());
+        frame.end(None);
         writer
-            .write_frame(
-                BodyFrame::Data {
-                    data: b"hello".to_vec(),
-                    end: true,
-                },
-                &Cancellation::never(),
-            )
+            .write(&mut frame, &Cancellation::never())
             .await
             .unwrap();
         let mut response = Response::new(Status::OK, reader);

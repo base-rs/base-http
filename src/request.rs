@@ -114,12 +114,15 @@ impl<B: crate::body::ReadableBody> Request<B> {
         body.or(self.metadata.declared_length(body))
     }
 
-    /// Read an owned body frame. Received fields stay in the frame; the caller
-    /// can forward them or explicitly append them with `HttpHeaders::append_trailers`.
+    /// Read the body's next data into `frame`, or mark its end, with any
+    /// trailers, as [`ReadableBody::read`](crate::body::ReadableBody::read)
+    /// does. Received trailers stay in the frame; the caller can forward them
+    /// or explicitly append them with `HttpHeaders::append_trailers`.
     pub async fn read(
         &mut self,
+        frame: &mut crate::body::Frame<'_>,
         cancellation: &base_scheduler::Cancellation,
-    ) -> Result<crate::body::BodyFrame<B::Data>, B::Error> {
-        self.body.read(cancellation).await
+    ) -> Result<(), B::Error> {
+        self.body.read(frame, cancellation).await
     }
 }

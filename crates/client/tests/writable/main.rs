@@ -8,7 +8,7 @@ mod open;
 
 use base_http::{
     Fields, Method, Request, RequestMetadata, Scheme,
-    body::{BodyFrame, EmptyBody, ReadableBody, WritableBody},
+    body::{EmptyBody, Frame, ReadableBody, WritableBody},
 };
 use base_http_client::{Client, Endpoint, Error, Options};
 use base_http_server::ServerContext;
@@ -84,13 +84,12 @@ fn fixed_length_uploads_drop_their_trailers_and_stay_reusable() {
         metadata.content_length = Some(2);
         metadata.fields.add("trailer", "x-digest").unwrap();
         let mut request = client.open_request(metadata, &cancel).await.unwrap();
-        request.write(b"hi", &cancel).await.unwrap();
+        request.write_all(b"hi", &cancel).await.unwrap();
         let mut fields = Fields::new();
         fields.add("x-digest", "1").unwrap();
-        request
-            .write_frame(BodyFrame::Headers { fields, end: true }, &cancel)
-            .await
-            .unwrap();
+        let mut frame = Frame::new();
+        frame.end(Some(fields));
+        request.write(&mut frame, &cancel).await.unwrap();
         assert!(request.finish(&cancel).await.unwrap().body.is_empty());
         let response = client
             .call(Request::new(Method::GET, "/next", EmptyBody), &cancel)
@@ -137,22 +136,30 @@ fn sequential_writes_flush_without_reading_and_share_pool_with_call() {
     run(address, async |client| {
         let cancel = Cancellation::never();
         let mut request = client.open(Method::POST, "/upload", &cancel).await.unwrap();
-        request.write(b"Hello ", &cancel).await.unwrap();
-        request.write(b"World", &cancel).await.unwrap();
+        request.write_all(b"Hello ", &cancel).await.unwrap();
+        request.write_all(b"World", &cancel).await.unwrap();
         let mut fields = Fields::new();
         fields.add("x-upload", "done").unwrap();
-        request
-            .write_frame(BodyFrame::Headers { fields, end: true }, &cancel)
-            .await
-            .unwrap();
+        let mut frame = Frame::new();
+        frame.end(Some(fields));
+        request.write(&mut frame, &cancel).await.unwrap();
         let mut response = request.finish(&cancel).await.unwrap();
         assert_eq!(response.status.as_u16(), 200);
-        assert!(
-            matches!(response.read(&cancel).await.unwrap(), BodyFrame::Data { data, .. } if data == b"ok")
-        );
-        assert!(
-            matches!(response.read(&cancel).await.unwrap(), BodyFrame::Headers { fields, end: true } if fields.contains("x-result"))
-        );
+        let mut read = Frame::new();
+        let mut received = Vec::new();
+        let trailers = loop {
+            response.body.read(&mut read, &cancel).await.unwrap();
+            while !read.is_empty() {
+                let data = read.data();
+                received.extend_from_slice(data);
+                read.advance(data.len());
+            }
+            if read.is_end() {
+                break read.take_trailers();
+            }
+        };
+        assert_eq!(received, b"ok");
+        assert!(trailers.is_some_and(|fields| fields.contains("x-result")));
         let response = client
             .call(Request::new(Method::GET, "/next", EmptyBody), &cancel)
             .await
@@ -163,7 +170,7 @@ fn sequential_writes_flush_without_reading_and_share_pool_with_call() {
         metadata.path = Some("/fixed".into());
         metadata.content_length = Some(3);
         let mut request = client.open_request(metadata, &cancel).await.unwrap();
-        request.write(b"abc", &cancel).await.unwrap();
+        request.write_all(b"abc", &cancel).await.unwrap();
         assert!(request.finish(&cancel).await.unwrap().body.is_empty());
         let request = client.open(Method::HEAD, "/head", &cancel).await.unwrap();
         let response = request.finish(&cancel).await.unwrap();
@@ -204,7 +211,7 @@ fn early_empty_response_does_not_finish_upload_or_release_pool_use() {
         drop(response);
         assert_eq!(client.pool_stats().uses, 1);
         output
-            .write(vec![b'x'; 1024 * 1024], &cancel)
+            .write(&mut Frame::from(vec![b'x'; 1024 * 1024]), &cancel)
             .await
             .unwrap();
         output.finish(&cancel).await.unwrap();
@@ -245,10 +252,9 @@ fn partial_input_and_unfinished_output_both_retire_connections() {
         drop(client.open(Method::POST, "/", &cancel).await.unwrap());
         let request = client.open(Method::POST, "/", &cancel).await.unwrap();
         let mut response = request.finish(&cancel).await.unwrap();
-        assert!(matches!(
-            response.read(&cancel).await.unwrap(),
-            BodyFrame::Data { end: false, .. }
-        ));
+        let mut read = Frame::new();
+        response.body.read(&mut read, &cancel).await.unwrap();
+        assert!(!read.is_empty() && !read.is_end());
         drop(response);
         assert!(
             client
@@ -285,7 +291,7 @@ fn fixed_length_errors_retire_instead_of_replaying_partial_writes() {
             metadata.path = Some("/".into());
             metadata.content_length = Some(length);
             let mut request = client.open_request(metadata, &cancel).await.unwrap();
-            let result = request.write(bytes, &cancel).await;
+            let result = request.write_all(bytes, &cancel).await;
             if result.is_ok() {
                 assert!(request.finish(&cancel).await.is_err());
             } else {
@@ -356,7 +362,10 @@ fn normal_close_write_finalizes_without_a_body_queue() {
             .await
             .unwrap()
             .split();
-        WritableBody::write(&mut output, b"hello".to_vec(), &cancel)
+        WritableBody::write_all(&mut output, b"hel", &cancel)
+            .await
+            .unwrap();
+        WritableBody::write(&mut output, &mut Frame::from(b"lo".to_vec()), &cancel)
             .await
             .unwrap();
         WritableBody::close_write(&mut output, None);
@@ -388,7 +397,7 @@ fn deferred_close_survives_dropped_and_cancelled_completion_waits() {
             .await
             .unwrap()
             .split();
-        output.write(b"hello", &cancel).await.unwrap();
+        output.write_all(b"hello", &cancel).await.unwrap();
         output.close_write(None);
         // No supervisor poll occurs between enqueueing finalization and these
         // waits. Losing either wait must leave the final result observable.
@@ -436,7 +445,7 @@ fn deferred_close_preserves_framing_errors_and_retires_the_connection() {
             .await
             .unwrap()
             .split();
-        output.write(b"x", &cancel).await.unwrap();
+        output.write_all(b"x", &cancel).await.unwrap();
         output.close_write(None);
         assert!(matches!(
             output.flush(&cancel).await,
@@ -493,10 +502,9 @@ fn old_completed_handles_cannot_cancel_the_next_exchange() {
             .await
             .unwrap()
             .split();
-        old_output
-            .write_frame(BodyFrame::End, &cancel)
-            .await
-            .unwrap();
+        let mut frame = Frame::new();
+        frame.end(None);
+        old_output.write(&mut frame, &cancel).await.unwrap();
         let old_response = pending.await.unwrap();
         assert!(old_response.body.is_empty());
         assert_eq!(client.pool_stats().uses, 0);
@@ -509,7 +517,9 @@ fn old_completed_handles_cannot_cancel_the_next_exchange() {
         cancel.cancel();
         drop(old_output);
         drop(old_response);
-        next.write(b"kept", &Cancellation::never()).await.unwrap();
+        next.write_all(b"kept", &Cancellation::never())
+            .await
+            .unwrap();
         assert!(
             next.finish(&Cancellation::never())
                 .await
@@ -556,7 +566,9 @@ fn completed_adapters_release_observers_while_old_handles_remain_alive() {
                 .await
                 .unwrap()
                 .split();
-            output.write_frame(BodyFrame::End, &cancel).await.unwrap();
+            let mut frame = Frame::new();
+            frame.end(None);
+            output.write(&mut frame, &cancel).await.unwrap();
             let mut response = pending.await.unwrap();
             let expected: &[u8] = if index % 2 == 0 { b"" } else { b"ok" };
             assert_eq!(payload(&mut response.body).await, expected);
@@ -705,7 +717,8 @@ fn dropping_a_pending_direct_write_retires_the_connection() {
     run(address, async move |client| {
         let cancel = Cancellation::never();
         let mut request = client.open(Method::POST, "/", &cancel).await.unwrap();
-        let mut writing = Box::pin(request.write(vec![0; 16 * 1024 * 1024], &cancel));
+        let mut data = Frame::from(vec![0; 16 * 1024 * 1024]);
+        let mut writing = Box::pin(request.write(&mut data, &cancel));
         assert!(poll_once(&mut writing).await.is_none());
         drop(writing);
         drop(request);
@@ -740,10 +753,10 @@ fn precancelled_writes_leave_output_usable() {
         let cancelled = Cancellation::new();
         cancelled.cancel();
         assert!(matches!(
-            request.write(b"discard", &cancelled).await,
+            request.write_all(b"discard", &cancelled).await,
             Err(Error::Cancelled)
         ));
-        request.write(b"ok", &cancel).await.unwrap();
+        request.write_all(b"ok", &cancel).await.unwrap();
         assert!(request.finish(&cancel).await.unwrap().body.is_empty());
         client.begin_close();
     });
@@ -785,7 +798,7 @@ fn direct_writes_reach_peer_before_finish_and_observe_interims() {
             )
             .await
             .unwrap();
-        request.write(b"hello", &cancel).await.unwrap();
+        request.write_all(b"hello", &cancel).await.unwrap();
         ack.await.unwrap(); // The peer sees bytes before finalization or response reads.
         assert!(request.finish(&cancel).await.unwrap().body.is_empty());
         client.begin_close();
@@ -824,7 +837,7 @@ fn cancelled_and_dropped_open_waiters_do_not_abandon_active_exchange() {
         drop(waiting);
         assert_eq!(client.pool_stats().waiters, 0);
         assert_eq!(client.pool_stats().uses, 1);
-        request.write(b"kept", &cancel).await.unwrap();
+        request.write_all(b"kept", &cancel).await.unwrap();
         assert!(request.finish(&cancel).await.unwrap().body.is_empty());
         assert!(
             client
@@ -949,38 +962,37 @@ fn native_echo(tls: Option<bool>) {
                             .split();
                         let upload = async {
                             for _ in 0..512 {
-                                output.write(vec![b'x'; 16384], &lifetime).await.unwrap();
+                                output
+                                    .write(&mut Frame::from(vec![b'x'; 16384]), &lifetime)
+                                    .await
+                                    .unwrap();
                             }
                             let mut fields = Fields::new();
                             fields.add("x-checksum", "done").unwrap();
-                            output
-                                .write_frame(BodyFrame::Headers { fields, end: true }, &lifetime)
-                                .await
-                                .unwrap();
+                            let mut frame = Frame::new();
+                            frame.end(Some(fields));
+                            output.write(&mut frame, &lifetime).await.unwrap();
                             output.finish(&lifetime).await.unwrap();
                         };
                         let download = async {
                             let mut response = response.await.unwrap();
                             assert_eq!(response.status, base_http::Status::OK);
                             let mut length = 0;
-                            let mut trailers = false;
-                            loop {
-                                let frame = response.read(&lifetime).await.unwrap();
-                                let end = frame.is_end();
-                                match frame {
-                                    BodyFrame::Data { data, .. } => {
-                                        assert!(data.iter().all(|byte| *byte == b'x'));
-                                        length += data.len();
-                                    }
-                                    BodyFrame::Headers { fields, .. } => {
-                                        trailers = fields.contains("x-checksum");
-                                    }
-                                    BodyFrame::End => {}
+                            let mut frame = Frame::new();
+                            let trailers = loop {
+                                response.body.read(&mut frame, &lifetime).await.unwrap();
+                                while !frame.is_empty() {
+                                    let data = frame.data();
+                                    assert!(data.iter().all(|byte| *byte == b'x'));
+                                    length += data.len();
+                                    frame.advance(data.len());
                                 }
-                                if end {
-                                    break;
+                                if frame.is_end() {
+                                    break frame
+                                        .take_trailers()
+                                        .is_some_and(|fields| fields.contains("x-checksum"));
                                 }
-                            }
+                            };
                             assert_eq!(length, 8 * 1024 * 1024);
                             assert!(trailers);
                         };
@@ -1054,7 +1066,10 @@ async fn paused_input_application(
     let mut response = response.await.unwrap();
     // Neither polling nor dropping the response body is needed for upload.
     for _ in 0..512 {
-        output.write(vec![b'u'; 16384], &cancel).await.unwrap();
+        output
+            .write(&mut Frame::from(vec![b'u'; 16384]), &cancel)
+            .await
+            .unwrap();
     }
     output.finish(&cancel).await.unwrap();
     complete.await.unwrap();
@@ -1221,12 +1236,14 @@ fn dropped_input_reads_preserve_decoder_state_but_cancelled_reads_retire() {
             let mut response = request.finish(&cancel).await.unwrap();
             let stopped = Cancellation::new();
             stopped.cancel();
+            let mut frame = Frame::new();
             assert!(matches!(
-                response.read(&stopped).await,
+                response.body.read(&mut frame, &stopped).await,
                 Err(Error::Cancelled)
             ));
+            assert!(frame.is_empty() && !frame.is_end());
             let reading = Cancellation::new();
-            let mut pending = Box::pin(response.read(&reading));
+            let mut pending = Box::pin(response.body.read(&mut frame, &reading));
             assert!(poll_once(&mut pending).await.is_none());
             if cancelled {
                 reading.cancel();

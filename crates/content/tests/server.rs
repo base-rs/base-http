@@ -41,7 +41,7 @@ struct Profiles {
 
 impl<'h> Handler<'h, ServerContext> for Profiles {
     type Error = Infallible;
-    type Body<B: ReadableBody + 'h> = BufferedBody<Vec<u8>>;
+    type Body<B: ReadableBody + 'h> = BufferedBody;
 
     async fn call<B: ReadableBody + 'h>(
         &self,

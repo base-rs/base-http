@@ -1,0 +1,3 @@
+{"case":"forward-chunk","size":0,"units":149,"ns_per_unit":6746649.16,"gib_per_second":9.264}
+{"case":"forward-frame","size":65536,"units":197,"ns_per_unit":5091837.52,"gib_per_second":12.275}
+{"case":"forward-into","size":65536,"units":202,"ns_per_unit":4964488.40,"gib_per_second":12.589}

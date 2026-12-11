@@ -1,0 +1,4 @@
+{"case":"small-length-kept","size":1024,"units":2077696,"ns_per_unit":481.54,"gib_per_second":1.980,"reads_per_unit":0.07}
+{"case":"small-length-each","size":1024,"units":2086912,"ns_per_unit":479.24,"gib_per_second":1.990,"reads_per_unit":0.07}
+{"case":"small-chunked-kept","size":1024,"units":1538048,"ns_per_unit":650.54,"gib_per_second":1.466,"reads_per_unit":0.07}
+{"case":"small-chunked-each","size":1024,"units":1546240,"ns_per_unit":646.97,"gib_per_second":1.474,"reads_per_unit":0.07}

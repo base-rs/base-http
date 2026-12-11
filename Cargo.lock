@@ -397,7 +397,6 @@ dependencies = [
 name = "base-http-websocket"
 version = "0.0.0"
 dependencies = [
- "base-http",
  "tungstenite",
 ]
 

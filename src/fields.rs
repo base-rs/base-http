@@ -131,7 +131,7 @@ impl Field {
 
 /// Raw ordered pairs. Duplicate names, spelling, spacing, and opaque value
 /// bytes are preserved. Interpretation belongs to an explicit header policy;
-/// trailers are a separate `BodyFrame::Headers` event.
+/// trailers travel in the body's [`Frame`](crate::body::Frame), which a reader takes them from once the body ends.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Fields {
     pub(crate) pairs: SmallVec<[Field; 1]>,

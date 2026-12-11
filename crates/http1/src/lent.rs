@@ -14,7 +14,7 @@ use crate::{Error, Exchange, RequestReader, input::BodyState};
 use base_endpoint::stream::ReadableStream;
 use base_http::{
     Request,
-    body::{BodyFrame, ReadableBody},
+    body::{Frame, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use std::{
@@ -286,7 +286,6 @@ pub struct LentBody<R> {
 }
 
 impl<R: ReadableStream + Send> ReadableBody for LentBody<R> {
-    type Data = Vec<u8>;
     type Error = Error;
     fn may_have_trailers(&self) -> bool {
         self.state.may_have_trailers()
@@ -307,16 +306,35 @@ impl<R: ReadableStream + Send> ReadableBody for LentBody<R> {
             lane.release();
         }
     }
-    async fn read(&mut self, cancellation: &Cancellation) -> Result<BodyFrame<Vec<u8>>, Error> {
+    async fn read(
+        &mut self,
+        frame: &mut Frame<'_>,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
         cancellation.check()?;
         // A finished body needs no input, which its connection may already
         // have taken back for the next request.
         // Settled input has no lane, and its body has ended.
         match &self.lane {
             Some(lane) if !self.state.is_finished() => {
-                lane.read(&mut self.state, cancellation).await
+                lane.read(&mut self.state, frame, cancellation).await
             }
-            _ => Ok(BodyFrame::End),
+            _ => {
+                frame.end(None);
+                Ok(())
+            }
+        }
+    }
+    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Error> {
+        match &self.lane {
+            Some(lane) if !self.state.is_finished() => {
+                let mut input = lane.borrow()?;
+                self.state.try_read(input.reader(), frame)
+            }
+            _ => {
+                frame.end(None);
+                Ok(true)
+            }
         }
     }
 }
@@ -384,11 +402,12 @@ impl<R: ReadableStream> Lane<R> {
     async fn read(
         &self,
         state: &mut BodyState,
+        frame: &mut Frame<'_>,
         cancellation: &Cancellation,
-    ) -> Result<BodyFrame<Vec<u8>>, Error> {
+    ) -> Result<(), Error> {
         let mut input = self.borrow()?;
         let slot = input.slot;
-        let mut read = pin!(state.read(input.reader(), cancellation));
+        let mut read = pin!(state.read(input.reader(), frame, cancellation));
         poll_fn(|cx| {
             if let Poll::Ready(result) = read.as_mut().poll(cx) {
                 return Poll::Ready(result);
@@ -483,8 +502,10 @@ mod tests {
         assert!(!body.may_have_trailers());
         assert!(!body.is_empty());
         assert!(body.is_ready());
-        let frame = block_on(body.read(&Cancellation::never())).unwrap();
-        assert!(matches!(frame, BodyFrame::Data { data, end: true } if data == b"hello"));
+        let mut frame = Frame::new();
+        block_on(body.read(&mut frame, &Cancellation::never())).unwrap();
+        assert_eq!(frame.data(), b"hello");
+        assert!(frame.is_end());
         assert!(body.is_empty());
     }
 
@@ -514,7 +535,9 @@ mod tests {
         }
         // The input has returned, so closing again changes nothing.
         body.close(None);
-        assert!(block_on(body.read(&never)).unwrap().is_end());
+        let mut frame = Frame::new();
+        block_on(body.read(&mut frame, &never)).unwrap();
+        assert!(frame.is_end() && frame.is_empty());
     }
 
     #[test]
@@ -522,7 +545,9 @@ mod tests {
         let (mut input, mut body) = lend(POST);
         block_on(input.reclaim());
         assert!(!body.is_ready());
-        let closed = block_on(body.read(&Cancellation::never())).err().unwrap();
+        let closed = block_on(body.read(&mut Frame::new(), &Cancellation::never()))
+            .err()
+            .unwrap();
         assert_eq!(closed.to_string(), Error::Closed.to_string());
         assert!(!input.is_reusable());
         let refused = block_on(input.read_request(&Cancellation::never()))
@@ -540,7 +565,9 @@ mod tests {
         let (mut input, mut body) = lend(POST);
         let cancelled = Cancellation::new();
         cancelled.cancel();
-        let read = block_on(body.read(&cancelled)).err().unwrap();
+        let read = block_on(body.read(&mut Frame::new(), &cancelled))
+            .err()
+            .unwrap();
         assert_eq!(read.to_string(), Error::Cancelled.to_string());
         // Waiting for the held body is cancelled, which takes the input back.
         let next = block_on(input.read_request(&cancelled)).err().unwrap();
@@ -615,5 +642,119 @@ mod tests {
         };
         assert_eq!(request.path.as_deref(), Some("/c"));
         block_on(input.close()).unwrap();
+    }
+
+    const CHUNKED: &[u8] = b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Tail: 1\r\n\r\n";
+
+    #[test]
+    fn a_lent_body_reads_buffered_input_synchronously() {
+        let (mut input, mut body) = lend(CHUNKED);
+        let mut frame = Frame::new();
+        assert!(body.try_read(&mut frame).unwrap());
+        assert_eq!((frame.data(), frame.is_end()), (&b"hello"[..], false));
+        frame.advance(5);
+        // The last chunk and the trailer section end the body synchronously.
+        assert!(body.try_read(&mut frame).unwrap());
+        assert!(frame.is_empty() && frame.is_end());
+        let trailers = frame.take_trailers().expect("the trailer section");
+        assert_eq!(trailers.values("x-tail").next(), Some(&b"1"[..]));
+        // After the end, a synchronous read ends the body again, though the
+        // connection has taken its input back.
+        block_on(input.returned(&Cancellation::never())).unwrap();
+        frame.reset();
+        assert!(body.try_read(&mut frame).unwrap());
+        assert!(frame.is_empty() && frame.is_end());
+        assert!(input.is_reusable());
+    }
+
+    #[test]
+    fn a_lent_body_without_buffered_input_reads_nothing_synchronously() {
+        let (mut input, mut body) =
+            lend(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n");
+        let mut frame = Frame::new();
+        assert!(!body.is_ready());
+        assert!(!body.try_read(&mut frame).unwrap());
+        assert!(frame.is_empty() && !frame.is_end());
+        // Once the connection takes the input back, a synchronous read fails.
+        block_on(input.reclaim());
+        let closed = body.try_read(&mut frame).err().unwrap();
+        assert_eq!(closed.to_string(), Error::Closed.to_string());
+    }
+
+    #[test]
+    fn a_settled_body_has_ended_without_its_input() {
+        let (mut input, mut body) = lend(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        // Settled input is never lent, so the connection holds it already.
+        assert!(input.input().is_some());
+        let mut frame = Frame::new();
+        assert!(body.try_read(&mut frame).unwrap());
+        assert!(frame.is_empty() && frame.is_end());
+        body.close(None);
+        frame.reset();
+        block_on(body.read(&mut frame, &Cancellation::never())).unwrap();
+        assert!(frame.is_empty() && frame.is_end());
+        // The input ended cleanly, so no further request follows.
+        assert!(
+            block_on(input.read_request(&Cancellation::never()))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_connection_waiting_again_for_its_input_keeps_its_registration() {
+        let (mut input, body) = lend(POST);
+        let never = Cancellation::never();
+        block_on(async {
+            let mut returned = pin!(input.returned(&never));
+            assert!(poll_once(returned.as_mut()).await.is_none());
+            assert!(poll_once(returned.as_mut()).await.is_none());
+            drop(body);
+            returned.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn taking_input_back_stops_a_waiting_read_and_waits_for_its_return() {
+        let stopped = Cancellation::new();
+        stopped.cancel();
+        let never = Cancellation::never();
+        let mut input = LentInput::new(
+            RequestReader::new(
+                Waiting(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n"),
+                Options::default(),
+            )
+            .unwrap(),
+        );
+        let (request, _) = block_on(input.read_request_with_idle(&stopped, &never))
+            .unwrap()
+            .unwrap();
+        let mut body = request.body;
+        let mut frame = Frame::new();
+        block_on(async {
+            let mut read = pin!(body.read(&mut frame, &never));
+            // The read borrows the input and waits for the transport.
+            assert!(poll_once(read.as_mut()).await.is_none());
+            let mut reclaim = pin!(input.reclaim());
+            // Taking the input back wakes the read, and waits for its return.
+            assert!(poll_once(reclaim.as_mut()).await.is_none());
+            let closed = read.as_mut().await.err().unwrap();
+            assert_eq!(closed.to_string(), Error::Closed.to_string());
+            reclaim.await;
+        });
+        assert!(frame.is_empty() && !frame.is_end());
+        let closed = block_on(body.read(&mut frame, &never)).err().unwrap();
+        assert_eq!(closed.to_string(), Error::Closed.to_string());
+        assert!(!input.is_reusable());
+    }
+
+    #[test]
+    fn discarding_takes_the_input_back_and_reads_it_to_its_end() {
+        let (mut input, mut body) = lend(CHUNKED);
+        block_on(input.discard(&Cancellation::never())).unwrap();
+        let reader = input.input().expect("the input rests with the connection");
+        assert!(reader.has_ended() && reader.is_poisoned());
+        let closed = body.try_read(&mut Frame::new()).err().unwrap();
+        assert_eq!(closed.to_string(), Error::Closed.to_string());
     }
 }

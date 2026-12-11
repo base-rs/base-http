@@ -10,7 +10,6 @@ pub enum BodyError {
     Cancelled,
     Closed,
     Abandoned,
-    InvalidFrame,
     ChunkTooLarge { length: usize, limit: usize },
     Failed(Arc<dyn error::Error + Send + Sync>),
 }
@@ -44,12 +43,9 @@ impl fmt::Display for BodyError {
             Self::Cancelled => formatter.write_str("body operation cancelled"),
             Self::Closed => formatter.write_str("body output is closed"),
             Self::Abandoned => formatter.write_str("body abandoned before completion"),
-            Self::InvalidFrame => {
-                formatter.write_str("body data or headers after trailing headers")
-            }
             Self::ChunkTooLarge { length, limit } => write!(
                 formatter,
-                "body frame has {length} bytes, exceeding queue limit {limit}"
+                "body data has {length} bytes, exceeding queue limit {limit}"
             ),
             Self::Failed(_) => formatter.write_str("body failed"),
         }

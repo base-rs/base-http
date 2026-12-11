@@ -1,0 +1,6 @@
+{"case":"pieces-today","size":64,"units":1650688,"ns_per_unit":606.87,"gib_per_second":6.472}
+{"case":"pieces-frame","size":64,"units":1093632,"ns_per_unit":915.81,"gib_per_second":4.288}
+{"case":"pieces-today","size":256,"units":790528,"ns_per_unit":1269.07,"gib_per_second":12.112}
+{"case":"pieces-frame","size":256,"units":733184,"ns_per_unit":1365.20,"gib_per_second":11.260}
+{"case":"pieces-today","size":1024,"units":335872,"ns_per_unit":2990.55,"gib_per_second":20.447}
+{"case":"pieces-frame","size":1024,"units":331776,"ns_per_unit":3027.45,"gib_per_second":20.198}

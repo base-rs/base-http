@@ -8,7 +8,7 @@
 mod support;
 use base_http::{
     Request, Response, Status,
-    body::{BodyFrame, BufferedBody, ReadableBody},
+    body::{BufferedBody, Frame, ReadableBody},
 };
 use base_http_server::{Error, Handler, HandlerContext, ServerContext};
 use base_scheduler::{Cancellation, Clock, SocketAccept, SocketClose};
@@ -109,11 +109,19 @@ enum Outcome {
 
 async fn read_all<B: ReadableBody>(body: &mut B) -> Outcome {
     let mut data = Vec::new();
+    let mut frame = Frame::new();
     loop {
-        match body.read(&Cancellation::never()).await {
-            Ok(BodyFrame::Data { data: chunk, .. }) => data.extend_from_slice(chunk.as_ref()),
-            Ok(BodyFrame::Headers { .. }) => {}
-            Ok(BodyFrame::End) => return Outcome::Ended(data),
+        match body.read(&mut frame, &Cancellation::never()).await {
+            Ok(()) => {
+                while !frame.is_empty() {
+                    let chunk = frame.data();
+                    data.extend_from_slice(chunk);
+                    frame.advance(chunk.len());
+                }
+                if frame.is_end() {
+                    return Outcome::Ended(data);
+                }
+            }
             Err(error) => {
                 let closed = (&error as &dyn Any)
                     .downcast_ref::<base_http1::Error>()
@@ -135,13 +143,13 @@ struct Defer<'q, 'h> {
 }
 impl<'h> Handler<'h, ServerContext> for Defer<'_, 'h> {
     type Error = io::Error;
-    type Body<B: ReadableBody + 'h> = BufferedBody<Vec<u8>>;
+    type Body<B: ReadableBody + 'h> = BufferedBody;
     async fn call<B: ReadableBody + 'h>(
         &self,
         request: Request<B>,
         _: &mut ServerContext,
         _: &Cancellation,
-    ) -> Result<Response<BufferedBody<Vec<u8>>>, io::Error> {
+    ) -> Result<Response<BufferedBody>, io::Error> {
         let mut body = request.body;
         if self.mode == Mode::Ignore {
             self.deferred.push(Box::pin(async move { drop(body) }));
