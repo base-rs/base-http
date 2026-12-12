@@ -77,10 +77,11 @@ impl SocketStreamWriter for Output {
     }
     async fn write_vectored(
         &mut self,
-        _: &[IoSlice<'_>],
+        slices: &[IoSlice<'_>],
         _: &Cancellation,
     ) -> OperationResult<usize> {
-        unsupported()
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(slices.iter().map(|slice| slice.len()).sum())
     }
     async fn submit(
         &mut self,

@@ -1,0 +1,418 @@
+[
+  {
+    "tls": false,
+    "fresh": false,
+    "concurrency": 1,
+    "implementation": "base-call",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 18549.555479759667,
+      "min": 18298.214097464053,
+      "max": 18629.38991496568
+    },
+    "client_cpu_us_per_request": {
+      "median": 31.984530650820723,
+      "min": 31.59618754770941,
+      "max": 32.081143706553576
+    },
+    "p50_us_median": 51.583,
+    "p99_us_median": 87.359,
+    "accepted_connections": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  {
+    "tls": false,
+    "fresh": false,
+    "concurrency": 1,
+    "implementation": "base-open",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 17523.503049467028,
+      "min": 17341.939874370273,
+      "max": 17590.76486072795
+    },
+    "client_cpu_us_per_request": {
+      "median": 33.28245551314136,
+      "min": 33.21071002217043,
+      "max": 33.57779223447237
+    },
+    "p50_us_median": 55.359,
+    "p99_us_median": 91.199,
+    "accepted_connections": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  {
+    "tls": false,
+    "fresh": false,
+    "concurrency": 1,
+    "implementation": "before-call",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 18670.83502823586,
+      "min": 18084.52545158531,
+      "max": 18830.479944392067
+    },
+    "client_cpu_us_per_request": {
+      "median": 31.618619770849985,
+      "min": 31.38307860609859,
+      "max": 32.15966999911529
+    },
+    "p50_us_median": 51.327,
+    "p99_us_median": 86.591,
+    "accepted_connections": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  {
+    "tls": false,
+    "fresh": false,
+    "concurrency": 1,
+    "implementation": "before-open",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 16917.81153896302,
+      "min": 16675.28704160558,
+      "max": 16986.920021584203
+    },
+    "client_cpu_us_per_request": {
+      "median": 35.520203093635615,
+      "min": 35.35142931148158,
+      "max": 35.980150401189775
+    },
+    "p50_us_median": 56.863,
+    "p99_us_median": 94.143,
+    "accepted_connections": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  {
+    "tls": false,
+    "fresh": false,
+    "concurrency": 32,
+    "implementation": "base-call",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 29678.46419323651,
+      "min": 29300.325808057383,
+      "max": 29991.220793178283
+    },
+    "client_cpu_us_per_request": {
+      "median": 25.446241232237067,
+      "min": 25.263061393215278,
+      "max": 25.982113122048425
+    },
+    "p50_us_median": 1067.007,
+    "p99_us_median": 1239.039,
+    "accepted_connections": [
+      32,
+      32,
+      32,
+      32,
+      32
+    ]
+  },
+  {
+    "tls": false,
+    "fresh": false,
+    "concurrency": 32,
+    "implementation": "base-open",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 28416.508333582184,
+      "min": 27622.291962265073,
+      "max": 28534.199716259518
+    },
+    "client_cpu_us_per_request": {
+      "median": 27.113412145521075,
+      "min": 26.800846922007327,
+      "max": 27.973577147490186
+    },
+    "p50_us_median": 1118.207,
+    "p99_us_median": 1303.551,
+    "accepted_connections": [
+      32,
+      32,
+      32,
+      32,
+      32
+    ]
+  },
+  {
+    "tls": false,
+    "fresh": false,
+    "concurrency": 32,
+    "implementation": "before-call",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 29880.49863950489,
+      "min": 29097.083751949947,
+      "max": 30570.486528920177
+    },
+    "client_cpu_us_per_request": {
+      "median": 25.299248482577244,
+      "min": 24.77139082031122,
+      "max": 26.11301252182041
+    },
+    "p50_us_median": 1062.911,
+    "p99_us_median": 1232.895,
+    "accepted_connections": [
+      32,
+      32,
+      32,
+      32,
+      32
+    ]
+  },
+  {
+    "tls": false,
+    "fresh": false,
+    "concurrency": 32,
+    "implementation": "before-open",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 26604.6857580377,
+      "min": 25876.138735943034,
+      "max": 26949.06167138685
+    },
+    "client_cpu_us_per_request": {
+      "median": 29.170908243641392,
+      "min": 28.868964852010418,
+      "max": 30.119600327650964
+    },
+    "p50_us_median": 1195.007,
+    "p99_us_median": 1407.999,
+    "accepted_connections": [
+      32,
+      32,
+      32,
+      32,
+      32
+    ]
+  },
+  {
+    "tls": true,
+    "fresh": false,
+    "concurrency": 1,
+    "implementation": "base-call",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 9756.534841957711,
+      "min": 9514.882651049289,
+      "max": 9847.163685796435
+    },
+    "client_cpu_us_per_request": {
+      "median": 67.20142262673471,
+      "min": 66.7143611511668,
+      "max": 68.49090909090908
+    },
+    "p50_us_median": 98.687,
+    "p99_us_median": 150.015,
+    "accepted_connections": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  {
+    "tls": true,
+    "fresh": false,
+    "concurrency": 1,
+    "implementation": "base-open",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 9793.746187282199,
+      "min": 9648.049777935346,
+      "max": 9826.349881685064
+    },
+    "client_cpu_us_per_request": {
+      "median": 68.34095039719006,
+      "min": 67.44087029152321,
+      "max": 68.55780352811924
+    },
+    "p50_us_median": 98.623,
+    "p99_us_median": 146.687,
+    "accepted_connections": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  {
+    "tls": true,
+    "fresh": false,
+    "concurrency": 1,
+    "implementation": "before-call",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 9870.011117597243,
+      "min": 9687.608043921653,
+      "max": 9898.803475095086
+    },
+    "client_cpu_us_per_request": {
+      "median": 66.32537500505397,
+      "min": 66.03277098696839,
+      "max": 67.30141002085097
+    },
+    "p50_us_median": 97.535,
+    "p99_us_median": 149.631,
+    "accepted_connections": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  {
+    "tls": true,
+    "fresh": false,
+    "concurrency": 1,
+    "implementation": "before-open",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 9611.072103541303,
+      "min": 9402.807567782003,
+      "max": 9722.72349772243
+    },
+    "client_cpu_us_per_request": {
+      "median": 70.43696936906942,
+      "min": 69.72526432714855,
+      "max": 72.24924703553151
+    },
+    "p50_us_median": 99.903,
+    "p99_us_median": 149.503,
+    "accepted_connections": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  {
+    "tls": true,
+    "fresh": false,
+    "concurrency": 32,
+    "implementation": "base-call",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 13129.089049220698,
+      "min": 13079.566986717984,
+      "max": 13194.34043545818
+    },
+    "client_cpu_us_per_request": {
+      "median": 60.26900290888046,
+      "min": 60.112099536265276,
+      "max": 60.52794594264049
+    },
+    "p50_us_median": 2422.783,
+    "p99_us_median": 2725.887,
+    "accepted_connections": [
+      32,
+      32,
+      32,
+      32,
+      32
+    ]
+  },
+  {
+    "tls": true,
+    "fresh": false,
+    "concurrency": 32,
+    "implementation": "base-open",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 12976.822225555594,
+      "min": 12835.100712471321,
+      "max": 13049.166519640925
+    },
+    "client_cpu_us_per_request": {
+      "median": 61.18615365650714,
+      "min": 60.6983450812136,
+      "max": 61.98381367814302
+    },
+    "p50_us_median": 2449.407,
+    "p99_us_median": 2783.231,
+    "accepted_connections": [
+      32,
+      32,
+      32,
+      32,
+      32
+    ]
+  },
+  {
+    "tls": true,
+    "fresh": false,
+    "concurrency": 32,
+    "implementation": "before-call",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 13333.989469699969,
+      "min": 13095.227158982358,
+      "max": 13427.21401958839
+    },
+    "client_cpu_us_per_request": {
+      "median": 59.264816147801575,
+      "min": 58.70877140729709,
+      "max": 60.34808367689724
+    },
+    "p50_us_median": 2385.919,
+    "p99_us_median": 2648.063,
+    "accepted_connections": [
+      32,
+      32,
+      32,
+      32,
+      32
+    ]
+  },
+  {
+    "tls": true,
+    "fresh": false,
+    "concurrency": 32,
+    "implementation": "before-open",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 12675.317583381353,
+      "min": 12636.837236771546,
+      "max": 12738.794707566069
+    },
+    "client_cpu_us_per_request": {
+      "median": 63.04536993216595,
+      "min": 62.776947588177116,
+      "max": 63.22556747279131
+    },
+    "p50_us_median": 2504.703,
+    "p99_us_median": 2793.471,
+    "accepted_connections": [
+      32,
+      32,
+      32,
+      32,
+      32
+    ]
+  }
+]

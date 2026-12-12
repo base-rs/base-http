@@ -1,0 +1,58 @@
+{
+  "client_cpu_seconds": 3.752714,
+  "client_cpu_us_per_request": 600.2421625079975,
+  "client_involuntary_switches_per_request": 0.013435700575815739,
+  "client_system_us_per_request": 454.1190019193858,
+  "client_user_us_per_request": 146.12316058861165,
+  "client_voluntary_switches_per_request": 0.0,
+  "concurrency": 32,
+  "elapsed_seconds": 5.001445759,
+  "fresh": false,
+  "implementation": "before-open",
+  "latency_us": {
+    "max": 28671.999,
+    "mean": 25526.307460012784,
+    "p50": 25559.039,
+    "p90": 25919.487,
+    "p99": 26558.463
+  },
+  "requests": 6252,
+  "requests_per_second": 1250.0385491034574,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1222,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/client-uploads-20261213/baseline/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:45807",
+    "--identity",
+    "/tmp/base-http-client-identity-btd9hxbd",
+    "--concurrency",
+    "32",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576",
+    "--chunked"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/client-uploads-20261213/candidate/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-btd9hxbd",
+    "--upload",
+    "1048576",
+    "--chunked"
+  ],
+  "server": {
+    "connections": 32,
+    "failures": 0,
+    "requests": 7474
+  },
+  "server_cpu_seconds_including_warmup": 6.963971000000015
+}

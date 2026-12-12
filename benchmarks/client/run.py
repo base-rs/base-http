@@ -42,8 +42,14 @@ def cpu_usage():
 
 
 def execute(binary, identity, out, implementation, tls, fresh, concurrency, seconds, warmup, baseline_binary=None,
-            client_cpus=None, server_cpus=None):
+            client_cpus=None, server_cpus=None, payload=None, upload=None, chunked=False):
     suffix = ["--tls"] if tls else []
+    if payload is not None:
+        suffix += ["--payload", str(payload)]
+    if upload is not None:
+        suffix += ["--upload", str(upload)]
+    if chunked:
+        suffix.append("--chunked")
     server_cmd = [str(binary), "server", "--identity", str(identity), *suffix]
     server = subprocess.Popen(server_cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               preexec_fn=pinned(server_cpus))
@@ -195,6 +201,9 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--seconds", type=float, default=5)
     parser.add_argument("--warmup", type=float, default=1)
+    parser.add_argument("--payload", type=int, help="Response body size in bytes; the default is the 11-byte Hello World")
+    parser.add_argument("--upload", type=int, help="Request body size in bytes, for base-open and base-call; the default is none")
+    parser.add_argument("--chunked", action="store_true", help="Upload without a declared length, for base-open")
     parser.add_argument("--concurrency", default="1,32")
     parser.add_argument("--modes", default="reuse")
     parser.add_argument("--transports", default="tcp,tls")
@@ -254,7 +263,8 @@ def main():
                         label = f'{"tls" if tls else "tcp"}-{"fresh" if fresh else "reuse"}-c{concurrency}-{implementation}-r{repetition + 1}'
                         row = execute(binary, Path(identity), options.output / label, implementation, tls, fresh, concurrency,
                                       options.fresh_seconds if fresh else options.seconds, options.warmup, options.baseline_binary,
-                                      options.client_cpus, options.server_cpus)
+                                      options.client_cpus, options.server_cpus, options.payload, options.upload,
+                                      options.chunked)
                         row["repetition"] = repetition + 1
                         rows.append(row)
                         print(f'{label}: {row["requests_per_second"]:.0f} req/s, {row["client_cpu_us_per_request"]:.2f} CPU us/req, {row["server"]["connections"]} connections', flush=True)

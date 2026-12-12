@@ -18,7 +18,7 @@ mod wire;
 
 pub use client::{RequestWriter, ResponseReader};
 pub use error::Error;
-pub use input::{Exchange, IncomingBody, RequestReader};
+pub use input::{DetachedBody, Exchange, IncomingBody, RequestReader};
 pub use lent::{LentBody, LentInput};
 pub use output::{InterimWriter, ResponseWriter};
 

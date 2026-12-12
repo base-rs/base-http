@@ -5,12 +5,10 @@
 //! response head arrives, then the client's driver writes any remainder.
 use crate::{
     Client, Error, RequestBodyWriter, StreamingResponseBody, WritableRequest, driver::checked,
-    writable::Part,
 };
 use base_http::{
     ClientContext, Handler, HandlerContext, InterimHandler, InterimRelay, Request, RequestMetadata,
-    Response, ResponseMetadata,
-    body::{Frame, ReadableBody},
+    Response, ResponseMetadata, body::ReadableBody,
 };
 use base_scheduler::Cancellation;
 use futures_util::future::{Either, select};
@@ -24,36 +22,39 @@ use std::{
 /// A request body being written to its exchange's output.
 struct Upload<'scope, B> {
     source: B,
-    // What was read from the source and not yet handed to the sink.
-    frame: Frame<'static>,
     sink: RequestBodyWriter<'scope>,
     cancellation: Cancellation,
 }
 
 impl<B: ReadableBody> Upload<'_, B> {
-    /// Write the rest of the body. Dropping this future loses nothing: the sink
-    /// retains a write in progress, and a pending read consumes nothing.
+    /// Write the rest of the body, reading it into the sink's frame while the
+    /// sink is idle and starting the write in the same step as the read's
+    /// result. Dropping this future loses nothing: a read's data stays in the
+    /// sink's frame until it is written, the sink retains a write in
+    /// progress, and a pending read consumes nothing.
     async fn run(&mut self) -> Result<(), Error> {
         loop {
             poll_fn(|cx| self.sink.poll_writable(cx, &self.cancellation)).await?;
             if self.sink.is_ended() {
                 return Ok(());
             }
-            if self.frame.is_empty() && !self.frame.is_end() {
-                // A read waiting for the source stops when the exchange ends
-                // early, such as when its response is dropped unfinished.
-                if !self.source.try_read(&mut self.frame).map_err(Error::body)? {
-                    let read = async {
-                        self.source
-                            .read(&mut self.frame, &self.cancellation)
-                            .await
-                            .map_err(Error::body)
-                    };
-                    checked(read, self.sink.exchange_cancellation()).await?;
-                }
+            // A read waiting for the source stops when the exchange ends
+            // early, such as when its response is dropped unfinished.
+            let exchange = self.sink.exchange_cancellation().clone();
+            let frame = self.sink.frame();
+            if frame.is_empty()
+                && !frame.is_end()
+                && !self.source.try_read(frame).map_err(Error::body)?
+            {
+                let read = async {
+                    self.source
+                        .read(frame, &self.cancellation)
+                        .await
+                        .map_err(Error::body)
+                };
+                checked(read, &exchange).await?;
             }
-            self.sink
-                .start_part(Part::take(&mut self.frame), &self.cancellation);
+            self.sink.start(&self.cancellation);
         }
     }
 
@@ -190,8 +191,6 @@ impl<'scope> Client<'scope> {
         let (sink, pending) = opened.split();
         let mut upload = Upload {
             source,
-            // Data the source gives is handed on without a copy.
-            frame: Frame::new().with_threshold(0),
             sink,
             cancellation: cancellation.clone(),
         };

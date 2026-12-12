@@ -32,6 +32,7 @@ fn broken<T>() -> OperationResult<T> {
 #[derive(Default)]
 struct Wire {
     bytes: Vec<u8>,
+    writes: usize,
     write_failures: usize,
     flush_failures: usize,
 }
@@ -42,6 +43,9 @@ struct Output(Arc<Mutex<Wire>>);
 impl Output {
     fn bytes(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap().bytes).into_owned()
+    }
+    fn writes(&self) -> usize {
+        self.0.lock().unwrap().writes
     }
     fn fail_writes(&self, count: usize) {
         self.0.lock().unwrap().write_failures = count;
@@ -61,14 +65,20 @@ impl SocketStreamWriter for Output {
             return broken();
         }
         wire.bytes.extend_from_slice(bytes);
+        wire.writes += 1;
         Ok(bytes.len())
     }
+    // One transfer of the slices' bytes, as `writev` makes.
     async fn write_vectored(
         &mut self,
-        _: &[IoSlice<'_>],
-        _: &Cancellation,
+        slices: &[IoSlice<'_>],
+        cancellation: &Cancellation,
     ) -> OperationResult<usize> {
-        unsupported()
+        let bytes: Vec<u8> = slices
+            .iter()
+            .flat_map(|slice| slice.iter().copied())
+            .collect();
+        self.write(&bytes, cancellation).await
     }
     async fn submit(
         &mut self,
@@ -391,6 +401,61 @@ fn trailer() -> Frame<'static> {
     let mut frame = Frame::new();
     frame.end(Some(fields(&[("x-digest", b"1")])));
     frame
+}
+
+// With nothing batched, an imperative write sends a frame's data from where it is, in one write: a chunk's framing is put around data in a writing frame's own buffer, while given data, or a frame without room in front, is copied with its framing, and a chunked body's last data is batched with its end.
+#[test]
+fn imperative_writes_send_from_the_frame_when_nothing_is_batched() {
+    block_on(async {
+        let never = Cancellation::never();
+        let mut metadata = RequestMetadata::new(Method::POST);
+        metadata.path = Some("/".into());
+        metadata.authority = Some("example".into());
+        let (mut writer, output) = request_writer();
+        writer.begin_request(&metadata, &never).await.unwrap();
+        let (head, writes) = (output.bytes(), output.writes());
+        let mut frame = Frame::new();
+        frame.extend(b"hello");
+        writer.write(&mut frame, &never).await.unwrap();
+        assert!(frame.is_empty());
+        writer.write(&mut data(b"given"), &never).await.unwrap();
+        let mut plain = Frame::new();
+        plain.extend(b"plain");
+        writer.write(&mut plain, &never).await.unwrap();
+        let mut last = Frame::new();
+        last.extend(b"last");
+        last.end(None);
+        writer.write(&mut last, &never).await.unwrap();
+        assert_eq!(output.writes() - writes, 4);
+        assert_eq!(
+            &output.bytes()[head.len()..],
+            "5\r\nhello\r\n5\r\ngiven\r\n5\r\nplain\r\n4\r\nlast\r\n0\r\n\r\n"
+        );
+        assert!(writer.is_reusable());
+
+        // A body of known length is sent from where it is, given or not.
+        metadata.content_length = Some(10);
+        writer.begin_request(&metadata, &never).await.unwrap();
+        let (head, writes) = (output.bytes(), output.writes());
+        writer.write(&mut data(b"given"), &never).await.unwrap();
+        let mut owned = Frame::new();
+        owned.extend(b"owned");
+        owned.end(None);
+        writer.write(&mut owned, &never).await.unwrap();
+        assert_eq!(output.writes() - writes, 2);
+        assert_eq!(&output.bytes()[head.len()..], "givenowned");
+        assert!(writer.is_reusable());
+
+        // Its end is checked once its last data is sent.
+        writer.begin_request(&metadata, &never).await.unwrap();
+        let mut short = Frame::new();
+        short.extend(b"short");
+        short.end(None);
+        assert!(matches!(
+            writer.write(&mut short, &never).await,
+            Err(Error::LengthMismatch)
+        ));
+    });
 }
 
 // HTTP/1.0 has no chunked framing, so a request body of known length is sent with it, and any trailers it produces are dropped.
@@ -1123,5 +1188,101 @@ fn closing_either_client_lane_ends_its_use() {
         let mut reader = response_reader(b"HTTP/1.1 204 No Content\r\n\r\n");
         reader.close().await.unwrap();
         assert!(!reader.is_reusable());
+    });
+}
+
+// A detached response body reads from the reader its head came from, one read
+// at a time, as its IncomingBody would.
+#[test]
+fn detached_response_bodies_read_through_their_reader() {
+    block_on(async {
+        let never = Cancellation::never();
+        for (bytes, length, trailers) in [
+            (
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"[..],
+                Some(5),
+                false,
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n"[..],
+                None,
+                true,
+            ),
+        ] {
+            let bytes: &'static [u8] = Box::leak(bytes.to_vec().into_boxed_slice());
+            let mut reader = response_reader(bytes);
+            let (metadata, mut body) = reader
+                .read_response_detached(&get(), &mut observer(), &never)
+                .await
+                .unwrap();
+            assert_eq!(metadata.status.as_u16(), 200);
+            assert_eq!(body.length(), length);
+            assert_eq!(body.may_have_trailers(), trailers);
+            assert!(!body.is_empty());
+            let mut frame = Frame::new();
+            // A cancelled read takes nothing.
+            let cancelled = Cancellation::new();
+            cancelled.cancel();
+            assert!(matches!(
+                reader.read_body(&mut body, &mut frame, &cancelled).await,
+                Err(Error::Cancelled)
+            ));
+            assert!(frame.is_empty());
+            let mut received = Vec::new();
+            while !frame.is_end() {
+                if !reader.try_read_body(&mut body, &mut frame).unwrap() {
+                    reader.read_body(&mut body, &mut frame, &never).await.unwrap();
+                }
+                received.extend_from_slice(frame.data());
+                frame.advance(frame.len());
+            }
+            assert_eq!(received, b"hello");
+            drop(body);
+            assert!(reader.is_reusable());
+        }
+    });
+}
+
+// A detached body is read only with the reader whose head it follows.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "a detached body is read with the reader it came from")]
+fn detached_bodies_read_with_another_reader_panic() {
+    block_on(async {
+        let never = Cancellation::never();
+        let response = &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"[..];
+        let mut reader = response_reader(response);
+        let (_, mut body) = reader
+            .read_response_detached(&get(), &mut observer(), &never)
+            .await
+            .unwrap();
+        let mut other = response_reader(response);
+        let _ = other.try_read_body(&mut body, &mut Frame::new());
+    });
+}
+
+// Dropping or closing a detached body before its end abandons the exchange.
+#[test]
+fn unfinished_detached_response_bodies_abandon_their_exchange() {
+    block_on(async {
+        let never = Cancellation::never();
+        for close in [false, true] {
+            let mut reader = response_reader(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe");
+            let (_, mut body) = reader
+                .read_response_detached(&get(), &mut observer(), &never)
+                .await
+                .unwrap();
+            if close {
+                body.close();
+                let mut frame = Frame::new();
+                reader
+                    .read_body(&mut body, &mut frame, &never)
+                    .await
+                    .unwrap();
+                assert!(frame.is_end());
+            }
+            drop(body);
+            assert!(!reader.is_reusable());
+        }
     });
 }

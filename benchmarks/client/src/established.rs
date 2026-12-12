@@ -192,7 +192,7 @@ impl ConnectionClient for HyperConnection {
                 check_data(&mut offset, &data)?;
             }
         }
-        if offset != PAYLOAD.len() {
+        if offset != payload().len() {
             return Err("truncated response".into());
         }
         Ok(())

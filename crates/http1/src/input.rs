@@ -591,6 +591,68 @@ pub(crate) struct BodyState {
     forbid_content: bool,
 }
 
+impl<R> IncomingBody<'_, R> {
+    /// The body's framing state, apart from its input, which it no longer
+    /// abandons when dropped; the detached body does.
+    pub(crate) fn detach(mut self) -> DetachedBody {
+        // A finished placeholder, which dropping `self` leaves alone.
+        let finished = BodyState {
+            exchange: self.state.exchange.clone(),
+            framing: Framing::Fixed(0),
+            length: None,
+            complete: true,
+            closed: true,
+            raw: false,
+            forbid_content: false,
+        };
+        DetachedBody {
+            state: std::mem::replace(&mut self.state, finished),
+        }
+    }
+}
+
+/// A response body apart from the [`ResponseReader`](crate::ResponseReader)
+/// whose head it follows, so that its owner keeps the reader elsewhere and
+/// reads the body with [`ResponseReader::read_body`](crate::ResponseReader::read_body),
+/// one borrow of the reader at a time, as a client's streaming response body
+/// does. It frames input as [`IncomingBody`] does, and is read only with the
+/// reader it came from. Dropping it unfinished abandons its exchange, as
+/// dropping an `IncomingBody` does.
+pub struct DetachedBody {
+    pub(crate) state: BodyState,
+}
+
+impl DetachedBody {
+    /// Whether this body follows the head of `latest`, its reader's latest
+    /// exchange.
+    pub(crate) fn follows(&self, latest: Option<&Exchange>) -> bool {
+        latest
+            .and_then(|latest| latest.state.as_ref())
+            .map(Arc::as_ptr)
+            == self.state.exchange.state.as_ref().map(Arc::as_ptr)
+    }
+    pub fn length(&self) -> Option<u64> {
+        self.state.length()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.state.is_empty()
+    }
+    pub fn may_have_trailers(&self) -> bool {
+        self.state.may_have_trailers()
+    }
+    /// Stop reading: later reads end the body, and an unfinished exchange is
+    /// not reused.
+    pub fn close(&mut self) {
+        self.state.close();
+    }
+}
+
+impl Drop for DetachedBody {
+    fn drop(&mut self) {
+        self.state.abandon_unfinished();
+    }
+}
+
 impl<'a, R: ReadableStream> IncomingBody<'a, R> {
     pub(crate) fn new(
         input: &'a mut RequestReader<R>,

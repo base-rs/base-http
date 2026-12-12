@@ -703,6 +703,22 @@ impl<'a> Frame<'a> {
         &mut self.own_mut()[start..finish]
     }
 
+    /// All the data, in its two segments in order: the own buffer's, then the
+    /// given segment; either may be empty. A writer sends both in one
+    /// vectored write, then advances past what it accepted.
+    #[inline]
+    pub fn segments(&self) -> [&[u8]; 2] {
+        // An open slot's zeros would be sent.
+        assert!(self.slot.is_none(), "segments with a slot open");
+        // An empty own buffer may not reach its room in front.
+        let own = if self.finish > self.start {
+            &self.own()[self.start..self.finish]
+        } else {
+            &[]
+        };
+        [own, self.given.bytes()]
+    }
+
     /// Drop `n` bytes from the front, as a writer does with what it sent.
     #[inline]
     pub fn advance(&mut self, mut n: usize) {

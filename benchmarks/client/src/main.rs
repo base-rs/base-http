@@ -3,7 +3,7 @@
 
 use base_http::{
     Method, Request, RequestMetadata,
-    body::{EmptyBody, Frame, ReadableBody},
+    body::{BufferedBody, EmptyBody, Frame, ReadableBody},
 };
 use base_http_client::{Client as BaseClient, Endpoint, Options};
 use base_scheduler::{Cancellation, Clock, Parent, Spawn, SpawnScoped};
@@ -28,7 +28,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -39,7 +39,27 @@ mod established;
 mod pool;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-const PAYLOAD: &[u8] = b"Hello World";
+/// The response body: `Hello World` by default, or `--payload` bytes of a
+/// repeating pattern.
+static PAYLOAD: OnceLock<Bytes> = OnceLock::new();
+fn payload() -> &'static Bytes {
+    PAYLOAD
+        .get()
+        .expect("the payload is set before serving or requesting")
+}
+/// The request body: none by default, or `--upload` bytes of the same
+/// pattern, written or given in pieces of `UPLOAD_PIECE` bytes.
+static UPLOAD: OnceLock<Vec<u8>> = OnceLock::new();
+const UPLOAD_PIECE: usize = 16 * 1024;
+fn upload() -> &'static [u8] {
+    UPLOAD.get().map_or(&[], Vec::as_slice)
+}
+fn make_payload(size: Option<usize>) -> Bytes {
+    match size {
+        None => Bytes::from_static(b"Hello World"),
+        Some(size) => (0..size).map(|index| (index % 251) as u8).collect(),
+    }
+}
 
 #[derive(Clone)]
 struct Args {
@@ -54,6 +74,13 @@ struct Args {
     concurrency: usize,
     seconds: f64,
     warmup: f64,
+    /// The response body's size, from `--payload`.
+    payload: Option<usize>,
+    /// The request body's size, from `--upload`.
+    upload: Option<usize>,
+    /// Upload without a declared length, from `--chunked`; `base-call`'s
+    /// buffered body declares its length regardless.
+    chunked: bool,
 }
 impl Args {
     fn parse() -> Result<Self> {
@@ -69,6 +96,9 @@ impl Args {
             concurrency: 1,
             seconds: 5.0,
             warmup: 1.0,
+            payload: None,
+            upload: None,
+            chunked: false,
         };
         while let Some(flag) = args.next() {
             match flag.as_str() {
@@ -84,6 +114,11 @@ impl Args {
                 }
                 "--seconds" => config.seconds = args.next().ok_or("missing seconds")?.parse()?,
                 "--warmup" => config.warmup = args.next().ok_or("missing warmup")?.parse()?,
+                "--upload" => config.upload = Some(args.next().ok_or("missing upload")?.parse()?),
+                "--chunked" => config.chunked = true,
+                "--payload" => {
+                    config.payload = Some(args.next().ok_or("missing payload")?.parse()?)
+                }
                 _ => return Err(format!("unknown flag {flag}").into()),
             }
         }
@@ -156,7 +191,7 @@ fn histogram() -> Histogram<u64> {
     Histogram::new_with_bounds(1, 60_000_000_000, 3).unwrap()
 }
 fn check_data(offset: &mut usize, bytes: &[u8]) -> Result<()> {
-    if PAYLOAD.get(*offset..*offset + bytes.len()) != Some(bytes) {
+    if payload().get(*offset..*offset + bytes.len()) != Some(bytes) {
         return Err("incorrect response data".into());
     }
     *offset += bytes.len();
@@ -178,6 +213,7 @@ struct Base<'a> {
     client: BaseClient<'a>,
     direct: bool,
     fresh: bool,
+    chunked: bool,
 }
 impl BenchClient for Base<'_> {
     async fn settle(&self) -> Result<()> {
@@ -188,15 +224,37 @@ impl BenchClient for Base<'_> {
     }
     async fn request(&self) -> Result<()> {
         let cancel = Cancellation::never();
-        let mut metadata = RequestMetadata::new(Method::GET);
+        let upload = upload();
+        let mut metadata = RequestMetadata::new(if upload.is_empty() {
+            Method::GET
+        } else {
+            Method::POST
+        });
         metadata.path = Some("/hello".into());
-        metadata.content_length = Some(0);
+        metadata.content_length = (!self.chunked).then_some(upload.len() as u64);
         if self.fresh {
             metadata.persistent = Some(false);
         }
         if self.direct {
-            let request = self.client.open_request(metadata, &cancel).await?;
+            let mut request = self.client.open_request(metadata, &cancel).await?;
+            // A producer's frame, filled from its own buffer for each write.
+            let mut frame = Frame::new();
+            for piece in upload.chunks(UPLOAD_PIECE) {
+                frame.extend(piece);
+                request.write(&mut frame, &cancel).await?;
+            }
             let response = request.finish(&cancel).await?;
+            if response.status.as_u16() != 200 {
+                return Err("incorrect status".into());
+            }
+            consume_base(response.body).await
+        } else if !upload.is_empty() {
+            // A body giving its data, shared, as a proxied body does.
+            let body = BufferedBody::new(upload.chunks(UPLOAD_PIECE));
+            let response = self
+                .client
+                .call(Request::from_parts(metadata, body), &cancel)
+                .await?;
             if response.status.as_u16() != 200 {
                 return Err("incorrect status".into());
             }
@@ -230,7 +288,7 @@ async fn consume_base(mut body: impl ReadableBody) -> Result<()> {
             break;
         }
     }
-    if offset != PAYLOAD.len() {
+    if offset != payload().len() {
         return Err("truncated response".into());
     }
     Ok(())
@@ -275,7 +333,7 @@ impl BenchClient for Hyper {
                 check_data(&mut offset, &data)?;
             }
         }
-        if offset != PAYLOAD.len() {
+        if offset != payload().len() {
             return Err("truncated response".into());
         }
         Ok(())
@@ -383,6 +441,7 @@ where
         client,
         direct: args.implementation == "base-open",
         fresh: args.fresh,
+        chunked: args.chunked,
     };
     let lifetime = Cancellation::new();
     let work = async {
@@ -428,10 +487,27 @@ where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
-        assert_eq!(request.method(), hyper::Method::GET);
+        let expected = if upload().is_empty() {
+            hyper::Method::GET
+        } else {
+            hyper::Method::POST
+        };
+        assert_eq!(request.method(), expected);
         assert_eq!(request.uri().path(), "/hello");
-        requests.fetch_add(1, Ordering::Relaxed);
-        async { Ok::<_, Infallible>(hyper::Response::new(Full::new(Bytes::from_static(PAYLOAD)))) }
+        let requests = requests.clone();
+        async move {
+            let body = request
+                .into_body()
+                .collect()
+                .await
+                .map_err(std::io::Error::other)?
+                .to_bytes();
+            if body != upload() {
+                return Err(std::io::Error::other("incorrect request body"));
+            }
+            requests.fetch_add(1, Ordering::Relaxed);
+            Ok(hyper::Response::new(Full::new(payload().clone())))
+        }
     });
     hyper::server::conn::http1::Builder::new()
         .serve_connection(TokioIo::new(io), service)
@@ -495,6 +571,19 @@ fn main() -> Result<()> {
             .init();
     }
     let args = Args::parse()?;
+    PAYLOAD
+        .set(make_payload(args.payload))
+        .expect("the payload is set once");
+    if let Some(size) = args.upload {
+        if args.role == "client"
+            && !matches!(args.implementation.as_str(), "base-open" | "base-call")
+        {
+            return Err("only base-open and base-call upload".into());
+        }
+        UPLOAD
+            .set(make_payload(Some(size)).to_vec())
+            .expect("the upload is set once");
+    }
     match args.role.as_str() {
         "pool" => {
             futures_lite::future::block_on(pool::run(&args)).map(|result| println!("{result}"))

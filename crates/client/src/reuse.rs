@@ -2,8 +2,9 @@
 // Copyright, 2026, by Samuel Williams.
 
 //! Reuse storage for pinned operations, never their live state.
+use crate::sink::{IdleOwner, Owner};
 use crossbeam_utils::atomic::AtomicCell;
-use futures_util::{Sink, Stream};
+use futures_util::Sink;
 use pin_project_lite::pin_project;
 use std::{
     future::Future,
@@ -61,7 +62,7 @@ pin_project! {
     }
 }
 impl<F> Entry<F> {
-    fn work(self: Pin<&mut Self>) -> Pin<&mut F> {
+    pub(crate) fn work(self: Pin<&mut Self>) -> Pin<&mut F> {
         match self.project().work.project() {
             SlotProjection::Occupied { work } => work,
             SlotProjection::Empty => unreachable!("idle operation polled"),
@@ -91,12 +92,6 @@ impl<F: Future> Future for Entry<F> {
         self.work().poll(cx)
     }
 }
-impl<F: Stream> Stream for Entry<F> {
-    type Item = F::Item;
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.work().poll_next(cx)
-    }
-}
 impl<F: Sink<T>, T> Sink<T> for Entry<F> {
     type Error = F::Error;
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -113,6 +108,12 @@ impl<F: Sink<T>, T> Sink<T> for Entry<F> {
     }
 }
 
+impl<F: IdleOwner> IdleOwner for Entry<F> {
+    fn idle_owner(self: Pin<&mut Self>) -> &mut dyn Owner {
+        self.work().idle_owner()
+    }
+}
+
 /// Owning handle whose drop clears the operation and returns its allocation.
 /// The operation itself remains pinned until it has been dropped in place.
 pub(crate) struct Reused<T: Recycle + ?Sized>(Option<Pin<Box<T>>>);
@@ -126,16 +127,22 @@ impl<T: Recycle + ?Sized> Drop for Reused<T> {
         self.0.take().unwrap().recycle();
     }
 }
+impl<T: Recycle + ?Sized> Reused<T> {
+    /// The operation, pinned where it lives.
+    pub(crate) fn pinned(&mut self) -> Pin<&mut T> {
+        self.0.as_mut().unwrap().as_mut()
+    }
+}
+impl<T: IdleOwner + Recycle + ?Sized> Reused<T> {
+    /// The sink's owner, which is reached only while no write is in progress.
+    pub(crate) fn idle_owner(&mut self) -> &mut dyn Owner {
+        self.0.as_mut().unwrap().as_mut().idle_owner()
+    }
+}
 impl<T: Future + Recycle + ?Sized> Future for Reused<T> {
     type Output = T::Output;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.0.as_mut().unwrap().as_mut().poll(cx)
-    }
-}
-impl<T: Stream + Recycle + ?Sized> Stream for Reused<T> {
-    type Item = T::Item;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.as_mut().unwrap().as_mut().poll_next(cx)
     }
 }
 impl<T: Sink<I> + Recycle + ?Sized, I> Sink<I> for Reused<T> {

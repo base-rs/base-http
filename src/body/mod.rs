@@ -133,6 +133,7 @@
 use base_scheduler::Cancellation;
 use std::future::Future;
 
+mod boxed;
 mod buffered;
 mod empty;
 mod error;
@@ -141,6 +142,7 @@ pub(crate) mod frame;
 mod head;
 mod writable;
 
+pub use boxed::{BoxedBody, BoxedRead, DynReadableBody};
 pub use buffered::BufferedBody;
 pub use empty::EmptyBody;
 pub use error::BodyError;
@@ -218,8 +220,11 @@ pub trait ReadableBody: Send {
 
     /// Add data that is ready without waiting, as [`read`](Self::read) does,
     /// returning whether any was added or the end marked; false for a full
-    /// frame. Consumers try it before `read`, which saves creating a read's
-    /// future for input already buffered, and wrappers forward it.
+    /// frame. It takes only what the body already holds in memory, such as a
+    /// connection's buffered input, and performs no I/O, so trying it costs
+    /// little even when it finds nothing. Consumers try it before `read`,
+    /// which saves creating a read's future for input already buffered, and
+    /// wrappers forward it.
     ///
     /// A writer batches only what this adds: when it adds nothing, HTTP/1's
     /// writer sends what it has batched before reading, since a read may

@@ -110,6 +110,18 @@ impl WritableStream for Output {
         self.bytes.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
     }
+    // One transfer of the slices' bytes, as `writev` makes.
+    async fn write_vectored(
+        &mut self,
+        slices: &[io::IoSlice<'_>],
+        cancellation: &Cancellation,
+    ) -> OperationResult<usize> {
+        let bytes: Vec<u8> = slices
+            .iter()
+            .flat_map(|slice| slice.iter().copied())
+            .collect();
+        self.write(&bytes, cancellation).await
+    }
     async fn flush(&mut self, cancellation: &Cancellation) -> OperationResult<()> {
         cancellation.check()?;
         if self.fail_flush {

@@ -1,8 +1,8 @@
 # HTTP/1 client comparison
 
-Measured results: [initial comparison](results-20261028.md), [performance changes](performance-20261028.md), [connection-owned state](connection-state-20261028.md), [TLS progress](tls-progress-20261028.md), [exchange allocations](exchange-overhead-20261029.md), [operation storage reuse](exchange-reuse-20261029.md), [full comparison rerun](full-rerun-20261029.md), [M6 rerun](connection-placement-20261123.md), [the gap at 32 connections](client-gap-20261124.md) and [response heads parsed in one pass](response-parse-20261130.md).
+Measured results: [initial comparison](results-20261028.md), [performance changes](performance-20261028.md), [connection-owned state](connection-state-20261028.md), [TLS progress](tls-progress-20261028.md), [exchange allocations](exchange-overhead-20261029.md), [operation storage reuse](exchange-reuse-20261029.md), [full comparison rerun](full-rerun-20261029.md), [M6 rerun](connection-placement-20261123.md), [the gap at 32 connections](client-gap-20261124.md), [response heads parsed in one pass](response-parse-20261130.md), [responses read into the caller's frame](response-frames-20261213.md) and [uploads read into frames and sent with vectored writes](upload-frames-20261213.md).
 
-This compares the current `base-http-client` prototype with Hyper/Tokio against the same independent Hyper HTTP/1 server process. Both HTTP and HTTPS use loopback TCP. The payload is a static 11-byte `Hello World` response to `GET /hello`, with the entire status/body checked on every request.
+This compares the current `base-http-client` prototype with Hyper/Tokio against the same independent Hyper HTTP/1 server process. Both HTTP and HTTPS use loopback TCP. The payload is a static 11-byte `Hello World` response to `GET /hello`, or `--payload` bytes of a repeating pattern, with the entire status/body checked on every request.
 
 The high-level client paths are:
 
