@@ -122,21 +122,27 @@ fn closed(peer: &mut BufReader<TcpStream>) -> bool {
     }
 }
 
-// The listener is closed once serving stops accepting, which follows the stop.
-fn refused(address: SocketAddr) -> bool {
+// Whether the listener is closed, which follows the stop once serving stops
+// accepting, found by connecting until a connection is refused, with how many
+// probes connected before then. A probe that connects may be accepted, and
+// counted as a connection served, before the listener closes.
+fn refused(address: SocketAddr) -> Option<u64> {
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut connected = 0;
     while Instant::now() < deadline {
         match TcpStream::connect(address) {
-            Err(error) if error.kind() == ErrorKind::ConnectionRefused => return true,
-            _ => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) if error.kind() == ErrorKind::ConnectionRefused => return Some(connected),
+            Ok(_) => connected += 1,
+            Err(_) => {}
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    false
+    None
 }
 
 #[test]
 fn a_stop_closes_idle_connections_and_finishes_an_exchange_in_progress_with_connection_close() {
-    let (statistics, ()) = serve(|address, cancellation, release, started| {
+    let (statistics, probes) = serve(|address, cancellation, release, started| {
         let mut idle = connect(address);
         request(&mut idle, "/");
         let response = head(&mut idle);
@@ -150,15 +156,18 @@ fn a_stop_closes_idle_connections_and_finishes_an_exchange_in_progress_with_conn
         assert!(cancellation.cancel_by(Some(Instant::now() + Duration::from_secs(10))));
 
         assert!(closed(&mut idle));
-        assert!(refused(address));
+        let probes = refused(address).expect("the listener closes");
         release.cancel();
         let response = head(&mut slow);
         assert_eq!(response.status, 200);
         assert_eq!(response.get("connection"), Some("close"));
         assert_eq!(body(&mut slow, &response).0, b"done");
         assert!(closed(&mut slow));
+        probes
     });
-    assert_eq!(statistics.connections, 2);
+    // The two connections served, and any probe accepted before the listener
+    // closed, which sends no request.
+    assert!((2..=2 + probes).contains(&statistics.connections));
     assert_eq!(statistics.requests, 2);
     assert_eq!(statistics.failed_connections, 0);
     assert_eq!(statistics.forced_connections, 0);
