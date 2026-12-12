@@ -407,3 +407,31 @@ fn prepending_before_the_first_read_allocates_the_room_in_front() {
     assert!(frame.prepend(b"ab"));
     assert_eq!(frame.data(), b"ab");
 }
+
+#[test]
+fn a_frame_grows_by_doubling_and_keeps_what_it_grew_when_emptied() {
+    // A head in small pieces grows the buffer in few steps.
+    let mut frame = Frame::new().with_front(20);
+    let mut growths = 0;
+    let mut length = own_length(&frame);
+    for _ in 0..64 {
+        frame.extend(b"name: value\r\n");
+        if own_length(&frame) != length {
+            growths += 1;
+            length = own_length(&frame);
+        }
+    }
+    assert!(growths <= 8, "{growths}");
+    // A batch under 16 KiB, as a writer sends it once it is full, then a
+    // read: emptying it keeps the buffer, so the next batch does not grow it
+    // again.
+    frame.advance(frame.len());
+    for _ in 0..3 {
+        frame.extend(&[1; 16 * 1024 - 100]);
+        let n = frame.spare().len();
+        frame.filled(n);
+        let grown = own_length(&frame);
+        frame.advance(frame.len());
+        assert_eq!(own_length(&frame), grown);
+    }
+}

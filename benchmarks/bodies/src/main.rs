@@ -45,6 +45,8 @@ use std::{
 
 // Transport reads, as system calls would be counted.
 static READS: AtomicU64 = AtomicU64::new(0);
+// Transport writes, counted as `READS` is.
+static WRITES: AtomicU64 = AtomicU64::new(0);
 
 const STEP: usize = 256 * 1024;
 
@@ -92,6 +94,7 @@ impl Sink {
         black_box(&self.scratch);
         self.written += n;
         self.writes += 1;
+        WRITES.fetch_add(1, Ordering::Relaxed);
         n
     }
 }
@@ -122,6 +125,7 @@ fn measure(case: &str, size: usize, budget: Duration, mut round: impl FnMut() ->
     }
     let (mut units, mut bytes, mut elapsed) = (0, 0, Duration::ZERO);
     READS.store(0, Ordering::Relaxed);
+    WRITES.store(0, Ordering::Relaxed);
     while elapsed < budget {
         let start = Instant::now();
         let (u, b) = round();
@@ -131,10 +135,11 @@ fn measure(case: &str, size: usize, budget: Duration, mut round: impl FnMut() ->
     }
     let seconds = elapsed.as_secs_f64();
     println!(
-        "{{\"case\":\"{case}\",\"size\":{size},\"units\":{units},\"ns_per_unit\":{:.2},\"gib_per_second\":{:.3},\"reads_per_unit\":{:.2}}}",
+        "{{\"case\":\"{case}\",\"size\":{size},\"units\":{units},\"ns_per_unit\":{:.2},\"gib_per_second\":{:.3},\"reads_per_unit\":{:.2},\"writes_per_unit\":{:.2}}}",
         seconds * 1e9 / units as f64,
         bytes as f64 / seconds / (1u64 << 30) as f64,
         READS.load(Ordering::Relaxed) as f64 / units as f64,
+        WRITES.load(Ordering::Relaxed) as f64 / units as f64,
     );
 }
 
@@ -194,7 +199,11 @@ fn read(budget: Duration) {
 fn forward(budget: Duration) {
     let body = vec![7u8; 64 << 20];
     let bytes = body.len() as u64;
-    for (framing, chunk) in [("length", None), ("chunked", Some(64 * 1024))] {
+    for (framing, chunk) in [
+        ("length", None),
+        ("chunked", Some(64 * 1024)),
+        ("chunked-8k", Some(8 * 1024)),
+    ] {
         let input = request(&body, chunk);
         let mut sink = Sink::new();
         measure(&format!("forward-{framing}"), 0, budget, || {

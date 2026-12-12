@@ -1,0 +1,3 @@
+{"case":"forward-length","size":0,"units":526,"ns_per_unit":1903168.48,"gib_per_second":32.840,"reads_per_unit":4097.00,"writes_per_unit":4097.00}
+{"case":"forward-chunked","size":0,"units":402,"ns_per_unit":2490409.45,"gib_per_second":25.096,"reads_per_unit":4097.00,"writes_per_unit":11264.00}
+{"case":"forward-chunked-8k","size":0,"units":281,"ns_per_unit":3560420.07,"gib_per_second":17.554,"reads_per_unit":4101.00,"writes_per_unit":8196.00}

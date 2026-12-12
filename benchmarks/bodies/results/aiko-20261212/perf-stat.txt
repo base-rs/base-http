@@ -1,0 +1,78 @@
+# perf stat -x, -e instructions:u,cycles:u taskset -c 3 <binary> 1 <case>, five rounds alternating, per unit (body or request).
+# step1: bda72ce; step2: this branch, 20 bytes of room in front of the writer's frame; step2-front64: the same with with_front(64).
+# round tree case instructions cycles
+1 step1 forward-length 10283830 5912651
+1 step1 small-length-kept 3629 1460
+1 step1 small-chunked-kept 4637 1840
+1 step2 forward-length 9737249 6084490
+1 step2 small-length-kept 3614 1512
+1 step2 small-chunked-kept 4622 1808
+1 step2-front64 forward-length 9739045 6345035
+2 step1 forward-length 10283419 5959834
+2 step1 small-length-kept 3629 1519
+2 step1 small-chunked-kept 4637 1831
+2 step2 forward-length 9740256 6531943
+2 step2 small-length-kept 3614 1481
+2 step2 small-chunked-kept 4622 1809
+2 step2-front64 forward-length 9739876 6463957
+3 step1 forward-length 10282841 5871198
+3 step1 small-length-kept 3629 1465
+3 step1 small-chunked-kept 4637 1790
+3 step2 forward-length 9737389 6104760
+3 step2 small-length-kept 3614 1498
+3 step2 small-chunked-kept 4622 1832
+3 step2-front64 forward-length 9740573 6571521
+4 step1 forward-length 10282578 5830614
+4 step1 small-length-kept 3629 1488
+4 step1 small-chunked-kept 4637 1772
+4 step2 forward-length 9737295 6087963
+4 step2 small-length-kept 3613 1475
+4 step2 small-chunked-kept 4622 1828
+4 step2-front64 forward-length 9740195 6513195
+5 step1 forward-length 10282796 5865979
+5 step1 small-length-kept 3629 1501
+5 step1 small-chunked-kept 4637 1843
+5 step2 forward-length 9740801 6615386
+5 step2 small-length-kept 3614 1476
+5 step2 small-chunked-kept 4622 1834
+5 step2-front64 forward-length 9738593 6276348
+
+# perf stat -x, -e cycles:u taskset -c 3 <binary> 1 forward-length, five rounds alternating, cycles per body.
+# step1: bda72ce; frontN: this branch with with_front(N) for the writer's frame, 20 being the branch's own; front 0 is a measurement-only build, since chunked output needs the room.
+# Rounds vary by close to the differences between trees, as front48's one round of 7.04 M against about 6.1-6.2 M shows; compare medians.
+# tree cycles
+step1 5841842
+front0 6456856
+front16 5157828
+front20 6034190
+front32 6209308
+front48 7043495
+front64 6186298
+step1 5830001
+front0 6309359
+front16 5076302
+front20 6101615
+front32 6140860
+front48 6113643
+front64 6031865
+step1 5944068
+front0 6473035
+front16 5153631
+front20 6061788
+front32 6702145
+front48 6226217
+front64 6415754
+step1 5944807
+front0 6433624
+front16 5073885
+front20 6109163
+front32 6704016
+front48 6171800
+front64 6094624
+step1 5931794
+front0 6402501
+front16 5156679
+front20 6553608
+front32 6202656
+front48 6186386
+front64 5981144

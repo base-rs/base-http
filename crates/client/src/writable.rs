@@ -561,6 +561,17 @@ impl ReadableBody for StreamingResponseBody<'_> {
         self.empty = true;
         self.failure = error;
     }
+    /// The end of a body known to be empty or read to its end, which is all
+    /// it has ready without waiting.
+    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Error> {
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone());
+        }
+        if self.empty {
+            frame.end(None);
+        }
+        Ok(self.empty)
+    }
     async fn read(
         &mut self,
         frame: &mut Frame<'_>,

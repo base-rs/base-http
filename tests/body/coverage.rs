@@ -46,9 +46,15 @@ fn is_empty<B: ReadableBody>(body: &B) -> bool {
     body.is_empty()
 }
 
+// Whether `body` is ready, asked through the trait.
+fn is_ready<B: ReadableBody>(body: &B) -> bool {
+    body.is_ready()
+}
+
 #[test]
 fn borrowed_bodies_forward_emptiness() {
     let mut body = BufferedBody::from(b"data");
+    assert!(is_ready(&&mut body));
     assert!(!is_empty(&&mut body));
     body.close(None);
     assert!(is_empty(&&mut body));

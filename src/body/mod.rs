@@ -158,8 +158,9 @@ pub trait ReadableBody: Send {
 
     /// Whether another read can proceed without waiting for produced data.
     ///
-    /// This is a conservative batching hint. Terminal completion/error can also
-    /// be ready. It does not promise that an I/O operation will finish in one poll.
+    /// This is a conservative hint. Terminal completion/error can also be
+    /// ready. It does not promise that an I/O operation will finish in one
+    /// poll. Writers batch by [`try_read`](Self::try_read), not by this.
     fn is_ready(&self) -> bool {
         false
     }
@@ -228,8 +229,13 @@ pub trait ReadableBody: Send {
     /// Add data that is ready without waiting, as [`read`](Self::read) does,
     /// returning whether any was added or the end marked; false for a full
     /// frame. Consumers try it before `read`, which saves creating a read's
-    /// future for input already buffered, and wrappers forward it. A body that
-    /// is never ready this way need not provide it.
+    /// future for input already buffered, and wrappers forward it.
+    ///
+    /// A writer batches only what this adds: when it adds nothing, HTTP/1's
+    /// writer sends what it has batched before reading, since a read may
+    /// wait. A body that has data or its end ready reports it here, or its
+    /// first data is sent apart from the head; a body that is never ready
+    /// this way need not provide it.
     fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Self::Error> {
         let _ = frame;
         Ok(false)

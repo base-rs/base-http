@@ -65,3 +65,56 @@ Writes per response are the same as `main`'s throughout.
 The same trees, on hana. [`hello-http-closed.json`](results/hana-20261211/hello-http-closed.json) holds a recorded 10-round campaign of the hello benchmark's `http-closed` scenario, with the client on CPUs 1 and 2 and the server on CPU 3, and its predeclared rule: a variant regresses if its median change in server CPU time per request or median service time is worse than the range between two builds of `main`, in at least 8 of 10 rounds. No variant regresses by that rule. The epoll server's CPU time per request changed +2.3% (range ±3.9%) and its median service time +3.1% (±4.7%), each within its range but worse in 9 and 8 of 10 rounds, consistent with the small responses' cost above; io_uring's +0.4% (±3.3%) and +0.8% (±3.8%); epoll with a background thread −2.1% (±5.9%) and −1.1% (±3.7%).
 
 [`client-main.log`](results/hana-20261211/client-main.log) and [`client-branch.log`](results/hana-20261211/client-branch.log) hold the client benchmark, over TCP with reused connections, three runs of 3 seconds: requests per second changed from −4.8% to +1.3% across `open` and `call` at concurrency 1 and 32, with each run's range overlapping `main`'s, while Hyper, which neither tree changes, moved −1.0% to +0.6%, and its CPU time per request +2.5% at concurrency 1, against +3.3% and +3.9% for `base`.
+
+## Results: the second step, aiko, 2026-12-12
+
+The second step, HTTP/1's writer reading bodies into the frame that is its batch buffer, against the first step, `main` at `bda72ce`, and before body frames, `4da63f7` with [`before.patch`](results/aiko-20261212/before.patch) applied. On aiko, an AMD Ryzen 9 9950X3D on Linux 7.3.7 with Rust 1.100.1, otherwise idle, pinned to CPU 3, three runs of each, alternating; medians. hana was busy with a file transfer. All three trees ran this branch's harness, with `before.patch` applied to the tree before body frames. The JSON lines are in [`results/aiko-20261212`](results/aiko-20261212).
+
+| Reading a 64 MiB request body | Frame | Before frames | First step | Second step | Against before | Against the first step |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Content-Length` | 16 KiB | 835 µs | 589 µs | 593 µs | −29% | +1% |
+| `Content-Length` | 64 KiB | 880 µs | 816 µs | 823 µs | −7% | +1% |
+| Chunked, 8 KiB chunks | 16 KiB | 1.37 ms | 1.12 ms | 1.12 ms | −18% | 0% |
+| Chunked, 8 KiB chunks | 64 KiB | 1.37 ms | 1.12 ms | 1.12 ms | −18% | 0% |
+| Chunked, 64 KiB chunks | 16 KiB | 1.08 ms | 859 µs | 853 µs | −21% | −1% |
+| Chunked, 64 KiB chunks | 64 KiB | 1.09 ms | 937 µs | 928 µs | −15% | −1% |
+
+| Forwarding a 64 MiB body | Before frames | First step | Second step | Against before | Against the first step | Writes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Content-Length` | 1.87 ms | 1.11 ms | 1.14 ms | −39% | +3% | 4,097 → 4,097 → 4,097 |
+| Chunked, 64 KiB chunks | 2.42 ms | 1.89 ms | 1.52 ms | −37% | −19% | 11,264 → 11,264 → 4,097 |
+| Chunked, 8 KiB chunks | 3.50 ms | 3.10 ms | 2.29 ms | −35% | −26% | 8,196 → 8,196 → 4,101 |
+
+| 1,024 requests of 1 KiB, per request | Before frames | First step | Second step | Against before | Against the first step |
+| --- | --- | --- | --- | --- | --- |
+| `Content-Length`, frame kept | 279 ns | 272 ns | 276 ns | −1% | +1% |
+| `Content-Length`, frame for each | 279 ns | 295 ns | 300 ns | +7% | +2% |
+| Chunked, frame kept | 370 ns | 332 ns | 342 ns | −8% | +3% |
+| Chunked, frame for each | 369 ns | 356 ns | 365 ns | −1% | +3% |
+
+| Response, per response | Size | Before frames | First step | Second step | Against before | Against the first step |
+| --- | --- | --- | --- | --- | --- | --- |
+| Built for the response | 1 KiB | 271 ns | 286 ns | 256 ns | −6% | −11% |
+|  | 64 KiB | 1.55 µs | 1.14 µs | 1.09 µs | −30% | −4% |
+|  | 1 MiB | 212 µs | 109 µs | 109 µs | −49% | 0% |
+|  | 16 MiB | 1.08 ms | 594 µs | 594 µs | −45% | 0% |
+| Cached, shared | 1 KiB | 259 ns | 272 ns | 235 ns | −9% | −14% |
+|  | 64 KiB | 833 ns | 861 ns | 809 ns | −3% | −6% |
+|  | 1 MiB | 11.6 µs | 11.3 µs | 11.5 µs | −1% | +2% |
+|  | 16 MiB | 199 µs | 200 µs | 199 µs | 0% | 0% |
+| Static | 1 KiB | 245 ns | 256 ns | 233 ns | −5% | −9% |
+|  | 64 KiB | 793 ns | 838 ns | 781 ns | −1% | −7% |
+|  | 1 MiB | 11.6 µs | 11.2 µs | 11.2 µs | −4% | −1% |
+|  | 16 MiB | 200 µs | 199 µs | 199 µs | 0% | 0% |
+
+Writes per response are the same in all three throughout, and transport reads as in the first step.
+
+- **Responses** of 1 KiB cost 9–14% less than in the first step, and 5–9% less than before body frames, as each body is read into the batch after its head rather than into a frame and then copied into the batch; 64 KiB responses 4–7% less than in the first step.
+- **Forwarding** a chunked body costs 19–26% less than in the first step, sending each read in one write rather than two or three, as each chunk's closing line goes in front of the next size line. Forwarding a `Content-Length` body measures 3% more in every run, with 5% fewer instructions. Its cycles, in [`perf-stat.txt`](results/aiko-20261212/perf-stat.txt), depend on where the writer's data starts in its frame: 0 to 64 bytes of room in front range from 13% below the first step to 8% above it, not in order of the room, with the writer's work unchanged and the same instructions at 20 and 64 bytes. That is an alignment or layout effect whose cause is not isolated, likely how the frame's data falls against the buffers it is copied from and to, which real transports' copies may share; 20 bytes is what a chunk's size line needs.
+- **Reading** requests is unchanged from the first step, within 3%, with the same instructions and cycles for small requests in [`perf-stat.txt`](results/aiko-20261212/perf-stat.txt); the second step does not change the reader's code, though the frame it reads into changed.
+
+### The hello and client benchmarks
+
+The same trees, on aiko. [`hello-http-closed.json`](results/aiko-20261212/hello-http-closed.json) holds the server CPU time per request and service times of a recorded 10-round campaign of the hello benchmark's `http-closed` scenario, with the client on CPUs 1 and 2 and the server on CPU 3, and its predeclared rule: a variant regresses if its median change from `main`, the first step, in server CPU time per request or median service time is worse than the range between two builds of `main`, in at least 8 of 10 rounds. No variant regresses. The epoll server's CPU time per request and median service time changed −2.7% and −2.7%, better in all 10 rounds, and io_uring's −2.2% and −2.2%, while before body frames measured −2.2% and −2.0%, and −1.5% and −1.4%, so the second step recovers the first step's cost to the full server, about as much as before body frames measured; the server on Tokio's runtime changed −1.5% and −1.2%, against before body frames' −1.7% and −1.5%, and Hyper, which no tree changes, −2.0% and −3.1%, better in 9 of 10 rounds, so differences of this size between the second step and before body frames are within the campaign's noise. Epoll with a background thread changed +0.1% and −0.5%, within its range.
+
+[`client-before.log`](results/aiko-20261212/client-before.log), [`client-step1.log`](results/aiko-20261212/client-step1.log) and [`client-step2.log`](results/aiko-20261212/client-step2.log) hold the client benchmark, over TCP with reused connections, three runs of 3 seconds: requests per second changed from −1.0% to +1.4% against the first step across `open` and `call` at concurrency 1 and 32, and from −2.1% to −1.0% against before body frames, while Hyper, which no tree changes, moved from −1.6% to +0.4%; the client changes with the third step.
