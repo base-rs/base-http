@@ -17,7 +17,10 @@ import tempfile
 import tarfile
 import time
 
-BASELINE_IMPLEMENTATIONS = {"before-open": "base-open", "before-call": "base-call", "before-connection": "base-connection"}
+BASELINE_IMPLEMENTATIONS = {"before-open": "base-open", "before-call": "base-call", "before-connection": "base-connection",
+                            "before-proxy": "proxy"}
+# A proxy sits between the candidate's base-open client and the origin; the implementation names the proxy's build.
+PROXY_IMPLEMENTATIONS = {"proxy", "before-proxy"}
 
 
 def pinned(cpus):
@@ -42,7 +45,7 @@ def cpu_usage():
 
 
 def execute(binary, identity, out, implementation, tls, fresh, concurrency, seconds, warmup, baseline_binary=None,
-            client_cpus=None, server_cpus=None, payload=None, upload=None, chunked=False):
+            client_cpus=None, server_cpus=None, payload=None, upload=None, chunked=False, proxy_cpus=None):
     suffix = ["--tls"] if tls else []
     if payload is not None:
         suffix += ["--payload", str(payload)]
@@ -55,6 +58,8 @@ def execute(binary, identity, out, implementation, tls, fresh, concurrency, seco
                               preexec_fn=pinned(server_cpus))
     measured = None
     failure = None
+    proxy = None
+    proxy_cmd = None
     try:
         selector = selectors.DefaultSelector()
         selector.register(server.stdout, selectors.EVENT_READ)
@@ -67,6 +72,22 @@ def execute(binary, identity, out, implementation, tls, fresh, concurrency, seco
         address = ready.removeprefix("READY ")
         client_binary = baseline_binary if implementation in BASELINE_IMPLEMENTATIONS else binary
         wire_implementation = BASELINE_IMPLEMENTATIONS.get(implementation, implementation)
+        if implementation in PROXY_IMPLEMENTATIONS:
+            if tls:
+                raise RuntimeError("the proxy forwards cleartext only")
+            proxy_cmd = [str(client_binary), "proxy", "--origin", address, "--concurrency", str(concurrency)]
+            proxy = subprocess.Popen(proxy_cmd, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, preexec_fn=pinned(proxy_cpus))
+            selector = selectors.DefaultSelector()
+            selector.register(proxy.stdout, selectors.EVENT_READ)
+            if not selector.select(timeout=10):
+                raise RuntimeError("proxy did not become ready")
+            selector.close()
+            ready = proxy.stdout.readline().strip()
+            if not ready.startswith("READY "):
+                raise RuntimeError(f"invalid proxy startup: {ready!r}")
+            address = ready.removeprefix("READY ")
+            client_binary, wire_implementation = binary, "base-open"
         client_cmd = [str(client_binary), "client", "--implementation", wire_implementation,
                       "--address", address, "--identity", str(identity), "--concurrency", str(concurrency),
                       "--seconds", str(seconds), "--warmup", str(warmup), *suffix]
@@ -81,9 +102,29 @@ def execute(binary, identity, out, implementation, tls, fresh, concurrency, seco
         measured["implementation"] = implementation
         measured["client_command"] = client_cmd
         measured["server_command"] = server_cmd
+        if proxy is not None:
+            # A closed standard input stops the proxy, which reports what it forwarded.
+            proxy.stdin.close()
+            stdout, stderr = proxy.communicate(timeout=20)
+            out.with_suffix(".proxy.stderr").write_text(stderr)
+            if proxy.returncode:
+                raise RuntimeError(f"proxy failed ({proxy.returncode}): {stderr}")
+            stats = [json.loads(line.removeprefix("STATS ")) for line in stdout.splitlines() if line.startswith("STATS ")]
+            if len(stats) != 1 or stats[0]["failures"]:
+                raise RuntimeError(f"invalid proxy statistics: {stats}, {stderr}")
+            stats = stats[0]
+            if stats["requests"] != measured["requests"] + measured["warmup_requests"]:
+                raise RuntimeError(f"proxy accounting mismatch: {stats}, {measured}")
+            measured["proxy"] = stats
+            measured["proxy_command"] = proxy_cmd
+            # Including warmup, every request alike.
+            measured["proxy_cpu_us_per_request"] = (stats["user_seconds"] + stats["system_seconds"]) * 1e6 / stats["requests"]
     except Exception as error:
         failure = error
     finally:
+        if proxy is not None and proxy.poll() is None:
+            proxy.kill()
+            proxy.communicate()
         before_join = cpu_usage()
         server.send_signal(signal.SIGTERM)
         try:
@@ -120,7 +161,9 @@ def summarize(rows):
     summary = []
     for (tls, fresh, concurrency, implementation), samples in sorted(groups.items()):
         entry = dict(tls=tls, fresh=fresh, concurrency=concurrency, implementation=implementation, runs=len(samples))
-        for metric in ["requests_per_second", "client_cpu_us_per_request"]:
+        for metric in ["requests_per_second", "client_cpu_us_per_request", "proxy_cpu_us_per_request"]:
+            if not all(metric in row for row in samples):
+                continue
             values = [row[metric] for row in samples]
             entry[metric] = dict(median=statistics.median(values), min=min(values), max=max(values))
         entry["p50_us_median"] = statistics.median(row["latency_us"]["p50"] for row in samples)
@@ -211,9 +254,10 @@ def main():
     parser.add_argument("--fresh-cooldown", type=float, default=10,
                         help="Pause before fresh-connection samples to limit macOS TIME_WAIT pressure")
     parser.add_argument("--implementations", default="base-open,base-call,hyper",
-                        help="A `-spawned` suffix on base-open or base-call runs the client's connections as tasks of a scope")
+                        help="A `-spawned` suffix on base-open or base-call runs the client's connections as tasks of a scope; proxy and before-proxy put a proxy of that build between base-open and the origin")
     parser.add_argument("--client-cpus", type=cpu_set, default=set(), help="Pin every client to these CPUs, such as 1 (Linux)")
     parser.add_argument("--server-cpus", type=cpu_set, default=set(), help="Pin every server to these CPUs, such as 2,3 (Linux)")
+    parser.add_argument("--proxy-cpus", type=cpu_set, default=set(), help="Pin every proxy to these CPUs, such as 2 (Linux)")
     options = parser.parse_args()
     rustc = subprocess.check_output([*toolchain("rustc", options.toolchain), "-Vv"], text=True)
     options.output.mkdir(parents=True, exist_ok=False)
@@ -264,10 +308,11 @@ def main():
                         row = execute(binary, Path(identity), options.output / label, implementation, tls, fresh, concurrency,
                                       options.fresh_seconds if fresh else options.seconds, options.warmup, options.baseline_binary,
                                       options.client_cpus, options.server_cpus, options.payload, options.upload,
-                                      options.chunked)
+                                      options.chunked, options.proxy_cpus)
                         row["repetition"] = repetition + 1
                         rows.append(row)
-                        print(f'{label}: {row["requests_per_second"]:.0f} req/s, {row["client_cpu_us_per_request"]:.2f} CPU us/req, {row["server"]["connections"]} connections', flush=True)
+                        proxy = f', proxy {row["proxy_cpu_us_per_request"]:.2f} CPU us/req' if "proxy" in row else ""
+                        print(f'{label}: {row["requests_per_second"]:.0f} req/s, {row["client_cpu_us_per_request"]:.2f} CPU us/req{proxy}, {row["server"]["connections"]} connections', flush=True)
                         (options.output / "summary.json").write_text(json.dumps(summarize(rows), indent=2) + "\n")
         (options.output / "summary.json").write_text(json.dumps(summarize(rows), indent=2) + "\n")
 

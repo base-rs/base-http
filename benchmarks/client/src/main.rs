@@ -37,6 +37,7 @@ use std::{
 mod allocation;
 mod established;
 mod pool;
+mod proxy;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// The response body: `Hello World` by default, or `--payload` bytes of a
@@ -81,6 +82,8 @@ struct Args {
     /// Upload without a declared length, from `--chunked`; `base-call`'s
     /// buffered body declares its length regardless.
     chunked: bool,
+    /// The origin a proxy forwards to, from `--origin`.
+    origin: Option<SocketAddr>,
 }
 impl Args {
     fn parse() -> Result<Self> {
@@ -99,6 +102,7 @@ impl Args {
             payload: None,
             upload: None,
             chunked: false,
+            origin: None,
         };
         while let Some(flag) = args.next() {
             match flag.as_str() {
@@ -116,6 +120,7 @@ impl Args {
                 "--warmup" => config.warmup = args.next().ok_or("missing warmup")?.parse()?,
                 "--upload" => config.upload = Some(args.next().ok_or("missing upload")?.parse()?),
                 "--chunked" => config.chunked = true,
+                "--origin" => config.origin = Some(args.next().ok_or("missing origin")?.parse()?),
                 "--payload" => {
                     config.payload = Some(args.next().ok_or("missing payload")?.parse()?)
                 }
@@ -604,6 +609,24 @@ fn main() -> Result<()> {
             .enable_all()
             .build()?
             .block_on(server(&args)),
+        "proxy" => {
+            let scheduler = Arc::new(NativeScheduler::with_options(NativeOptions {
+                workers: 1,
+                threads: 1,
+                capacity: 1024,
+                timer_capacity: 1024,
+                stall_rescue: true,
+            })?);
+            let worker = scheduler.clone();
+            let task = scheduler.spawn(async move {
+                proxy::run(&worker, &args)
+                    .await
+                    .map_err(|error| error.to_string())
+            })?;
+            let result = scheduler.block_on(task).map_err(|error| error.to_string());
+            scheduler.block_on(scheduler.shutdown());
+            Ok(result??)
+        }
         "client" if args.implementation.starts_with("hyper") => {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
