@@ -54,20 +54,16 @@ fn writable_preserves_data_and_declared_representation_length() {
     block_on(async {
         let cancellation = Cancellation::never();
         let (mut body, mut writer) = BodyReader::with_length(8, 3, 5);
-        assert!(!body.is_ready());
         assert!(!body.is_empty());
         // Empty data queues nothing, so the body is still not ready.
         writer.write_all(b"", &cancellation).await.unwrap();
-        assert!(!body.is_ready());
         writer.write_all(b"hello", &cancellation).await.unwrap();
-        assert!(body.is_ready());
         writer.close_write(None);
         drop(writer);
         // The writer has finished, so the last data's read marks the end.
         let (data, end) = next_chunk(&mut body, &cancellation).await.unwrap();
         assert_eq!(data, b"hello");
         assert!(end);
-        assert!(body.is_ready());
         assert!(body.is_empty());
         let (data, end) = next_chunk(&mut body, &cancellation).await.unwrap();
         assert!(data.is_empty());
@@ -242,7 +238,6 @@ fn explicit_failures_discard_queued_data_and_preserve_the_cause() {
     writer.close_write(Some(BodyError::new(io::Error::other("producer failed"))));
     writer.close_write(None);
     drop(writer);
-    assert!(body.is_ready());
     let error = block_on(next_chunk(&mut body, &Cancellation::never())).unwrap_err();
     assert_eq!(error.source().unwrap().to_string(), "producer failed");
     assert!(matches!(

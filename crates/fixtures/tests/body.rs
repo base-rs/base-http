@@ -108,17 +108,17 @@ fn a_staged_wait_holds_until_released_and_observes_cancellation() {
 #[test]
 fn a_reply_reports_readiness_and_trailers_by_variant() {
     let zeroes = Reply::<EmptyBody>::Zeroes(Zeroes::new(1));
-    assert!(zeroes.is_ready() && !zeroes.is_empty() && !zeroes.may_have_trailers());
+    assert!(!zeroes.is_empty() && !zeroes.may_have_trailers());
     assert_eq!(zeroes.length(), Some(1));
     let staged = Reply::<EmptyBody>::Staged(Staged::new([Step::Trailers(etag())], None));
-    assert!(!staged.is_ready() && staged.may_have_trailers());
+    assert!(staged.may_have_trailers());
     let echo = Reply::Echo(EmptyBody);
-    assert!(echo.is_ready() && echo.is_empty() && !echo.may_have_trailers());
+    assert!(echo.is_empty() && !echo.may_have_trailers());
     let stream = Reply::Stream(EmptyBody);
-    assert!(stream.is_ready() && stream.is_empty() && stream.may_have_trailers());
+    assert!(stream.is_empty() && stream.may_have_trailers());
     assert_eq!(stream.length(), None);
     let buffered = Reply::<EmptyBody>::Buffered(BufferedBody::default());
-    assert!(buffered.is_ready());
+    assert!(buffered.is_empty());
 }
 
 /// A body which breaks one part of the `ReadableBody` contract.

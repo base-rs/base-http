@@ -31,10 +31,6 @@ impl ReadableBody for HeadBody {
         false
     }
 
-    fn is_ready(&self) -> bool {
-        true
-    }
-
     fn is_empty(&self) -> bool {
         true
     }

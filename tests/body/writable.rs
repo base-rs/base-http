@@ -79,7 +79,6 @@ fn inherent_abort_discards_queued_frames_and_reports_abandonment() {
     let (mut body, mut writer) = BodyReader::bounded(16, 4);
     block_on(writer.write_all(&[1], &never)).unwrap();
     writer.abort();
-    assert!(body.is_ready());
     assert!(matches!(
         block_on(body.read(&mut Frame::new(), &never)),
         Err(BodyError::Abandoned)
@@ -146,7 +145,6 @@ fn precancelled_writes_leave_the_queue_unchanged() {
         block_on(writer.write(&mut frame, &cancelled)),
         Err(BodyError::Cancelled)
     ));
-    assert!(!body.is_ready());
     writer.close_write(None);
     let collected = block_on(collect(&mut body, &never)).unwrap();
     assert!(collected.data.is_empty());

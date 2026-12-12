@@ -226,7 +226,6 @@ The native interface has one pull-body trait, read into a frame its caller owns,
 pub trait ReadableBody: Send {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    fn is_ready(&self) -> bool { false }
     fn is_empty(&self) -> bool { false }
     fn length(&self) -> Option<u64> { None }
     fn may_have_trailers(&self) -> bool { true }
@@ -239,7 +238,7 @@ pub trait ReadableBody: Send {
 }
 ```
 
-Readiness, exhaustion, length and replay are independent. `length` describes the whole representation, including for a `HeadBody` that emits no bytes. A read adds data to the frame or marks its end, with any trailers; a body that knows its data has ended marks the end in the same read that adds the last data, so a terminal payload is delivered without another read. After completion, reads mark the end again and add nothing. `try_read` takes data that is ready without creating a read's future. Memory bodies need no scheduler; I/O bodies can retain explicitly constructed bound readers. Every read future is `Send`.
+Exhaustion, length and replay are independent; what is ready is what `try_read` adds. `length` describes the whole representation, including for a `HeadBody` that emits no bytes. A read adds data to the frame or marks its end, with any trailers; a body that knows its data has ended marks the end in the same read that adds the last data, so a terminal payload is delivered without another read. After completion, reads mark the end again and add nothing. `try_read` takes data that is ready without creating a read's future. Memory bodies need no scheduler; I/O bodies can retain explicitly constructed bound readers. Every read future is `Send`.
 
 `Request::read` and `Response::read` read into the caller's frame and leave metadata untouched. The frame's trailers are the complete decoded trailer section; the caller can forward them or move them into an explicit interpreter with `HttpHeaders::append_trailers`. No `finish(&mut Fields)` hook or shared mutable metadata is required. Trailers come once, with the end, after all data. `ReadableBody::may_have_trailers()` conservatively defaults to true. For responses, HTTP/1.1 selects chunked framing before reading when trailers are possible, while still validating a known representation length. A request of known length uses `Content-Length` and drops actual trailers. Static bodies return false. A false result promises no trailers. HTTP/1.0 cannot represent trailers and drops them; see [HTTP/1 trailers](http1-trailers.md).
 

@@ -49,9 +49,6 @@ impl ReadableBody for Script {
     fn may_have_trailers(&self) -> bool {
         self.trailers
     }
-    fn is_ready(&self) -> bool {
-        self.ready
-    }
     fn length(&self) -> Option<u64> {
         self.length
     }

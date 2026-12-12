@@ -1403,9 +1403,6 @@ struct ReadyButSuspendingBody {
 }
 impl ReadableBody for ReadyButSuspendingBody {
     type Error = std::convert::Infallible;
-    fn is_ready(&self) -> bool {
-        true
-    }
     fn close(&mut self, _: Option<Self::Error>) {}
     async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
         self.reads += 1;
@@ -1603,9 +1600,6 @@ struct ManyReadyChunks {
 }
 impl ReadableBody for ManyReadyChunks {
     type Error = std::convert::Infallible;
-    fn is_ready(&self) -> bool {
-        true
-    }
     fn close(&mut self, _: Option<Self::Error>) {
         self.closed = true;
     }
@@ -2100,9 +2094,6 @@ fn completed_body_read_future_is_dropped_before_output_writes_its_chunk() {
     }
     impl ReadableBody for Body {
         type Error = std::convert::Infallible;
-        fn is_ready(&self) -> bool {
-            true
-        }
         fn is_empty(&self) -> bool {
             self.delivered
         }
@@ -2285,9 +2276,6 @@ impl ReadableBody for Frames {
             .any(|piece| matches!(piece.end, Some(Some(_))))
     }
     type Error = std::convert::Infallible;
-    fn is_ready(&self) -> bool {
-        true
-    }
     fn length(&self) -> Option<u64> {
         self.length
     }

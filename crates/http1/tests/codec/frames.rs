@@ -401,7 +401,6 @@ fn fixed_input_is_read_synchronously_only_while_buffered() {
             .await
             .unwrap()
             .unwrap();
-        assert!(!request.body.is_ready());
         let mut frame = Frame::new();
         try_read_expecting(&mut request.body, &mut frame, None);
         // Buffered input is read synchronously, up to what is buffered.
@@ -434,7 +433,6 @@ fn fixed_input_is_read_synchronously_only_while_buffered() {
             .await
             .unwrap()
             .unwrap();
-        assert!(request.body.is_ready());
         let mut storage = [0; 3];
         let mut frame = Frame::borrowing(&mut storage);
         try_read_expecting(&mut request.body, &mut frame, Some((b"abc", false)));
@@ -830,7 +828,6 @@ fn raw_input_is_read_synchronously_only_while_buffered() {
             .read_response(&get, &mut observer(), &Cancellation::never())
             .await
             .unwrap();
-        assert!(response.body.is_ready());
         let mut frame = Frame::new();
         // Only the input's end ends the body, which takes a read.
         try_read_expecting(&mut response.body, &mut frame, Some((b"hello", false)));
@@ -863,7 +860,6 @@ fn raw_input_is_read_synchronously_only_while_buffered() {
             .write_response(&exchange, &mut Response::empty(Status::OK), &never)
             .await
             .unwrap();
-        assert!(request.body.is_ready());
         try_read_expecting(&mut request.body, &mut frame, None);
         request.body.read(&mut frame, &never).await.unwrap();
         assert_eq!((frame.data(), frame.is_end()), (&b"raw"[..], false));

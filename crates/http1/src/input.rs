@@ -632,11 +632,6 @@ impl BodyState {
         !self.raw && !self.exchange.is_tunnel() && matches!(self.framing, Framing::Chunked { .. })
     }
 
-    /// Whether a read can return without waiting, given whether input is available.
-    pub(crate) fn is_ready(&self, available: bool) -> bool {
-        self.complete || self.closed || available
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         (self.complete && !self.exchange.is_tunnel()) || self.closed
     }
@@ -969,9 +964,6 @@ impl<R: ReadableStream + Send> ReadableBody for IncomingBody<'_, R> {
     type Error = Error;
     fn may_have_trailers(&self) -> bool {
         self.state.may_have_trailers()
-    }
-    fn is_ready(&self) -> bool {
-        self.state.is_ready(!self.input.available().is_empty())
     }
     fn is_empty(&self) -> bool {
         self.state.is_empty()

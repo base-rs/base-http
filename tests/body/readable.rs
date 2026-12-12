@@ -34,7 +34,6 @@ impl ReadableBody for Minimal {
 #[test]
 fn provided_observations_are_conservative() {
     let mut body = Minimal::default();
-    assert!(!body.is_ready());
     assert!(!body.is_empty());
     assert_eq!(body.length(), None);
     assert!(body.may_have_trailers());
