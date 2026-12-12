@@ -1609,6 +1609,15 @@ impl ReadableBody for ManyReadyChunks {
     fn close(&mut self, _: Option<Self::Error>) {
         self.closed = true;
     }
+    // Each ready chunk is taken without a read, as a writer batches them.
+    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Self::Error> {
+        if self.remaining == 0 {
+            return Ok(false);
+        }
+        self.remaining -= 1;
+        frame.extend(b"x");
+        Ok(true)
+    }
     async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
         if self.remaining == 0 {
             std::future::pending().await
@@ -1660,7 +1669,9 @@ fn many_ready_chunks_are_sent_in_bounded_batches_before_body_completion() {
                 })
                 .collect();
             assert!(writes.len() >= 4 && writes.len() < 16);
-            assert!(writes.iter().all(|size| *size <= 16 * 1024));
+            // A batch is sent once it reaches 16 KiB, so it passes that by at
+            // most one read, here one framed byte.
+            assert!(writes.iter().all(|size| *size < 16 * 1024 + 16));
             cancellation.cancel();
             assert!(matches!(send.await, Err(Error::Cancelled)));
         }
@@ -2292,6 +2303,152 @@ impl ReadableBody for Frames {
         }
         Ok(())
     }
+}
+
+// Accepts `writes` writes, then fails; fails to flush when `unflushable`.
+struct Scripted {
+    writes: usize,
+    unflushable: bool,
+}
+impl SocketStreamWriter for Scripted {
+    type Buffer = Vec<u8>;
+    async fn write(&mut self, bytes: &[u8], _: &Cancellation) -> OperationResult<usize> {
+        if self.writes == 0 {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
+        }
+        self.writes -= 1;
+        Ok(bytes.len())
+    }
+    async fn write_vectored(
+        &mut self,
+        _: &[IoSlice<'_>],
+        _: &Cancellation,
+    ) -> OperationResult<usize> {
+        unsupported()
+    }
+    async fn submit(
+        &mut self,
+        buffer: Vec<u8>,
+        _: &Cancellation,
+    ) -> Result<(), (base_scheduler::OperationError, Vec<u8>)> {
+        Err((io::Error::from(io::ErrorKind::Unsupported).into(), buffer))
+    }
+    async fn flush(&mut self, _: &Cancellation) -> OperationResult<()> {
+        if self.unflushable {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
+        }
+        Ok(())
+    }
+    async fn write_vectored_with_flags(
+        &mut self,
+        _: &[IoSlice<'_>],
+        _: SocketSendFlags,
+        _: &Cancellation,
+    ) -> OperationResult<usize> {
+        unsupported()
+    }
+    async fn write_owned_vectored<B: IoBufSequence>(
+        &mut self,
+        buffers: B,
+        _: SocketSendFlags,
+        _: &Cancellation,
+    ) -> (OperationResult<usize>, B) {
+        (unsupported(), buffers)
+    }
+    async fn close(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// A body with `data` ready, then waiting for more forever.
+struct ReadyThenWaiting(Option<Vec<u8>>);
+impl ReadableBody for ReadyThenWaiting {
+    type Error = std::convert::Infallible;
+    fn close(&mut self, _: Option<Self::Error>) {}
+    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Self::Error> {
+        Ok(self.0.take().map(|data| frame.give(data)).is_some())
+    }
+    async fn read(&mut self, _: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
+        std::future::pending().await
+    }
+}
+
+#[test]
+fn a_read_that_waits_after_a_sent_chunk_closes_it_and_flushes_first() {
+    // The head and size line, then the given chunk, are sent; the chunk's
+    // closing CRLF, sent before waiting, fails, and then the flush.
+    for (writes, unflushable) in [(2, false), (usize::MAX, true)] {
+        let mut output = ResponseWriter::new(Scripted {
+            writes,
+            unflushable,
+        });
+        let body = ReadyThenWaiting(Some(vec![b'v'; 16 * 1024]));
+        let mut response = Response::new(Status::OK, body);
+        let result =
+            block_on(output.write_response(&exchange(), &mut response, &Cancellation::never()));
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe),
+            "{writes}"
+        );
+    }
+}
+
+// A body whose pieces are all ready, taken by `try_read`.
+struct ReadyFrames(std::collections::VecDeque<Piece>);
+impl ReadableBody for ReadyFrames {
+    type Error = std::convert::Infallible;
+    fn may_have_trailers(&self) -> bool {
+        true
+    }
+    fn close(&mut self, _: Option<Self::Error>) {}
+    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Self::Error> {
+        let Some(piece) = self.0.pop_front() else {
+            return Ok(false);
+        };
+        if !piece.data.is_empty() {
+            frame.give(piece.data);
+        }
+        if let Some(trailers) = piece.end {
+            frame.end(trailers);
+        }
+        Ok(true)
+    }
+    async fn read(&mut self, _: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
+        unreachable!("every piece is ready")
+    }
+}
+
+#[test]
+fn a_ready_end_after_batched_output_writes_the_last_chunk_in_place() {
+    block_on(async {
+        let trailers = || Some(Fields::try_from_pairs([("x-result", "yes")]).unwrap());
+        // Ending after the head alone, and after a chunk still open.
+        let cases = [
+            (vec![Piece::last(b"", trailers())], &b"0\r\n"[..]),
+            // A ready read that adds nothing, against the progress rule,
+            // still frames the body.
+            (
+                vec![Piece::data(b""), Piece::last(b"", trailers())],
+                &b"0\r\n"[..],
+            ),
+            (
+                vec![Piece::data(b"data"), Piece::last(b"", trailers())],
+                &b"4\r\ndata\r\n0\r\n"[..],
+            ),
+        ];
+        for (pieces, chunks) in cases {
+            let (mut output, bytes) = output(usize::MAX);
+            let mut response = Response::new(Status::OK, ReadyFrames(pieces.into()));
+            output
+                .write_response(&exchange(), &mut response, &Cancellation::never())
+                .await
+                .unwrap();
+            let mut expected = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            expected.extend(chunks);
+            expected.extend(b"x-result: yes\r\n\r\n");
+            assert_eq!(*bytes.lock().unwrap(), expected);
+        }
+    });
 }
 
 #[test]

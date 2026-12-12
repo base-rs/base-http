@@ -371,7 +371,17 @@ impl<'a> Frame<'a> {
         if let Own::Buffer(buffer) = &mut self.own
             && buffer.len().saturating_sub(self.finish) < room
         {
-            buffer.resize(self.finish + room, 0);
+            // Grown as a vector grows, and initialized to its capacity, so
+            // that data added in small pieces, such as a head, grows the
+            // buffer in few steps; a new buffer is allocated as asked. No
+            // further than `shrink` keeps, so that emptying the frame does
+            // not shrink what the next read grows again.
+            let needed = self.finish + room;
+            let kept = (self.front + self.read_size)
+                .saturating_mul(2)
+                .max(self.front + self.reserved.max(self.retained));
+            buffer.reserve(needed - buffer.len());
+            buffer.resize(buffer.capacity().min(kept).max(needed), 0);
         }
     }
 
@@ -384,7 +394,7 @@ impl<'a> Frame<'a> {
         let kept = self.reserved.max(self.retained);
         let normal = self.front + self.read_size;
         if let Own::Buffer(buffer) = &mut self.own
-            && buffer.len() > (2 * normal).max(self.front + kept)
+            && buffer.len() > normal.saturating_mul(2).max(self.front + kept)
         {
             let keep = normal.max(self.front + kept);
             buffer.truncate(keep);
@@ -457,6 +467,7 @@ impl<'a> Frame<'a> {
     /// Keep room for at least `room` bytes after the data, past the read
     /// size, until [`reset`](Self::reset), for an owner that needs data
     /// contiguous.
+    #[inline]
     pub fn reserve(&mut self, room: usize) {
         self.gather();
         self.reserved = room;
@@ -505,21 +516,39 @@ impl<'a> Frame<'a> {
         true
     }
 
+    // Copy small data after the own buffer's data when it has room, the
+    // batching case, reporting whether it did.
     #[inline(always)]
-    fn accept(&mut self, piece: Piece) {
-        assert!(!self.ended, "giving to an ended frame");
-        let length = piece.bytes().len();
-        // Small data after the own buffer's data, the batching case.
+    fn batch(&mut self, bytes: &[u8]) -> bool {
+        let length = bytes.len();
         if length < self.threshold
             && self.given.is_none()
             && let Own::Buffer(buffer) = &mut self.own
             && buffer.len().saturating_sub(self.finish) >= length
         {
-            buffer[self.finish..self.finish + length].copy_from_slice(piece.bytes());
+            buffer[self.finish..self.finish + length].copy_from_slice(bytes);
             self.finish += length;
-            return;
+            return true;
         }
-        self.take_slow(piece);
+        false
+    }
+
+    #[inline(always)]
+    fn accept(&mut self, piece: Piece) {
+        assert!(!self.ended, "giving to an ended frame");
+        if !self.batch(piece.bytes()) {
+            self.take_slow(piece);
+        }
+    }
+
+    // Give `data` as `give_shared` does, cloning its handle only when the
+    // frame keeps it, so small data is copied without touching the handle.
+    #[inline]
+    pub(crate) fn give_shared_ref(&mut self, data: &Shared) {
+        assert!(!self.ended, "giving to an ended frame");
+        if !self.batch(data.as_slice()) {
+            self.take_slow(Piece::Shared(data.clone()));
+        }
     }
 
     fn take_slow(&mut self, piece: Piece) {
@@ -677,6 +706,14 @@ impl<'a> Frame<'a> {
     /// Drop `n` bytes from the front, as a writer does with what it sent.
     #[inline]
     pub fn advance(&mut self, mut n: usize) {
+        // All of the own buffer's data, with nothing given: a writer's batch
+        // sent whole.
+        if n == self.finish - self.start && self.given.is_none() && self.slot.is_none() {
+            self.start = self.front;
+            self.finish = self.front;
+            self.shrink();
+            return;
+        }
         assert!(n <= self.len());
         // Sending an unfilled slot would put its zeros on the wire.
         assert!(self.slot.is_none(), "advancing with a slot open");
@@ -731,18 +768,25 @@ impl<'a> Frame<'a> {
         self.finish += width;
     }
 
-    /// Fill the open slot with `bytes`, at most its width, moving the data
-    /// before it, such as a response head, to close the gap.
+    /// Fill the open slot with `bytes`, at most its width, closing the gap by
+    /// moving the shorter side: the data before it, such as a response head,
+    /// or the data read after it, such as a small chunk.
     #[inline]
     pub fn fill_slot(&mut self, bytes: &[u8]) {
         let (at, width) = self.slot.take().expect("no slot is open");
         assert!(bytes.len() <= width);
         let gap = width - bytes.len();
-        let start = self.start;
+        let (start, finish) = (self.start, self.finish);
         let own = self.own_mut();
-        own[at + gap..at + width].copy_from_slice(bytes);
-        own.copy_within(start..at, start + gap);
-        self.start += gap;
+        if at - start <= finish - (at + width) {
+            own[at + gap..at + width].copy_from_slice(bytes);
+            own.copy_within(start..at, start + gap);
+            self.start += gap;
+        } else {
+            own[at..at + bytes.len()].copy_from_slice(bytes);
+            own.copy_within(at + width..finish, at + bytes.len());
+            self.finish -= gap;
+        }
     }
 
     #[inline]

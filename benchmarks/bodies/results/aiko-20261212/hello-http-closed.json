@@ -1,0 +1,2066 @@
+{
+ "scenario": "http-closed",
+ "mode": "recorded",
+ "evidence": "recorded: declared prerequisites were met; interpret only with the predeclared decision rule",
+ "rounds": 10,
+ "decision_rule": "For each variant, the candidate regresses if its median change from main in server CPU time per operation or p50 service time is worse than the main-versus-main layout replica's range, worse in at least 8 of 10 rounds.",
+ "trees": {
+  "main": "bda72ce, the first step",
+  "before": "4da63f7, before body frames",
+  "candidate": "the second step"
+ },
+ "pairs": [
+  {
+   "kind": "build",
+   "baseline": "main/base-native",
+   "candidate": "before/base-native",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -29.39522678390813,
+      "minimum": -50.75730931233852,
+      "maximum": -16.74174530629034
+     },
+     "change": {
+      "median": -0.021974014134015007,
+      "minimum": -0.03780257229423856,
+      "maximum": -0.01256395374475927
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -27.253110347366544,
+      "minimum": -36.6588965946911,
+      "maximum": -10.216748923553155
+     },
+     "change": {
+      "median": -0.02973144451747206,
+      "minimum": -0.03979057083481485,
+      "maximum": -0.01120913176727667
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 6,
+     "regressed": 2,
+     "difference": {
+      "median": -5.37805064860251,
+      "minimum": -15.88027156857089,
+      "maximum": 9.638831968009924
+     },
+     "change": {
+      "median": -0.012821171973488033,
+      "minimum": -0.03789901299773091,
+      "maximum": 0.02359386149253928
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.28906250000000006
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -2247.620639388937,
+      "minimum": -3837.663249727382,
+      "maximum": -1419.0059292473888
+     },
+     "change": {
+      "median": -0.02035212311708906,
+      "minimum": -0.03451705878591871,
+      "maximum": -0.012922183401848697
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -2176.0,
+      "minimum": -3840.0,
+      "maximum": -1472.0
+     },
+     "change": {
+      "median": -0.01983111785048658,
+      "minimum": -0.03466235794300565,
+      "maximum": -0.013450415299847363
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    }
+   ]
+  },
+  {
+   "kind": "build",
+   "baseline": "main/base-iouring",
+   "candidate": "before/base-iouring",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -20.134798578807818,
+      "minimum": -43.557180645401104,
+      "maximum": -7.903329153604318
+     },
+     "change": {
+      "median": -0.015328765336129202,
+      "minimum": -0.03306070074686318,
+      "maximum": -0.006015281056305999
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 1,
+     "difference": {
+      "median": -7.798110240486551,
+      "minimum": -34.505026553115954,
+      "maximum": 9.304717911971693
+     },
+     "change": {
+      "median": -0.0087757961396851,
+      "minimum": -0.039083650951566185,
+      "maximum": 0.010494083365245599
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.03906249999999999
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 1,
+     "difference": {
+      "median": -9.060414528656935,
+      "minimum": -25.942635081303024,
+      "maximum": 3.632096792453808
+     },
+     "change": {
+      "median": -0.021264608354805536,
+      "minimum": -0.05996590011777447,
+      "maximum": 0.008753306704470276
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.03906249999999999
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -1474.467949226615,
+      "minimum": -2416.47060021208,
+      "maximum": -481.0017344143125
+     },
+     "change": {
+      "median": -0.013504708969932055,
+      "minimum": -0.02209418380524719,
+      "maximum": -0.00440741667746869
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -1472.0,
+      "minimum": -55360.0,
+      "maximum": -384.0
+     },
+     "change": {
+      "median": -0.013524462706002438,
+      "minimum": -0.5070386415467609,
+      "maximum": -0.0035294442044504493
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    }
+   ]
+  },
+  {
+   "kind": "build",
+   "baseline": "main/base-tokio",
+   "candidate": "before/base-tokio",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -23.68865012034189,
+      "minimum": -47.585690042921215,
+      "maximum": -9.525947200789915
+     },
+     "change": {
+      "median": -0.017441633727740324,
+      "minimum": -0.034464948943149665,
+      "maximum": -0.006936189105075319
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 7,
+     "regressed": 1,
+     "difference": {
+      "median": -10.686853171025234,
+      "minimum": -26.813564863954298,
+      "maximum": 9.198786194264358
+     },
+     "change": {
+      "median": -0.011552189282595049,
+      "minimum": -0.02873241139945837,
+      "maximum": 0.010056569682016958
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.0703125
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 9,
+     "regressed": 0,
+     "difference": {
+      "median": -18.012522737740653,
+      "minimum": -39.230185588457914,
+      "maximum": 1.089837780215305
+     },
+     "change": {
+      "median": -0.04030134518387668,
+      "minimum": -0.08382402577747516,
+      "maximum": 0.0024096871661098973
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.00390625
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 9,
+     "regressed": 1,
+     "difference": {
+      "median": -1672.1338947637196,
+      "minimum": -3539.820474906359,
+      "maximum": 92.50633263890631
+     },
+     "change": {
+      "median": -0.014887522100228423,
+      "minimum": -0.0310891078943053,
+      "maximum": 0.0008220183550411431
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.021484375000000007
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 9,
+     "regressed": 1,
+     "difference": {
+      "median": -1664.0,
+      "minimum": -3584.0,
+      "maximum": 192.0
+     },
+     "change": {
+      "median": -0.014861359550686404,
+      "minimum": -0.03156735808341038,
+      "maximum": 0.001712344038456326
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.021484375000000007
+    }
+   ]
+  },
+  {
+   "kind": "build",
+   "baseline": "main/hyper-tokio",
+   "candidate": "before/hyper-tokio",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 3,
+     "regressed": 7,
+     "difference": {
+      "median": 6.326004634060382,
+      "minimum": -7.767020727255613,
+      "maximum": 35.04621642450343
+     },
+     "change": {
+      "median": 0.004889967795414618,
+      "minimum": -0.005991694740253406,
+      "maximum": 0.027662203737249813
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.3437500000000001
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 3,
+     "regressed": 5,
+     "difference": {
+      "median": 2.5473289580144183,
+      "minimum": -14.121943214972475,
+      "maximum": 20.920997013085866
+     },
+     "change": {
+      "median": 0.0027941091325430767,
+      "minimum": -0.015126703499668825,
+      "maximum": 0.02310231052466194
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.7265625
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 4,
+     "regressed": 6,
+     "difference": {
+      "median": 7.815413035176874,
+      "minimum": -21.649631529820283,
+      "maximum": 39.000368534077154
+     },
+     "change": {
+      "median": 0.021516131950744644,
+      "minimum": -0.05427181452821883,
+      "maximum": 0.10786804387077109
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.7539062500000002
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 2,
+     "difference": {
+      "median": -636.8865423296447,
+      "minimum": -1922.022301592995,
+      "maximum": 2158.237170749955
+     },
+     "change": {
+      "median": -0.005942399737307702,
+      "minimum": -0.0177201895326895,
+      "maximum": 0.02043652678937402
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 2,
+     "difference": {
+      "median": -672.0,
+      "minimum": -1920.0,
+      "maximum": 2176.0
+     },
+     "change": {
+      "median": -0.006288564847290512,
+      "minimum": -0.017751643413862928,
+      "maximum": 0.020668889332155604
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    }
+   ]
+  },
+  {
+   "kind": "build",
+   "baseline": "main/base-native-background",
+   "candidate": "before/base-native-background",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 3,
+     "regressed": 7,
+     "difference": {
+      "median": 14.036785689657563,
+      "minimum": -9.015641012088508,
+      "maximum": 34.74220021435349
+     },
+     "change": {
+      "median": 0.005157762916914499,
+      "minimum": -0.0033058168996705772,
+      "maximum": 0.012734482245999823
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.3437500000000001
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 3,
+     "regressed": 6,
+     "difference": {
+      "median": 15.464090483456175,
+      "minimum": -28.762598928458146,
+      "maximum": 38.589246454369686
+     },
+     "change": {
+      "median": 0.008289142849143283,
+      "minimum": -0.015144286012464314,
+      "maximum": 0.02088767394974189
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.5078125
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 3,
+     "regressed": 5,
+     "difference": {
+      "median": 3.500178705577582,
+      "minimum": -19.72921226507276,
+      "maximum": 60.88878008554286
+     },
+     "change": {
+      "median": 0.004060575492449425,
+      "minimum": -0.022664275706237413,
+      "maximum": 0.0739723544636397
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.7265625
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 3,
+     "regressed": 7,
+     "difference": {
+      "median": 620.333000796847,
+      "minimum": -894.1997929751815,
+      "maximum": 1912.6584745180153
+     },
+     "change": {
+      "median": 0.0032130040488497214,
+      "minimum": -0.004595778761765201,
+      "maximum": 0.009899839696309698
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.3437500000000001
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -4480.0,
+      "minimum": -8192.0,
+      "maximum": -1280.0
+     },
+     "change": {
+      "median": -0.01981310964700339,
+      "minimum": -0.03549654870592722,
+      "maximum": -0.0056980310631724596
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    }
+   ]
+  },
+  {
+   "kind": "build",
+   "baseline": "main/hyper-task-tokio",
+   "candidate": "before/hyper-task-tokio",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 1,
+     "regressed": 9,
+     "difference": {
+      "median": 11.767657032196325,
+      "minimum": -12.54961535771281,
+      "maximum": 29.44278544048916
+     },
+     "change": {
+      "median": 0.009177775469502047,
+      "minimum": -0.009712571222828537,
+      "maximum": 0.02316037901696233
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.021484375000000007
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 3,
+     "regressed": 4,
+     "difference": {
+      "median": 1.1287084885725562,
+      "minimum": -6.583394551261449,
+      "maximum": 20.352605718648192
+     },
+     "change": {
+      "median": 0.0012434950295791003,
+      "minimum": -0.0071769852688352564,
+      "maximum": 0.022778694058199545
+     },
+     "unresolved": 0,
+     "sign_test_p": 1.0
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 2,
+     "regressed": 8,
+     "difference": {
+      "median": 11.55794710601856,
+      "minimum": -32.39864665436011,
+      "maximum": 33.70968331821683
+     },
+     "change": {
+      "median": 0.03144722764508612,
+      "minimum": -0.0815864788048819,
+      "maximum": 0.1008629318956602
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 5,
+     "regressed": 5,
+     "difference": {
+      "median": -38.65788210625033,
+      "minimum": -2054.8486984766787,
+      "maximum": 1979.2730208436988
+     },
+     "change": {
+      "median": -0.00035755762773337363,
+      "minimum": -0.01903101488514769,
+      "maximum": 0.018653188447908864
+     },
+     "unresolved": 0,
+     "sign_test_p": 1.0
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 5,
+     "regressed": 5,
+     "difference": {
+      "median": -64.0,
+      "minimum": -2048.0,
+      "maximum": 1920.0
+     },
+     "change": {
+      "median": -0.0005980761423087788,
+      "minimum": -0.019025147008277066,
+      "maximum": 0.018138018988238525
+     },
+     "unresolved": 0,
+     "sign_test_p": 1.0
+    }
+   ]
+  },
+  {
+   "kind": "build",
+   "baseline": "main/base-native",
+   "candidate": "candidate/base-native",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -35.35198666152667,
+      "minimum": -44.79467927766268,
+      "maximum": -16.701744761570126
+     },
+     "change": {
+      "median": -0.02658696786253445,
+      "minimum": -0.033361778327745895,
+      "maximum": -0.012554156473853606
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -19.304627750140753,
+      "minimum": -34.675771483703215,
+      "maximum": -5.933215185925064
+     },
+     "change": {
+      "median": -0.02095025339678047,
+      "minimum": -0.03714327519008487,
+      "maximum": -0.006576180763580353
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -17.399104479854316,
+      "minimum": -26.565477647299417,
+      "maximum": -2.1889270353138386
+     },
+     "change": {
+      "median": -0.04201634892155426,
+      "minimum": -0.062143754143720975,
+      "maximum": -0.005306402679342126
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -3005.7564302200262,
+      "minimum": -4030.930747006656,
+      "maximum": -1956.597337992789
+     },
+     "change": {
+      "median": -0.027148576404665614,
+      "minimum": -0.036255362834735405,
+      "maximum": -0.017721008938220706
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -3008.0,
+      "minimum": -3968.0,
+      "maximum": -1984.0
+     },
+     "change": {
+      "median": -0.027257096512446843,
+      "minimum": -0.03581776987443919,
+      "maximum": -0.018023419544145547
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    }
+   ]
+  },
+  {
+   "kind": "build",
+   "baseline": "main/base-iouring",
+   "candidate": "candidate/base-iouring",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -28.963863355377953,
+      "minimum": -33.94563310332592,
+      "maximum": -16.928077213259712
+     },
+     "change": {
+      "median": -0.0220524693792421,
+      "minimum": -0.025836267196036933,
+      "maximum": -0.012771034006603732
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 6,
+     "regressed": 3,
+     "difference": {
+      "median": -5.564690889818223,
+      "minimum": -26.796449064811668,
+      "maximum": 21.550270471049544
+     },
+     "change": {
+      "median": -0.006253822950906374,
+      "minimum": -0.030054711806409506,
+      "maximum": 0.02468053704976314
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.5078125
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 9,
+     "regressed": 1,
+     "difference": {
+      "median": -20.38918762484434,
+      "minimum": -41.81152205365697,
+      "maximum": 3.9113429621163505
+     },
+     "change": {
+      "median": -0.047674481135585756,
+      "minimum": -0.09483983736613277,
+      "maximum": 0.009426286393277916
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.021484375000000007
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -2318.4929795610296,
+      "minimum": -2790.2002754399145,
+      "maximum": -1376.5342585343606
+     },
+     "change": {
+      "median": -0.021243682657387408,
+      "minimum": -0.025566592275235056,
+      "maximum": -0.012519691735658478
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -2368.0,
+      "minimum": -2752.0,
+      "maximum": -1408.0
+     },
+     "change": {
+      "median": -0.021756831879617133,
+      "minimum": -0.025294350131894627,
+      "maximum": -0.012843082704709463
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    }
+   ]
+  },
+  {
+   "kind": "build",
+   "baseline": "main/base-tokio",
+   "candidate": "candidate/base-tokio",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 2,
+     "difference": {
+      "median": -20.267529398477222,
+      "minimum": -42.853978866935904,
+      "maximum": 9.825864024646535
+     },
+     "change": {
+      "median": -0.01481424698656364,
+      "minimum": -0.031082461089467106,
+      "maximum": 0.007222436894556594
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 1,
+     "difference": {
+      "median": -13.633834539378597,
+      "minimum": -18.093287674144904,
+      "maximum": 8.040608880124068
+     },
+     "change": {
+      "median": -0.014720384890011207,
+      "minimum": -0.019473758472579483,
+      "maximum": 0.008754419210706299
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.03906249999999999
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 1,
+     "difference": {
+      "median": -6.617460781511255,
+      "minimum": -31.0449908466872,
+      "maximum": 11.359784052574753
+     },
+     "change": {
+      "median": -0.015006225641216564,
+      "minimum": -0.0675001235910353,
+      "maximum": 0.026389352139142064
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.03906249999999999
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 2,
+     "difference": {
+      "median": -1390.0989028536205,
+      "minimum": -2863.5480867002334,
+      "maximum": 180.71511676028604
+     },
+     "change": {
+      "median": -0.01235433202938413,
+      "minimum": -0.02533339157097092,
+      "maximum": 0.0016127387487696598
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 2,
+     "difference": {
+      "median": -1376.0,
+      "minimum": -2880.0,
+      "maximum": 128.0
+     },
+     "change": {
+      "median": -0.01226791564332852,
+      "minimum": -0.025553889426190968,
+      "maximum": 0.001145485623260445
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    }
+   ]
+  },
+  {
+   "kind": "build",
+   "baseline": "main/hyper-tokio",
+   "candidate": "candidate/hyper-tokio",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 9,
+     "regressed": 1,
+     "difference": {
+      "median": -26.168109173355447,
+      "minimum": -38.85066887609241,
+      "maximum": 21.33158699314754
+     },
+     "change": {
+      "median": -0.02040369745829651,
+      "minimum": -0.030005815225828236,
+      "maximum": 0.016837158633499216
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.021484375000000007
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 6,
+     "regressed": 2,
+     "difference": {
+      "median": -7.644698387146832,
+      "minimum": -40.16110316523384,
+      "maximum": 11.733779437605222
+     },
+     "change": {
+      "median": -0.0084006525237878,
+      "minimum": -0.043909797513816295,
+      "maximum": 0.013073119624858132
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.28906250000000006
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 6,
+     "regressed": 4,
+     "difference": {
+      "median": -10.55518269321891,
+      "minimum": -45.8709117545373,
+      "maximum": 24.0785716104009
+     },
+     "change": {
+      "median": -0.02940406516990085,
+      "minimum": -0.11499029956022566,
+      "maximum": 0.06659702244984667
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.7539062500000002
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 9,
+     "regressed": 1,
+     "difference": {
+      "median": -3327.20870943887,
+      "minimum": -3759.3055239775276,
+      "maximum": 1525.8944883818767
+     },
+     "change": {
+      "median": -0.030682570209228655,
+      "minimum": -0.03459631659808127,
+      "maximum": 0.014448821479030594
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.021484375000000007
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 9,
+     "regressed": 1,
+     "difference": {
+      "median": -3392.0,
+      "minimum": -3776.0,
+      "maximum": 1536.0
+     },
+     "change": {
+      "median": -0.031422765048762125,
+      "minimum": -0.035077614796510836,
+      "maximum": 0.014589804234462767
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.021484375000000007
+    }
+   ]
+  },
+  {
+   "kind": "build",
+   "baseline": "main/base-native-background",
+   "candidate": "candidate/base-native-background",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 3,
+     "regressed": 7,
+     "difference": {
+      "median": 2.85920553416463,
+      "minimum": -11.893873203220664,
+      "maximum": 15.487981922765812
+     },
+     "change": {
+      "median": 0.001050475703688325,
+      "minimum": -0.004333529440710082,
+      "maximum": 0.005686616448024262
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.3437500000000001
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 7,
+     "regressed": 2,
+     "difference": {
+      "median": -10.11364153371369,
+      "minimum": -32.687954629534715,
+      "maximum": 13.80081658348854
+     },
+     "change": {
+      "median": -0.005461980095190666,
+      "minimum": -0.017378918654185505,
+      "maximum": 0.007419889090365173
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.1796875
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 2,
+     "regressed": 8,
+     "difference": {
+      "median": 13.95410134362902,
+      "minimum": -21.083855562588383,
+      "maximum": 31.309063164284908
+     },
+     "change": {
+      "median": 0.016669671422964605,
+      "minimum": -0.023996038012342846,
+      "maximum": 0.037085082136723235
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 6,
+     "regressed": 4,
+     "difference": {
+      "median": -234.96000832298887,
+      "minimum": -1327.4596487277304,
+      "maximum": 392.52302199814585
+     },
+     "change": {
+      "median": -0.0012169567904274925,
+      "minimum": -0.006822536650813671,
+      "maximum": 0.0020322772002583367
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.7539062500000002
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 7,
+     "regressed": 3,
+     "difference": {
+      "median": -1024.0,
+      "minimum": -5376.0,
+      "maximum": 2432.0
+     },
+     "change": {
+      "median": -0.004512533679996822,
+      "minimum": -0.023294610088264722,
+      "maximum": 0.010826259020027651
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.3437500000000001
+    }
+   ]
+  },
+  {
+   "kind": "build",
+   "baseline": "main/hyper-task-tokio",
+   "candidate": "candidate/hyper-task-tokio",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 7,
+     "regressed": 3,
+     "difference": {
+      "median": -11.099987217136459,
+      "minimum": -25.823547581394905,
+      "maximum": 31.58773515056464
+     },
+     "change": {
+      "median": -0.008712924353632856,
+      "minimum": -0.02006032562743809,
+      "maximum": 0.024833057043708084
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.3437500000000001
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 7,
+     "regressed": 3,
+     "difference": {
+      "median": -17.547787902649873,
+      "minimum": -44.06501272733874,
+      "maximum": 13.338972744876173
+     },
+     "change": {
+      "median": -0.018977968887593122,
+      "minimum": -0.04851862810908292,
+      "maximum": 0.01473140547017282
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.3437500000000001
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 3,
+     "regressed": 7,
+     "difference": {
+      "median": 8.692336852639329,
+      "minimum": -24.157234262821078,
+      "maximum": 31.662548366045257
+     },
+     "change": {
+      "median": 0.02538624037595305,
+      "minimum": -0.06083290151574838,
+      "maximum": 0.08567941042032601
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.3437500000000001
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 9,
+     "regressed": 1,
+     "difference": {
+      "median": -1356.7112062996312,
+      "minimum": -2719.533307316786,
+      "maximum": 2063.628112010105
+     },
+     "change": {
+      "median": -0.01274380155012056,
+      "minimum": -0.02509907637589759,
+      "maximum": 0.01943937771245996
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.021484375000000007
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 9,
+     "regressed": 1,
+     "difference": {
+      "median": -1440.0,
+      "minimum": -2688.0,
+      "maximum": 1920.0
+     },
+     "change": {
+      "median": -0.013560977296684762,
+      "minimum": -0.024970505448363656,
+      "maximum": 0.018138018988238525
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.021484375000000007
+    }
+   ]
+  },
+  {
+   "kind": "replica",
+   "baseline": "main/base-native",
+   "candidate": "main-replica/base-native",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 2,
+     "difference": {
+      "median": -7.628655335797134,
+      "minimum": -26.33736782525716,
+      "maximum": 8.22769145650932
+     },
+     "change": {
+      "median": -0.005704452029264229,
+      "minimum": -0.01961530791806987,
+      "maximum": 0.006175549330183827
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 9,
+     "regressed": 0,
+     "difference": {
+      "median": -19.272595134549363,
+      "minimum": -35.74070417817313,
+      "maximum": -1.173855547647804
+     },
+     "change": {
+      "median": -0.020920532001006076,
+      "minimum": -0.03912695509313979,
+      "maximum": -0.0012974232224132187
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.00390625
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 2,
+     "regressed": 6,
+     "difference": {
+      "median": 12.930033464162733,
+      "minimum": -3.692421714100135,
+      "maximum": 25.318132256695037
+     },
+     "change": {
+      "median": 0.03147161843378743,
+      "minimum": -0.00872156006712832,
+      "maximum": 0.06143656881153081
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.28906250000000006
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 2,
+     "difference": {
+      "median": -757.3997536711904,
+      "minimum": -2391.3715300247422,
+      "maximum": 535.919624901464
+     },
+     "change": {
+      "median": -0.0068577682665143525,
+      "minimum": -0.02150869065614347,
+      "maximum": 0.0048803542951365575
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 2,
+     "difference": {
+      "median": -768.0,
+      "minimum": -2368.0,
+      "maximum": 576.0
+     },
+     "change": {
+      "median": -0.006964694942815874,
+      "minimum": -0.021375120731520147,
+      "maximum": 0.0052632059868968906
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    }
+   ]
+  },
+  {
+   "kind": "replica",
+   "baseline": "main/base-iouring",
+   "candidate": "main-replica/base-iouring",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 6,
+     "regressed": 4,
+     "difference": {
+      "median": -2.069445037430796,
+      "minimum": -6.0485272218591035,
+      "maximum": 14.388549470649423
+     },
+     "change": {
+      "median": -0.0015741485833399849,
+      "minimum": -0.004629686060027671,
+      "maximum": 0.010927925294659913
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.7539062500000002
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 7,
+     "regressed": 2,
+     "difference": {
+      "median": -3.790535295649022,
+      "minimum": -26.24750812301386,
+      "maximum": 5.68025968117297
+     },
+     "change": {
+      "median": -0.0042996943754600725,
+      "minimum": -0.029439023445441692,
+      "maximum": 0.006433998430677157
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.1796875
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 3,
+     "regressed": 5,
+     "difference": {
+      "median": 2.6887217059309876,
+      "minimum": -4.646292129708968,
+      "maximum": 25.196372634616296
+     },
+     "change": {
+      "median": 0.006267143783420748,
+      "minimum": -0.010734087192081687,
+      "maximum": 0.05888028197125261
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.7265625
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 4,
+     "regressed": 6,
+     "difference": {
+      "median": 183.76031270088424,
+      "minimum": -620.1545181269757,
+      "maximum": 925.7584368503158
+     },
+     "change": {
+      "median": 0.0016811198039616837,
+      "minimum": -0.0057014409785955955,
+      "maximum": 0.008464359988999748
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.7539062500000002
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 2,
+     "regressed": 7,
+     "difference": {
+      "median": 224.0,
+      "minimum": -640.0,
+      "maximum": 960.0
+     },
+     "change": {
+      "median": 0.0020571255434548297,
+      "minimum": -0.005899759400436966,
+      "maximum": 0.00880289762046682
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.1796875
+    }
+   ]
+  },
+  {
+   "kind": "replica",
+   "baseline": "main/base-tokio",
+   "candidate": "main-replica/base-tokio",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 2,
+     "difference": {
+      "median": -15.25649062785567,
+      "minimum": -32.066144259952125,
+      "maximum": 25.95689385703986
+     },
+     "change": {
+      "median": -0.011124552855541314,
+      "minimum": -0.023224587554075415,
+      "maximum": 0.019144218144493408
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 1,
+     "difference": {
+      "median": -11.435556667830667,
+      "minimum": -26.415537896072124,
+      "maximum": 13.219463507489309
+     },
+     "change": {
+      "median": -0.012474829577531599,
+      "minimum": -0.028305900614812862,
+      "maximum": 0.01456988155920369
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.03906249999999999
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 7,
+     "regressed": 3,
+     "difference": {
+      "median": -4.990053552169513,
+      "minimum": -26.325123718743157,
+      "maximum": 25.13965856417184
+     },
+     "change": {
+      "median": -0.011361083874267375,
+      "minimum": -0.05624948789037554,
+      "maximum": 0.058694501975451674
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.3437500000000001
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 2,
+     "difference": {
+      "median": -1114.0753891634085,
+      "minimum": -2431.92129571276,
+      "maximum": 792.661085122556
+     },
+     "change": {
+      "median": -0.00988625680223476,
+      "minimum": -0.021358784743136683,
+      "maximum": 0.007059326311432468
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 2,
+     "difference": {
+      "median": -1120.0,
+      "minimum": -2432.0,
+      "maximum": 832.0
+     },
+     "change": {
+      "median": -0.00997211490727401,
+      "minimum": -0.02142070727088563,
+      "maximum": 0.007432885156564151
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    }
+   ]
+  },
+  {
+   "kind": "replica",
+   "baseline": "main/hyper-tokio",
+   "candidate": "main-replica/hyper-tokio",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -17.69510143924208,
+      "minimum": -30.292181810885495,
+      "maximum": -6.869147446586112
+     },
+     "change": {
+      "median": -0.01391603577622419,
+      "minimum": -0.023504246247409877,
+      "maximum": -0.005306021099959035
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 5,
+     "regressed": 4,
+     "difference": {
+      "median": -2.122318659477685,
+      "minimum": -26.924516857045433,
+      "maximum": 20.222839801481655
+     },
+     "change": {
+      "median": -0.00234894690107329,
+      "minimum": -0.028840165773825976,
+      "maximum": 0.02221639890337812
+     },
+     "unresolved": 0,
+     "sign_test_p": 1.0
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 1,
+     "difference": {
+      "median": -15.77883048906449,
+      "minimum": -40.96333608243373,
+      "maximum": 3.547153324358817
+     },
+     "change": {
+      "median": -0.04375185229291123,
+      "minimum": -0.10650295958685174,
+      "maximum": 0.010216891834162967
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.03906249999999999
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -2444.363227309994,
+      "minimum": -4039.3887733356823,
+      "maximum": -1410.470050177013
+     },
+     "change": {
+      "median": -0.02273238211357209,
+      "minimum": -0.03710082046690277,
+      "maximum": -0.013146437857834758
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 10,
+     "regressed": 0,
+     "difference": {
+      "median": -2528.0,
+      "minimum": -4160.0,
+      "maximum": -1408.0
+     },
+     "change": {
+      "median": -0.023532104448484525,
+      "minimum": -0.03830324012264408,
+      "maximum": -0.013165892110750588
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.001953125
+    }
+   ]
+  },
+  {
+   "kind": "replica",
+   "baseline": "main/base-native-background",
+   "candidate": "main-replica/base-native-background",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 4,
+     "regressed": 6,
+     "difference": {
+      "median": 5.2339559791905685,
+      "minimum": -10.754129864398692,
+      "maximum": 14.728818127098293
+     },
+     "change": {
+      "median": 0.0019228191122536709,
+      "minimum": -0.003961931937303209,
+      "maximum": 0.005411091938749779
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.7539062500000002
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 4,
+     "regressed": 5,
+     "difference": {
+      "median": 3.6062822173074665,
+      "minimum": -45.20112543447135,
+      "maximum": 27.807636200200704
+     },
+     "change": {
+      "median": 0.0019374232979324502,
+      "minimum": -0.023546734385606838,
+      "maximum": 0.014950533921128217
+     },
+     "unresolved": 0,
+     "sign_test_p": 1.0
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 4,
+     "regressed": 4,
+     "difference": {
+      "median": -1.850002230031805,
+      "minimum": -25.79791168880149,
+      "maximum": 56.45817177382878
+     },
+     "change": {
+      "median": -0.002148118279478195,
+      "minimum": -0.02963579971184438,
+      "maximum": 0.0698165181857191
+     },
+     "unresolved": 0,
+     "sign_test_p": 1.0
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 5,
+     "regressed": 5,
+     "difference": {
+      "median": -101.61974799617019,
+      "minimum": -709.9981452357897,
+      "maximum": 961.6093838267261
+     },
+     "change": {
+      "median": -0.0005257388686203956,
+      "minimum": -0.00366724265530749,
+      "maximum": 0.004977249664371186
+     },
+     "unresolved": 0,
+     "sign_test_p": 1.0
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 9,
+     "regressed": 1,
+     "difference": {
+      "median": -2688.0,
+      "minimum": -5632.0,
+      "maximum": 3456.0
+     },
+     "change": {
+      "median": -0.01181709255697111,
+      "minimum": -0.024403877235325,
+      "maximum": 0.015384683870565574
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.021484375000000007
+    }
+   ]
+  },
+  {
+   "kind": "replica",
+   "baseline": "main/hyper-task-tokio",
+   "candidate": "main-replica/hyper-task-tokio",
+   "metrics": [
+    {
+     "name": "server/cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 7,
+     "regressed": 3,
+     "difference": {
+      "median": -12.543982111836613,
+      "minimum": -27.840223534680945,
+      "maximum": 20.35019342554733
+     },
+     "change": {
+      "median": -0.009803672925418672,
+      "minimum": -0.021546489372988753,
+      "maximum": 0.016007934906730137
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.3437500000000001
+    },
+    {
+     "name": "server/system_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 7,
+     "regressed": 3,
+     "difference": {
+      "median": -8.991609829461538,
+      "minimum": -31.00988835612975,
+      "maximum": 21.599885630094604
+     },
+     "change": {
+      "median": -0.009877248043277442,
+      "minimum": -0.03312275500645234,
+      "maximum": 0.024174653273473234
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.3437500000000001
+    },
+    {
+     "name": "server/user_cpu_time_per_operation",
+     "unit": "nanoseconds",
+     "statistic": "approximate_per_operation",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 7,
+     "regressed": 3,
+     "difference": {
+      "median": -3.760408657350638,
+      "minimum": -46.73460332655918,
+      "maximum": 53.43120021471191
+     },
+     "change": {
+      "median": -0.01035122770859409,
+      "minimum": -0.11768737640292004,
+      "maximum": 0.15987179284616748
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.3437500000000001
+    },
+    {
+     "name": "service_time_mean",
+     "unit": "nanoseconds",
+     "statistic": "mean",
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 2,
+     "difference": {
+      "median": -1884.0202206151807,
+      "minimum": -3124.159757421279,
+      "maximum": 999.2981034606637
+     },
+     "change": {
+      "median": -0.017625334753396227,
+      "minimum": -0.028833448794708283,
+      "maximum": 0.009417647612628866
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    },
+    {
+     "name": "service_time_p50",
+     "unit": "nanoseconds",
+     "statistic": {
+      "quantile": 0.5
+     },
+     "direction": "lower_is_better",
+     "rounds": 10,
+     "improved": 8,
+     "regressed": 2,
+     "difference": {
+      "median": -1952.0,
+      "minimum": -3136.0,
+      "maximum": 896.0
+     },
+     "change": {
+      "median": -0.0183143839610746,
+      "minimum": -0.029045912176868804,
+      "maximum": 0.008464408861178052
+     },
+     "unresolved": 0,
+     "sign_test_p": 0.10937500000000004
+    }
+   ]
+  }
+ ]
+}

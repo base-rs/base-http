@@ -125,7 +125,7 @@ impl BufferedBody {
             }
             self.index += 1;
             if !chunk.is_empty() {
-                frame.give_shared(chunk.clone());
+                frame.give_shared_ref(chunk);
                 break;
             }
         }

@@ -230,6 +230,32 @@ fn a_read_into_a_full_frame_takes_nothing_from_the_response() {
 }
 
 #[test]
+fn a_closed_response_reports_its_error_without_waiting() {
+    let (address, peer) = peer(|listener| {
+        let mut stream = accept(&listener);
+        head(&mut stream);
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npart")
+            .unwrap();
+    });
+    run(address, async |client| {
+        let never = Cancellation::never();
+        let request = client.open_request(empty_get("/"), &never).await.unwrap();
+        let mut response = request.finish(&never).await.unwrap();
+        response.body.close(Some(Error::Cancelled));
+        let mut frame = Frame::new();
+        assert!(matches!(
+            response.body.try_read(&mut frame),
+            Err(Error::Cancelled)
+        ));
+        assert!(frame.is_empty() && !frame.is_end());
+        client.begin_close();
+    });
+    peer.join().unwrap();
+}
+
+#[test]
 fn reads_after_a_failed_response_read_report_closed() {
     let (address, peer) = peer(|listener| {
         let mut stream = accept(&listener);

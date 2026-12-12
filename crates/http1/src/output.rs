@@ -31,7 +31,54 @@ async fn wait<F: Future>(future: F, cancellation: &Cancellation) -> Result<F::Ou
 }
 
 // Bound copied output independently of the number or size of body chunks.
+// The writer's frame takes given data of this size or more without a copy, so
+// a frame holding given data is always at least this full, and is sent before
+// anything is added after it.
 const OUTPUT_BATCH_LIMIT: usize = 16 * 1024;
+
+// The room a message's head starts with.
+const HEAD_ROOM: usize = 256;
+
+// The longest chunk size line, with the CRLF closing the chunk before it, 16
+// hexadecimal digits and its own CRLF, which the frame keeps room for in
+// front of a chunk read into it.
+const CHUNK_LINE: usize = 20;
+
+// The size line of a chunk of `length` bytes in `line`, after the CRLF
+// closing the chunk before it when `after` says one is open.
+fn chunk_line(length: usize, after: bool, line: &mut [u8; CHUNK_LINE]) -> &[u8] {
+    let mut start = CHUNK_LINE - 2;
+    line[start..].copy_from_slice(b"\r\n");
+    let mut value = length;
+    loop {
+        start -= 1;
+        line[start] = b"0123456789abcdef"[value & 0xf];
+        value >>= 4;
+        if value == 0 {
+            break;
+        }
+    }
+    if after {
+        start -= 2;
+        line[start..start + 2].copy_from_slice(b"\r\n");
+    }
+    &line[start..]
+}
+
+// Write some of `bytes`, at least one.
+async fn send_some<W: WritableStream>(
+    writer: &mut W,
+    bytes: &[u8],
+    cancellation: &Cancellation,
+) -> Result<usize, Error> {
+    let n = writer.write(bytes, cancellation).await?;
+    if n == 0 {
+        return Err(
+            io::Error::new(io::ErrorKind::WriteZero, "HTTP output made no progress").into(),
+        );
+    }
+    Ok(n)
+}
 
 async fn send_all<W: WritableStream>(
     writer: &mut W,
@@ -39,13 +86,7 @@ async fn send_all<W: WritableStream>(
     cancellation: &Cancellation,
 ) -> Result<(), Error> {
     while !bytes.is_empty() {
-        let n = writer.write(bytes, cancellation).await?;
-        if n == 0 {
-            return Err(
-                io::Error::new(io::ErrorKind::WriteZero, "HTTP output made no progress").into(),
-            );
-        }
-        bytes = &bytes[n..];
+        bytes = &bytes[send_some(writer, bytes, cancellation).await?..];
     }
     Ok(())
 }
@@ -54,10 +95,10 @@ async fn send_all<W: WritableStream>(
 /// poisons admission. The owner must still await `close` to retire the backend.
 pub struct ResponseWriter<W> {
     writer: W,
-    pending: Vec<u8>,
-    // The frame bodies are read into, kept across messages, boxed so that a
-    // message takes it and puts it back by moving a pointer.
-    frame: Option<Box<Frame<'static>>>,
+    // The batch: heads, framing and small data are written into it, and
+    // bodies are read into it after them, so that a small message is sent in
+    // one write. It keeps room in front for a chunk's size line.
+    frame: Frame<'static>,
     usable: bool,
     // Whether every message begun has been written whole.
     complete: bool,
@@ -68,8 +109,9 @@ impl<W: WritableStream> ResponseWriter<W> {
     pub fn new(writer: W) -> Self {
         Self {
             writer,
-            pending: Vec::new(),
-            frame: None,
+            frame: Frame::new()
+                .with_threshold(OUTPUT_BATCH_LIMIT)
+                .with_front(CHUNK_LINE),
             usable: true,
             complete: true,
             continue_sent: false,
@@ -117,7 +159,7 @@ impl<W: WritableStream> ResponseWriter<W> {
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
         cancellation.check()?;
-        if bytes.len() > OUTPUT_BATCH_LIMIT - self.pending.len() {
+        if bytes.len() > OUTPUT_BATCH_LIMIT.saturating_sub(self.frame.len()) {
             self.send_pending(cancellation).await?;
         }
         if bytes.len() >= OUTPUT_BATCH_LIMIT {
@@ -128,31 +170,55 @@ impl<W: WritableStream> ResponseWriter<W> {
         Ok(())
     }
 
-    fn reserve(&mut self, additional: usize) {
-        let required = self.pending.len() + additional;
-        if required > self.pending.capacity() {
-            let capacity = required
-                .max(self.pending.capacity().saturating_mul(2))
-                .clamp(256, OUTPUT_BATCH_LIMIT);
-            self.pending.reserve_exact(capacity - self.pending.len());
-        }
-    }
-
     async fn send_pending(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         // The lane is already poisoned while sending. On error/cancellation the
         // retained prefix must never be retried by a subsequent message or close.
-        send_all(&mut self.writer, &self.pending, cancellation).await?;
-        self.pending.clear();
+        // Each segment in turn, the own buffer's, then any given, advancing
+        // past what each write accepts, so that it is never sent again.
+        while !self.frame.is_empty() {
+            let n = send_some(&mut self.writer, self.frame.data(), cancellation).await?;
+            self.frame.advance(n);
+        }
         Ok(())
     }
 
+    #[inline]
     fn buffer(&mut self, bytes: &[u8]) {
-        self.reserve(bytes.len());
-        self.pending.extend_from_slice(bytes);
+        self.frame.extend(bytes);
+    }
+
+    // Copy `name: value` and its line end into the batch, finding room for
+    // the field once, with the separators copied as constants.
+    #[inline]
+    fn buffer_field(&mut self, name: &[u8], value: &[u8]) {
+        let size = name.len() + value.len() + 4;
+        // An ended frame takes no reads, but a writer still adds trailers,
+        // through the copies below; otherwise there is always room, since a
+        // field is buffered only when it fits the batch and the frame grows.
+        if !self.frame.is_end()
+            && let Some(spare) = self.frame.spare_up_to(size).get_mut(..size)
+        {
+            let (name_part, rest) = spare.split_at_mut(name.len());
+            name_part.copy_from_slice(name);
+            let (separator, rest) = rest.split_at_mut(2);
+            separator.copy_from_slice(b": ");
+            let (value_part, end) = rest.split_at_mut(value.len());
+            value_part.copy_from_slice(value);
+            end.copy_from_slice(b"\r\n");
+            self.frame.filled(size);
+            return;
+        }
+        self.buffer(name);
+        self.buffer(b": ");
+        self.buffer(value);
+        self.buffer(b"\r\n");
     }
 
     // Every message starts with an empty batch, since the previous message or interim head was flushed, so its start line always fits.
     fn write_start_line(&mut self, status: Status, version: Version) {
+        // Room for a typical head at once, so that a connection's first
+        // message does not grow the frame field by field.
+        self.frame.reserve(HEAD_ROOM);
         if status == Status::OK && version == Version::Http11 {
             self.buffer(b"HTTP/1.1 200 OK\r\n");
             return;
@@ -170,11 +236,10 @@ impl<W: WritableStream> ResponseWriter<W> {
             b' ',
         ];
         let reason = status.description().unwrap_or("").as_bytes();
-        self.reserve(version.len() + code.len() + reason.len() + 2);
-        self.pending.extend_from_slice(version);
-        self.pending.extend_from_slice(&code);
-        self.pending.extend_from_slice(reason);
-        self.pending.extend_from_slice(b"\r\n");
+        self.buffer(version);
+        self.buffer(&code);
+        self.buffer(reason);
+        self.buffer(b"\r\n");
     }
 
     async fn write_fields(
@@ -183,27 +248,33 @@ impl<W: WritableStream> ResponseWriter<W> {
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
         for field in fields {
-            self.write_field(field.name(), field.value(), cancellation)
-                .await?;
+            if !self.try_field(field.name(), field.value()) {
+                self.write_field(field.name(), field.value(), cancellation)
+                    .await?;
+            }
         }
         Ok(())
     }
 
+    // Copy a field into the batch when it fits, reporting whether it did.
+    #[inline]
+    fn try_field(&mut self, name: &str, value: &[u8]) -> bool {
+        let size = name.len().saturating_add(value.len()).saturating_add(4);
+        if size <= OUTPUT_BATCH_LIMIT.saturating_sub(self.frame.len()) {
+            self.buffer_field(name.as_bytes(), value);
+            return true;
+        }
+        false
+    }
+
+    // Write a field `try_field` found does not fit, sending the batch first
+    // and the field in pieces; most fields fit, checked without a future.
     async fn write_field(
         &mut self,
         name: &str,
         value: &[u8],
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        let size = name.len().saturating_add(value.len()).saturating_add(4);
-        if size <= OUTPUT_BATCH_LIMIT - self.pending.len() {
-            self.reserve(size);
-            self.pending.extend_from_slice(name.as_bytes());
-            self.pending.extend_from_slice(b": ");
-            self.pending.extend_from_slice(value);
-            self.pending.extend_from_slice(b"\r\n");
-            return Ok(());
-        }
         self.write_all(name.as_bytes(), cancellation).await?;
         self.write_all(b": ", cancellation).await?;
         self.write_all(value, cancellation).await?;
@@ -223,28 +294,40 @@ impl<W: WritableStream> ResponseWriter<W> {
             {
                 continue;
             }
-            self.write_field(field.name(), field.value(), cancellation)
-                .await?;
+            if !self.try_field(field.name(), field.value()) {
+                self.write_field(field.name(), field.value(), cancellation)
+                    .await?;
+            }
         }
-        if let Some(protocol) = plan.upgrade {
+        if let Some(protocol) = plan.upgrade
+            && !self.try_field("Upgrade", protocol)
+        {
             self.write_field("Upgrade", protocol, cancellation).await?;
         }
-        if plan.connection_upgrade {
+        if plan.connection_upgrade && !self.try_field("Connection", b"upgrade") {
             self.write_field("Connection", b"upgrade", cancellation)
                 .await?;
         }
         if let Some(length) = plan.content_length {
             let mut digits = [0; 20];
             let bytes = decimal(length, &mut digits);
-            self.write_field("Content-Length", bytes, cancellation)
-                .await?;
+            if !self.try_field("Content-Length", bytes) {
+                self.write_field("Content-Length", bytes, cancellation)
+                    .await?;
+            }
         }
-        if plan.chunked {
+        if plan.chunked && !self.try_field("Transfer-Encoding", b"chunked") {
             self.write_field("Transfer-Encoding", b"chunked", cancellation)
                 .await?;
         }
-        if let Some(option) = plan.connection {
+        if let Some(option) = plan.connection
+            && !self.try_field("Connection", option)
+        {
             self.write_field("Connection", option, cancellation).await?;
+        }
+        if self.frame.len() < OUTPUT_BATCH_LIMIT - 1 {
+            self.buffer(b"\r\n");
+            return Ok(());
         }
         self.write_all(b"\r\n", cancellation).await
     }
@@ -343,30 +426,26 @@ impl<W: WritableStream> ResponseWriter<W> {
         mut encoding: BodyEncoder,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
+        let mut result = Ok(());
         if !matches!(encoding.framing, Framing::Absent) {
-            // The frame is kept for the next message; a write that is dropped
-            // takes it along, and the next message allocates another. Given
-            // data stays given, and the batch copies small data once.
-            let mut frame = self
-                .frame
-                .take()
-                .unwrap_or_else(|| Box::new(Frame::new().with_threshold(0)));
-            let result = self
-                .write_frames(body, &mut encoding, &mut frame, cancellation)
-                .await;
-            frame.reset();
-            self.frame = Some(frame);
-            result?;
+            result = self.read_body(body, &mut encoding, cancellation).await;
         }
-        self.flush(cancellation).await?;
-        Ok(())
+        if result.is_ok() {
+            result = self.flush(cancellation).await;
+        }
+        // The frame is ended, or holds what a failed message left, which the
+        // poisoned lane never sends.
+        self.frame.reset();
+        result
     }
 
-    async fn write_frames<B: ReadableBody>(
+    // Read the body into the batch after what it holds, framing each read's
+    // data where it is, and sending the batch when it is full or the body
+    // has nothing ready.
+    async fn read_body<B: ReadableBody>(
         &mut self,
         body: &mut B,
         encoding: &mut BodyEncoder,
-        frame: &mut Frame<'static>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
         let failed = |error: B::Error| {
@@ -376,26 +455,63 @@ impl<W: WritableStream> ResponseWriter<W> {
                 Error::Body(Box::new(error))
             }
         };
+        let chunked = matches!(encoding.framing, Framing::Chunked(_));
         loop {
-            // Input already buffered is taken without a read's future.
-            if !body.try_read(frame).map_err(failed)? {
-                if !body.is_ready() {
-                    self.flush(cancellation).await?;
+            // A chunk's size line goes in a slot after what the batch holds,
+            // or in the room in front of an empty batch.
+            let mut slotted = chunked && !self.frame.is_empty();
+            if slotted {
+                self.frame.slot(CHUNK_LINE);
+            }
+            let mut before = self.frame.len();
+            // What the body has ready is taken without a read's future.
+            if !body.try_read(&mut self.frame).map_err(failed)? {
+                // A read may wait, and holds the frame while it does, so the
+                // batch is sent first; the read once started is kept.
+                // The open chunk is closed first, so the peer has whole
+                // chunks while the body waits; the batch holds no given data
+                // here, so adding to it copies nothing.
+                if !self.frame.is_empty() {
+                    if slotted {
+                        self.frame.fill_slot(b"");
+                        slotted = false;
+                    }
+                    if encoding.open {
+                        self.frame.extend(b"\r\n");
+                        encoding.open = false;
+                    }
+                    self.send_pending(cancellation).await?;
                 }
-                let reading = pin!(body.read(frame, cancellation));
-                let mut read = pin!(wait(reading, cancellation));
+                before = 0;
+                let mut read = pin!(wait(body.read(&mut self.frame, cancellation), cancellation));
                 let ready = poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
                 match ready {
                     Poll::Ready(result) => result,
+                    // The transport flushes what it holds while the read
+                    // waits, borrowing none of the frame.
                     Poll::Pending => {
-                        self.flush(cancellation).await?;
+                        if encoding.open {
+                            send_all(&mut self.writer, b"\r\n", cancellation).await?;
+                            encoding.open = false;
+                        }
+                        self.writer.flush(cancellation).await?;
                         read.await
                     }
                 }?
                 .map_err(failed)?;
             }
-            encoding.write(self, frame, cancellation).await?;
-            if frame.is_end() {
+            let added = self.frame.len() - before;
+            let last = encoding.frame_read(&mut self.frame, slotted, added)?;
+            // Given data makes the batch full, so it is sent before anything
+            // is added after it.
+            if self.frame.len() >= OUTPUT_BATCH_LIMIT {
+                self.send_pending(cancellation).await?;
+            }
+            if self.frame.is_end() {
+                encoding.finish(self.frame.take_trailers())?;
+                if encoding.end_requires_output() {
+                    encoding.write_end(self, last, cancellation).await?;
+                }
                 return Ok(());
             }
         }
@@ -410,13 +526,13 @@ impl<W: WritableStream> ResponseWriter<W> {
     /// written.
     pub async fn finish(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         self.usable = false;
-        self.pending.clear();
+        self.frame.reset();
         Ok(self.writer.finish(cancellation).await?)
     }
 
     pub async fn close(&mut self) -> io::Result<()> {
         self.usable = false;
-        self.pending.clear();
+        self.frame.reset();
         self.writer.close().await
     }
 }
@@ -481,6 +597,10 @@ pub(crate) enum Framing {
 pub(crate) struct BodyEncoder {
     framing: Framing,
     total: u64,
+    // Whether a chunk read into the writer's frame awaits its closing CRLF,
+    // which goes in front of what follows, so nothing is added after data
+    // that may be sent from where it is.
+    open: bool,
     trailers: Option<base_http::Fields>,
     forbid_content: bool,
     discard_trailers: bool,
@@ -493,6 +613,7 @@ impl BodyEncoder {
         Self {
             framing,
             total: 0,
+            open: false,
             trailers: None,
             forbid_content,
             discard_trailers: false,
@@ -503,8 +624,26 @@ impl BodyEncoder {
         self.discard_trailers = discard;
         self
     }
+    // Count `added` bytes of data, failing when the framing cannot carry
+    // them.
+    fn count(&mut self, added: usize) -> Result<(), Error> {
+        // No transport carries `u64::MAX` bytes, so saturation only guards the arithmetic.
+        self.total = self.total.saturating_add(added as u64);
+        if self.forbid_content {
+            return Err(Error::Invalid("content on 205"));
+        }
+        if let Framing::Fixed(limit) | Framing::Chunked(Some(limit)) = self.framing
+            && self.total > limit
+        {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(())
+    }
+
     /// Write all of the frame's data, advancing it, and finish the body when
-    /// the frame is ended, with its trailers.
+    /// the frame is ended, with its trailers. The frame is the caller's, so
+    /// its data is copied into the batch, or sent from where it is when
+    /// large.
     pub(crate) async fn write<W: WritableStream>(
         &mut self,
         output: &mut ResponseWriter<W>,
@@ -512,21 +651,13 @@ impl BodyEncoder {
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
         let length = frame.len();
+        let chunked = matches!(self.framing, Framing::Chunked(_));
         if length != 0 {
-            // No transport carries `u64::MAX` bytes, so saturation only guards the arithmetic.
-            self.total = self.total.saturating_add(length as u64);
-            if self.forbid_content {
-                return Err(Error::Invalid("content on 205"));
-            }
-            if let Framing::Fixed(limit) | Framing::Chunked(Some(limit)) = self.framing
-                && self.total > limit
-            {
-                return Err(Error::LengthMismatch);
-            }
-            let chunked = matches!(self.framing, Framing::Chunked(_));
+            self.count(length)?;
+            let mut line = [0; CHUNK_LINE];
             if chunked {
                 output
-                    .write_all(format!("{length:x}\r\n").as_bytes(), cancellation)
+                    .write_all(chunk_line(length, false, &mut line), cancellation)
                     .await?;
             }
             while !frame.is_empty() {
@@ -540,28 +671,85 @@ impl BodyEncoder {
             }
         }
         if frame.is_end() {
-            if let Some(trailers) = frame.take_trailers() {
-                if !matches!(self.framing, Framing::Chunked(_)) && !self.discard_trailers {
-                    return Err(Error::Invalid("trailers require chunked framing"));
-                }
-                validate_trailer_fields(trailers.pairs())?;
-                wire::output_fields(trailers.pairs())?;
-                self.trailers = Some(trailers);
-            }
-            if let Framing::Fixed(limit) | Framing::Chunked(Some(limit)) = self.framing
-                && self.total != limit
-            {
-                return Err(Error::LengthMismatch);
-            }
-            if matches!(self.framing, Framing::Chunked(_)) {
-                output.write_all(b"0\r\n", cancellation).await?;
-                if let Some(trailers) = &self.trailers {
-                    output.write_fields(trailers.pairs(), cancellation).await?;
-                }
-                output.write_all(b"\r\n", cancellation).await?;
+            self.finish(frame.take_trailers())?;
+            if self.end_requires_output() {
+                self.write_end(output, false, cancellation).await?;
             }
         }
         Ok(())
+    }
+
+    // Frame the `added` bytes a read put at the end of the writer's own
+    // frame, with the size line in its open slot when `slotted`, or else in
+    // the room in front, returning whether the slot took the last chunk.
+    fn frame_read(
+        &mut self,
+        frame: &mut Frame<'_>,
+        slotted: bool,
+        added: usize,
+    ) -> Result<bool, Error> {
+        let chunked = matches!(self.framing, Framing::Chunked(_));
+        // The last chunk goes in an unused slot.
+        let last = slotted && added == 0 && frame.is_end() && chunked;
+        if added != 0 {
+            self.count(added)?;
+            if chunked {
+                let mut line = [0; CHUNK_LINE];
+                let line = chunk_line(added, self.open, &mut line);
+                self.open = true;
+                if slotted {
+                    frame.fill_slot(line);
+                } else {
+                    let fits = frame.prepend(line);
+                    debug_assert!(fits, "the frame keeps room in front for a size line");
+                }
+            }
+        } else if slotted {
+            frame.fill_slot(match (last, self.open) {
+                (false, _) => b"",
+                (true, false) => b"0\r\n",
+                (true, true) => b"\r\n0\r\n",
+            });
+        }
+        Ok(last)
+    }
+
+    // Check the end of the body, with `trailers`, against the framing,
+    // keeping trailers a chunked body sends.
+    fn finish(&mut self, trailers: Option<base_http::Fields>) -> Result<(), Error> {
+        if let Some(trailers) = trailers {
+            if !matches!(self.framing, Framing::Chunked(_)) && !self.discard_trailers {
+                return Err(Error::Invalid("trailers require chunked framing"));
+            }
+            validate_trailer_fields(trailers.pairs())?;
+            wire::output_fields(trailers.pairs())?;
+            self.trailers = Some(trailers);
+        }
+        if let Framing::Fixed(limit) | Framing::Chunked(Some(limit)) = self.framing
+            && self.total != limit
+        {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(())
+    }
+
+    // Write the end of a chunked body: the last chunk, unless `last` says it
+    // is written, the trailers and the final line.
+    async fn write_end<W: WritableStream>(
+        &mut self,
+        output: &mut ResponseWriter<W>,
+        last: bool,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
+        if !last {
+            let line: &[u8] = if self.open { b"\r\n0\r\n" } else { b"0\r\n" };
+            output.write_all(line, cancellation).await?;
+        }
+        self.open = false;
+        if let Some(trailers) = &self.trailers {
+            output.write_fields(trailers.pairs(), cancellation).await?;
+        }
+        output.write_all(b"\r\n", cancellation).await
     }
 }
 
@@ -880,6 +1068,13 @@ mod tests {
             .add("x".repeat(OUTPUT_BATCH_LIMIT - 1 - OK), "v")
             .unwrap();
         cases.push((GET, separator));
+        // A head one byte short of the batch, so that its last line is sent
+        // after it.
+        let mut last = Response::new(Status::OK, BufferedBody::default());
+        last.fields.add("Content-Length", "0").unwrap();
+        let (name, value) = filler(OUTPUT_BATCH_LIMIT - 1 - OK - "Content-Length: 0\r\n".len());
+        last.fields.add(name, value).unwrap();
+        cases.push((GET, last));
 
         for (index, (request, mut response)) in cases.into_iter().enumerate() {
             let mut output = ResponseWriter::new(Refusing);
@@ -964,6 +1159,34 @@ mod tests {
             let result = block_on(encoder.write(&mut output, &mut frame, &never));
             assert!(is_broken_pipe(result), "case {index}");
         }
+    }
+
+    #[test]
+    fn a_failed_end_of_a_chunked_body_fails_the_response() {
+        const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        let never = Cancellation::never();
+        let (body, mut writer) = base_http::body::BodyReader::bounded(1 << 20, 4);
+        let mut trailers = Fields::new();
+        trailers
+            .add("x-digest", vec![b'v'; OUTPUT_BATCH_LIMIT + 1])
+            .unwrap();
+        let mut end = Frame::new();
+        end.end(Some(trailers));
+        block_on(writer.write(&mut end, &never)).unwrap();
+        let mut response = Response::new(Status::OK, body);
+        let mut output = ResponseWriter::new(Refusing);
+        let result = block_on(output.write_response(&exchange(GET), &mut response, &never));
+        assert!(is_broken_pipe(result));
+        assert!(!output.is_usable());
+    }
+
+    #[test]
+    fn a_cancelled_write_writes_nothing() {
+        let cancelled = Cancellation::new();
+        cancelled.cancel();
+        let mut output = ResponseWriter::new(Refusing);
+        let result = block_on(output.write_all(b"x", &cancelled));
+        assert!(matches!(result, Err(Error::Cancelled)));
     }
 
     #[test]
