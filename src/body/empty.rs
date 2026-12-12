@@ -15,10 +15,6 @@ impl ReadableBody for EmptyBody {
         false
     }
 
-    fn is_ready(&self) -> bool {
-        true
-    }
-
     fn is_empty(&self) -> bool {
         true
     }

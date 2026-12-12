@@ -2,10 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 //! Raw peers read and write HTTP/1 independently of Base, and the canned servers misbehave as documented.
-use base_http::{
-    Method, Request, Status,
-    body::{EmptyBody, ReadableBody},
-};
+use base_http::{Method, Request, Status, body::EmptyBody};
 use base_http_fixtures::{
     ClientFixture, Latch, RawPeer, RawServer, ServerFixture,
     body::{self, payload},
@@ -137,7 +134,6 @@ fn a_stalled_body_waits_for_its_release() {
     ClientFixture::new(server.endpoint()).run(async |client| {
         let mut response = client.call(get(), &Cancellation::never()).await.unwrap();
         assert_eq!(response.status, Status::OK);
-        assert!(!response.body.is_ready());
         release.release();
         assert!(
             body::collect(&mut response.body, &Cancellation::never())

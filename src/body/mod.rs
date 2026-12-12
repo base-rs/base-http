@@ -12,7 +12,6 @@
 //! use base_http::body::{BufferedBody, HeadBody, ReadableBody};
 //!
 //! let mut body = BufferedBody::from(b"hello".to_vec());
-//! assert!(body.is_ready());
 //! assert_eq!(body.length(), Some(5));
 //! assert_eq!(body.read_chunk().unwrap(), b"hello");
 //! assert_eq!(body.length(), Some(5));
@@ -156,15 +155,6 @@ pub use writable::{BodyReader, BodyWriter};
 pub trait ReadableBody: Send {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Whether another read can proceed without waiting for produced data.
-    ///
-    /// This is a conservative hint. Terminal completion/error can also be
-    /// ready. It does not promise that an I/O operation will finish in one
-    /// poll. Writers batch by [`try_read`](Self::try_read), not by this.
-    fn is_ready(&self) -> bool {
-        false
-    }
-
     /// Whether no unread data remains. False can mean unknown; an open queue
     /// with no data is not exhausted. This does not suppress read errors.
     fn is_empty(&self) -> bool {
@@ -245,9 +235,6 @@ pub trait ReadableBody: Send {
 impl<R: ReadableBody + ?Sized> ReadableBody for &mut R {
     type Error = R::Error;
 
-    fn is_ready(&self) -> bool {
-        (**self).is_ready()
-    }
     fn is_empty(&self) -> bool {
         (**self).is_empty()
     }

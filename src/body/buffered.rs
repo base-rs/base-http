@@ -171,10 +171,6 @@ impl ReadableBody for BufferedBody {
         false
     }
 
-    fn is_ready(&self) -> bool {
-        true
-    }
-
     fn is_empty(&self) -> bool {
         self.chunks.as_slice()[self.index.min(self.chunks.as_slice().len())..]
             .iter()

@@ -144,7 +144,7 @@ pub trait ReadableBody: Send {
         Ok(false)
     }
 
-    // length, is_empty, is_ready, may_have_trailers, rewind, close and
+    // length, is_empty, may_have_trailers, rewind, close and
     // take_streamable as today.
 }
 ```
@@ -326,6 +326,7 @@ Each step of the implementation measures, as its exit evidence, the first step i
 - **Small responses until the second step.** Decided by the user on 2026-12-11, after the first step measured 1 KiB responses 5–9% slower, 23–42 ns, with HTTP/1's writer reading each body through its frame into its separate batch buffer: the first step is merged as it is, the second step, making the frame the batch buffer, follows next, and no release is made between them, rather than adding a shortcut the second step would remove or merging both steps as one change.
 - **Sending before a read that may wait.** Decided by the user on 2026-12-12, for the second step: a read into the writer's frame holds the frame while it waits, so the batch cannot be sent during it. The writer takes what `try_read` adds, and when it adds nothing, sends the batch, then starts the read and keeps it to its end, rather than dropping a read that waits to send the batch and reading again, which would cancel transport reads, or reading into a second frame, which would copy. A body batches only what its `try_read` reports, so bodies report there whatever is ready without waiting.
 - **A batch sent once it reaches 16 KiB.** Decided by the user on 2026-12-12, for the second step: the writer sees a read's size only after it is in the frame, so the batch is sent once it holds 16 KiB, and a write passes that by at most one read, rather than limiting each read to the room left, which would make the first read after a head too small to read the transport directly.
+- **No readiness hint.** Decided by the user on 2026-12-12, after the second step left `ReadableBody::is_ready` with no caller: the method is removed, so a body reports what it has ready in one way, by adding it in `try_read`, rather than keeping a hint that writers no longer consult and that could drift from what `try_read` does.
 
 ## Scope
 

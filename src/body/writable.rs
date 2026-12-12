@@ -182,10 +182,6 @@ impl BodyReader {
 impl ReadableBody for BodyReader {
     type Error = BodyError;
 
-    fn is_ready(&self) -> bool {
-        let state = self.channel.lock();
-        !state.pieces.is_empty() || state.read_closed || state.write_closed
-    }
     fn is_empty(&self) -> bool {
         let state = self.channel.lock();
         state.pieces.is_empty() && (state.read_closed || state.write_closed)

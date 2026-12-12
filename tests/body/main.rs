@@ -34,7 +34,6 @@ async fn next_chunk<B: ReadableBody>(
 fn buffered_length_survives_consumption_close_and_rewind() {
     let mut body = BufferedBody::new([b"hello".to_vec(), b"world".to_vec()]);
     assert_eq!(body.length(), Some(10));
-    assert!(body.is_ready());
     assert!(!body.is_empty());
     assert_eq!(body.read_chunk().as_deref(), Some(&b"hello"[..]));
     assert_eq!(body.length(), Some(10));
@@ -47,7 +46,6 @@ fn buffered_length_survives_consumption_close_and_rewind() {
     assert_eq!(body.read_chunk().as_deref(), Some(&b"world"[..]));
     assert_eq!(body.read_chunk(), None);
     assert_eq!(body.length(), Some(10));
-    assert!(body.is_ready());
 }
 
 #[test]
@@ -180,7 +178,6 @@ fn head_captures_total_length_and_closes_its_source() {
     let mut head = HeadBody::for_body(&mut source);
     assert!(source.is_empty());
     assert_eq!(head.length(), Some(10));
-    assert!(head.is_ready());
     assert!(head.is_empty());
     assert_eq!(
         block_on(next_chunk(&mut head, &Cancellation::never())),
@@ -193,7 +190,6 @@ fn head_captures_total_length_and_closes_its_source() {
 fn empty_and_unknown_length_head_remain_distinct() {
     let mut empty = EmptyBody;
     assert_eq!(empty.length(), Some(0));
-    assert!(empty.is_ready());
     assert!(empty.is_empty());
     assert_eq!(
         block_on(next_chunk(&mut empty, &Cancellation::never())),
@@ -201,7 +197,6 @@ fn empty_and_unknown_length_head_remain_distinct() {
     );
     let mut head = HeadBody::new(None);
     assert_eq!(head.length(), None);
-    assert!(head.is_ready());
     assert!(head.is_empty());
     assert_eq!(
         block_on(next_chunk(&mut head, &Cancellation::never())),

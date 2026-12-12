@@ -310,15 +310,6 @@ impl Zeroes {
 impl<B: ReadableBody> ReadableBody for Reply<B> {
     type Error = BodyError;
 
-    fn is_ready(&self) -> bool {
-        match self {
-            Self::Buffered(body) => body.is_ready(),
-            Self::Echo(body) | Self::Stream(body) => body.is_ready(),
-            Self::Staged(_) => false,
-            Self::Zeroes(_) => true,
-        }
-    }
-
     fn is_empty(&self) -> bool {
         match self {
             Self::Buffered(body) => body.is_empty(),

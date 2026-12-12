@@ -719,7 +719,6 @@ fn known_empty_responses_are_ready_and_reusable_without_body_reads() {
                 .await
                 .unwrap();
             assert!(response.body.is_empty());
-            assert!(response.body.is_ready());
             drop(response);
         }
         client.begin_close();

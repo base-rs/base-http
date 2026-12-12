@@ -550,10 +550,6 @@ impl ReadableBody for StreamingResponseBody<'_> {
     fn is_empty(&self) -> bool {
         self.empty
     }
-    /// A body known to be empty, or read to its end, is ready.
-    fn is_ready(&self) -> bool {
-        self.empty
-    }
     /// Abandon the rest of the response, which retires its connection unless
     /// the body had ended. Later reads report `error`, or the end without one.
     fn close(&mut self, error: Option<Error>) {

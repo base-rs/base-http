@@ -290,10 +290,6 @@ impl<R: ReadableStream + Send> ReadableBody for LentBody<R> {
     fn may_have_trailers(&self) -> bool {
         self.state.may_have_trailers()
     }
-    fn is_ready(&self) -> bool {
-        self.state
-            .is_ready(self.lane.as_ref().is_some_and(Lane::has_available))
-    }
     fn is_empty(&self) -> bool {
         self.state.is_empty()
     }
@@ -421,17 +417,6 @@ impl<R: ReadableStream> Lane<R> {
         })
         .await
     }
-
-    /// Whether the input has unread bytes, without waiting. A body whose
-    /// input is borrowed elsewhere or taken back reports none.
-    fn has_available(&self) -> bool {
-        let state = self.slot.lock();
-        state.generation == self.generation
-            && state
-                .reader
-                .as_ref()
-                .is_some_and(|reader| !reader.available().is_empty())
-    }
 }
 
 impl<R> Lane<R> {
@@ -501,7 +486,6 @@ mod tests {
         assert_eq!(body.length(), Some(5));
         assert!(!body.may_have_trailers());
         assert!(!body.is_empty());
-        assert!(body.is_ready());
         let mut frame = Frame::new();
         block_on(body.read(&mut frame, &Cancellation::never())).unwrap();
         assert_eq!(frame.data(), b"hello");
@@ -544,7 +528,6 @@ mod tests {
     fn taken_back_input_lends_no_further_bodies() {
         let (mut input, mut body) = lend(POST);
         block_on(input.reclaim());
-        assert!(!body.is_ready());
         let closed = block_on(body.read(&mut Frame::new(), &Cancellation::never()))
             .err()
             .unwrap();
@@ -672,7 +655,6 @@ mod tests {
         let (mut input, mut body) =
             lend(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n");
         let mut frame = Frame::new();
-        assert!(!body.is_ready());
         assert!(!body.try_read(&mut frame).unwrap());
         assert!(frame.is_empty() && !frame.is_end());
         // Once the connection takes the input back, a synchronous read fails.
