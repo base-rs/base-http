@@ -2,7 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::{
-    Error, Exchange, IncomingBody, Options, RequestReader, ResponseWriter, input, output, wire,
+    DetachedBody, Error, Exchange, IncomingBody, Options, RequestReader, ResponseWriter, input,
+    output, wire,
 };
 use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
@@ -96,7 +97,10 @@ impl<W: WritableStream> RequestWriter<W> {
     /// Directly encode and flush all of the frame's data, advancing it, and
     /// finish the request when the frame is ended. Taking the encoder before
     /// awaiting makes a dropped, partially completed write permanently
-    /// non-resumable.
+    /// non-resumable. The frame's data is sent from where it is, with its
+    /// chunk's framing in the same vectored write, and nothing is added to
+    /// the frame. A write that fails or is dropped may have sent part of the
+    /// data the frame still holds, so write such a frame nowhere else.
     pub async fn write(
         &mut self,
         frame: &mut Frame<'_>,
@@ -462,6 +466,55 @@ impl<R: ReadableStream> ResponseReader<R> {
             forbid_content,
         );
         Ok(Response::from_parts(head, body))
+    }
+
+    /// As [`read_response`](Self::read_response), with the body detached from
+    /// this reader, so that its owner can hold the reader elsewhere between
+    /// reads and read the body with [`read_body`](Self::read_body).
+    pub async fn read_response_detached<I: InterimHandler>(
+        &mut self,
+        request: &RequestMetadata,
+        interim: &mut InterimResponses<I>,
+        cancellation: &Cancellation,
+    ) -> Result<(ResponseMetadata, DetachedBody), Error> {
+        let (metadata, body) = self
+            .read_response(request, interim, cancellation)
+            .await?
+            .into_parts();
+        Ok((metadata, body.detach()))
+    }
+
+    /// Read `body`, detached from this reader's latest response, into
+    /// `frame`, as its [`IncomingBody`] would; reads are likewise cancellation
+    /// safe, so a pending read can be dropped and made again.
+    pub async fn read_body(
+        &mut self,
+        body: &mut DetachedBody,
+        frame: &mut Frame<'_>,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
+        self.check_follows(body);
+        cancellation.check()?;
+        body.state.read(&mut self.input, frame, cancellation).await
+    }
+
+    // A detached body frames this reader's input only after its own head.
+    fn check_follows(&self, body: &DetachedBody) {
+        debug_assert!(
+            body.follows(self.input.previous.as_ref()),
+            "a detached body is read with the reader it came from"
+        );
+    }
+
+    /// Add what `body`, detached from this reader's latest response, has ready
+    /// without waiting, as its [`IncomingBody`]'s `try_read` would.
+    pub fn try_read_body(
+        &mut self,
+        body: &mut DetachedBody,
+        frame: &mut Frame<'_>,
+    ) -> Result<bool, Error> {
+        self.check_follows(body);
+        body.state.try_read(&mut self.input, frame)
     }
 
     pub async fn close(&mut self) -> io::Result<()> {

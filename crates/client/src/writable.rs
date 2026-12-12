@@ -6,18 +6,18 @@ use crate::{
     Client, Error,
     driver::{CancelOnDrop, Pending, checked, lock},
     observer::{Interim, Observer},
-    reuse::{Cache, Recycle, Reused},
-    sink::owned_sink,
+    reuse::{Cache, Entry, Recycle, Reused},
+    sink::{BoxedWrite, IdleOwner, Owner, owned_sink},
 };
 use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
-    Fields, InterimHandler, InterimResponses, Method, Path, RequestMetadata, Response,
-    ResponseMetadata,
-    body::{Frame, ReadableBody, Segment, WritableBody},
+    InterimHandler, InterimResponses, Method, Path, RequestMetadata, Response, ResponseMetadata,
+    body::{DynReadableBody, Frame, ReadableBody, WritableBody},
 };
-use base_http1::{RequestWriter, ResponseReader};
+use base_http1::{DetachedBody, RequestWriter, ResponseReader};
 use base_scheduler::Cancellation;
-use futures_util::{Sink, SinkExt, Stream, StreamExt, task::AtomicWaker};
+use futures_util::{Sink, SinkExt, task::AtomicWaker};
+use pin_project_lite::pin_project;
 use std::{
     convert::Infallible,
     future::Future,
@@ -29,50 +29,235 @@ use std::{
     task::{Context, Poll},
 };
 
-/// Body data moving through the client's sink and response stream whole: at
-/// most one segment, then whether it ended the body, with any trailers.
-#[derive(Debug, Default)]
-pub(crate) struct Part {
-    pub data: Option<Segment>,
-    pub end: bool,
-    pub trailers: Option<Fields>,
+trait Push: Sink<Cancellation, Error = Error> + IdleOwner + Recycle {}
+impl<T: Sink<Cancellation, Error = Error> + IdleOwner + Recycle> Push for T {}
+
+/// The request writer a sink owns, with the frame `call`'s upload writes from:
+/// filled while the sink is idle, and moved into the write, so that a write in
+/// progress keeps its data however its caller's future is dropped. An
+/// imperative write instead sends from its caller's frame, through
+/// [`Owner::write_from`].
+struct Writer<'scope, W> {
+    output: Return<'scope, RequestWriter<W>>,
+    frame: Frame<'static>,
+    /// The client's lifetime, checked around each write.
+    lifetime: Cancellation,
 }
 
-impl Part {
-    /// The front segment of `frame`'s data, and its end when nothing follows.
-    pub(crate) fn take(frame: &mut Frame<'_>) -> Self {
-        let data = frame.take_segment();
-        let end = frame.is_end() && frame.is_empty();
-        let trailers = if end { frame.take_trailers() } else { None };
-        Self {
-            data,
-            end,
-            trailers,
-        }
-    }
-
-    /// Give this part to `frame`.
-    pub(crate) fn give(self, frame: &mut Frame<'_>) {
-        if let Some(data) = self.data {
-            frame.give_segment(data);
-        }
-        if self.end {
-            frame.end(self.trailers);
-        }
-    }
-
-    /// A frame holding this part, without copying it.
-    fn into_frame(self) -> Frame<'static> {
-        let mut frame = Frame::new().with_threshold(0);
-        self.give(&mut frame);
-        frame
+impl<W: WritableStream> Writer<'_, W> {
+    // Write the caller's `frame`.
+    async fn write(
+        &mut self,
+        frame: &mut Frame<'_>,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
+        send(&mut self.output, &self.lifetime, frame, cancellation).await
     }
 }
 
-trait Push: Sink<(Part, Cancellation), Error = Error> + Recycle {}
-impl<T: Sink<(Part, Cancellation), Error = Error> + Recycle> Push for T {}
-trait Receive: Stream<Item = Result<ResponseEvent, Error>> + Recycle {}
-impl<T: Stream<Item = Result<ResponseEvent, Error>> + Recycle> Receive for T {}
+// Write `frame`, checking the client's lifetime and the write's cancellation
+// around it, and return the request writer to its connection after the final
+// frame.
+async fn send<W: WritableStream>(
+    output: &mut Return<'_, RequestWriter<W>>,
+    lifetime: &Cancellation,
+    frame: &mut Frame<'_>,
+    cancellation: &Cancellation,
+) -> Result<(), Error> {
+    let end = frame.is_end();
+    let exchange = &output.completion.cancellation;
+    let writer = output
+        .value
+        .as_mut()
+        .expect("request output drops its sink after the final frame");
+    checked(
+        checked(
+            async { writer.write(frame, exchange).await.map_err(Error::from) },
+            cancellation,
+        ),
+        lifetime,
+    )
+    .await?;
+    if end {
+        output.complete();
+    }
+    Ok(())
+}
+
+impl<W: WritableStream> Owner for Writer<'_, W> {
+    fn frame(&mut self) -> &mut Frame<'static> {
+        &mut self.frame
+    }
+    fn write_from<'a>(
+        &'a mut self,
+        frame: &'a mut Frame<'_>,
+        cancellation: &'a Cancellation,
+    ) -> BoxedWrite<'a> {
+        Box::pin(self.write(frame, cancellation))
+    }
+}
+/// A response's input: its head read first, then its body, whose reads are
+/// boxed through [`DynReadableBody`] since its transport's type is hidden.
+trait Input {
+    fn poll_head(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<Head, Error>>;
+    /// The body, once the head is read and while the response body holds
+    /// its input.
+    fn body(self: Pin<&mut Self>) -> &mut dyn DynReadableBody<Error = Error>;
+}
+
+trait Receive: Input + Recycle {}
+impl<T: Input + Recycle> Receive for T {}
+
+impl<F: Input> Input for Entry<F> {
+    fn poll_head(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<Head, Error>> {
+        self.work().poll_head(cx)
+    }
+    fn body(self: Pin<&mut Self>) -> &mut dyn DynReadableBody<Error = Error> {
+        self.work().body()
+    }
+}
+
+/// A response head, with what its body declares.
+struct Head {
+    metadata: ResponseMetadata,
+    length: Option<u64>,
+    trailers: bool,
+    empty: bool,
+}
+
+/// What reading a response head leaves: the response head, and its body.
+struct HeadRead<'scope, R> {
+    metadata: ResponseMetadata,
+    body: ResponseInput<'scope, R>,
+}
+
+/// A response body's input: the connection's reader, which it reads, and the
+/// body's framing, with the exchange's cancellations. An ended body returns
+/// the reader to its connection; one dropped before its end retires it.
+struct ResponseInput<'scope, R> {
+    input: Return<'scope, ResponseReader<R>>,
+    body: DetachedBody,
+    lifetime: Cancellation,
+    cancellation: Cancellation,
+}
+
+impl<R> ResponseInput<'_, R> {
+    // After a read: an ended body returns its reader.
+    fn settle<T>(&mut self, result: Result<T, Error>, frame: &Frame<'_>) -> Result<T, Error> {
+        if result.is_ok() && frame.is_end() {
+            self.input.complete();
+        }
+        result
+    }
+}
+
+impl<R: ReadableStream + Send> ReadableBody for ResponseInput<'_, R> {
+    type Error = Error;
+
+    /// Abandon the exchange.
+    fn close(&mut self, _error: Option<Error>) {
+        self.cancellation.cancel();
+    }
+
+    /// Socket reads observe the exchange's cancellation; the caller's and the
+    /// client's are checked around them.
+    async fn read(
+        &mut self,
+        frame: &mut Frame<'_>,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
+        let result = {
+            let ResponseInput {
+                input,
+                body,
+                lifetime,
+                cancellation: exchange,
+            } = self;
+            let reader = input
+                .value
+                .as_mut()
+                .expect("a reading body holds its input");
+            checked(
+                checked(
+                    async {
+                        reader
+                            .read_body(body, frame, exchange)
+                            .await
+                            .map_err(Error::from)
+                    },
+                    lifetime,
+                ),
+                cancellation,
+            )
+            .await
+        };
+        self.settle(result, frame)
+    }
+
+    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Error> {
+        let reader = self
+            .input
+            .value
+            .as_mut()
+            .expect("a reading body holds its input");
+        let result = reader
+            .try_read_body(&mut self.body, frame)
+            .map_err(Error::from);
+        self.settle(result, frame)
+    }
+}
+
+pin_project! {
+    #[project = ReceivingProjection]
+    #[project_replace = ReceivingReplacement]
+    enum Receiving<'scope, R, F> {
+        Head { #[pin] future: F },
+        Body { body: ResponseInput<'scope, R> },
+        Done,
+    }
+}
+
+impl<'scope, R, F> Input for Receiving<'scope, R, F>
+where
+    R: ReadableStream + Send + 'scope,
+    F: Future<Output = Result<HeadRead<'scope, R>, Error>>,
+{
+    fn poll_head(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<Head, Error>> {
+        let ReceivingProjection::Head { future } = self.as_mut().project() else {
+            unreachable!("a response head is read once");
+        };
+        let result = std::task::ready!(future.poll(cx));
+        let HeadRead { metadata, mut body } = match result {
+            Ok(read) => read,
+            Err(error) => {
+                self.project_replace(Self::Done);
+                return Poll::Ready(Err(error));
+            }
+        };
+        let head = Head {
+            metadata,
+            length: body.body.length(),
+            trailers: body.body.may_have_trailers(),
+            empty: body.body.is_empty(),
+        };
+        if head.empty {
+            // The decoder has already returned its input direction.
+            body.input.complete();
+            self.project_replace(Self::Done);
+        } else {
+            self.project_replace(Self::Body { body });
+        }
+        Poll::Ready(Ok(head))
+    }
+
+    fn body(self: Pin<&mut Self>) -> &mut dyn DynReadableBody<Error = Error> {
+        match self.project() {
+            ReceivingProjection::Body { body } => body,
+            _ => unreachable!("a response body holds its input only while it reads"),
+        }
+    }
+}
+
 pub(crate) trait OpeningOperation<'scope>:
     Future<Output = Result<WritableRequest<'scope>, Error>> + Recycle
 {
@@ -254,10 +439,9 @@ impl<'scope> WritableRequest<'scope> {
     }
 }
 
-/// Direct request output. Data given to a frame moves into the encoder without
-/// a copy; data in a frame's own buffer is copied. One boxed sink retains
-/// in-flight state, without allocating a future or crossing a producer queue
-/// for each write.
+/// Direct request output. Each write sends from the caller's frame, without a
+/// copy, through one boxed write, since the sink that owns the request writer
+/// hides its type; no producer queue is crossed.
 #[must_use = "finish request output or explicitly abort it"]
 pub struct RequestBodyWriter<'scope> {
     sink: Option<PushSink<'scope>>,
@@ -279,49 +463,48 @@ impl Drop for Writing<'_, '_> {
     }
 }
 impl RequestBodyWriter<'_> {
-    /// Write all of the frame's data, a segment at a time, advancing the
-    /// frame, and finish the request when the frame is ended, with its
-    /// trailers. Given data moves to the encoder without a copy.
+    /// Write all of the frame's data, advancing the frame, and finish the
+    /// request when the frame is ended, with its trailers. The data is sent
+    /// from the caller's frame, with its chunk's framing in one vectored
+    /// write. A write that fails, is cancelled or is dropped abandons the
+    /// exchange.
     pub async fn write(
         &mut self,
         frame: &mut Frame<'_>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        loop {
-            if cancellation.is_cancelled() || self.exchange.cancellation.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            if self.ended {
-                return Err(Error::Closed);
-            }
-            if frame.is_empty() && !frame.is_end() {
-                return Ok(());
-            }
-            let part = Part::take(frame);
-            let end = part.end;
-            let mut guard = Writing {
-                sink: &mut self.sink,
-                cancellation: self.exchange.cancellation.clone(),
-                armed: true,
-            };
-            checked(
-                guard
-                    .sink
-                    .as_mut()
-                    .expect("unended output retains its sink until the exchange is cancelled")
-                    .send((part, cancellation.clone())),
-                cancellation,
-            )
-            .await?;
-            guard.armed = false;
-            drop(guard);
-            if end {
-                self.ended = true;
-                self.sink.take();
-                self.completion = Some(Ok(()));
-                return Ok(());
-            }
+        if cancellation.is_cancelled() || self.exchange.cancellation.is_cancelled() {
+            return Err(Error::Cancelled);
         }
+        if self.ended {
+            return Err(Error::Closed);
+        }
+        if frame.is_empty() && !frame.is_end() {
+            return Ok(());
+        }
+        let end = frame.is_end();
+        let mut guard = Writing {
+            sink: &mut self.sink,
+            cancellation: self.exchange.cancellation.clone(),
+            armed: true,
+        };
+        let sink = guard
+            .sink
+            .as_mut()
+            .expect("unended output retains its sink until the exchange is cancelled");
+        // Each write returns once it is sent, and one that fails or is
+        // dropped takes the sink, so the sink is idle. The data is sent from
+        // the caller's frame, through one boxed write, as an erased body's
+        // reads are.
+        sink.idle_owner().write_from(frame, cancellation).await?;
+        guard.armed = false;
+        drop(guard);
+        if end {
+            self.ended = true;
+            self.sink.take();
+            self.completion = Some(Ok(()));
+        }
+        Ok(())
     }
     /// Write a copy of `bytes`.
     pub async fn write_all(
@@ -426,14 +609,24 @@ impl RequestBodyWriter<'_> {
     pub(crate) fn is_ended(&self) -> bool {
         self.ended
     }
-    /// Start writing `part` once [`poll_writable`](Self::poll_writable) is
-    /// ready, before the final part.
-    pub(crate) fn start_part(&mut self, part: Part, cancellation: &Cancellation) {
-        self.ended = part.end;
+    /// The frame the next write sends, to fill once
+    /// [`poll_writable`](Self::poll_writable) is ready.
+    pub(crate) fn frame(&mut self) -> &mut Frame<'static> {
         self.sink
             .as_mut()
             .expect("output retains its sink until its final frame is written")
-            .start_send_unpin((part, cancellation.clone()))
+            .idle_owner()
+            .frame()
+    }
+    /// Start writing the frame once [`poll_writable`](Self::poll_writable) is
+    /// ready, before the final frame.
+    pub(crate) fn start(&mut self, cancellation: &Cancellation) {
+        let sink = self
+            .sink
+            .as_mut()
+            .expect("output retains its sink until its final frame is written");
+        self.ended = sink.idle_owner().frame().is_end();
+        sink.start_send_unpin(cancellation.clone())
             .expect("a ready sink accepts a write");
     }
 }
@@ -470,42 +663,37 @@ pub struct PendingResponse<'scope> {
 impl<'scope> Future for PendingResponse<'scope> {
     type Output = Result<Response<StreamingResponseBody<'scope>>, Error>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let event = if self.cancellation.is_cancelled() {
+        let head = if self.cancellation.is_cancelled() {
             Err(Error::Cancelled)
         } else {
-            match self
-                .stream
-                .as_mut()
-                .expect("response already polled")
-                .poll_next_unpin(cx)
-            {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(event) => event
-                    .transpose()
-                    .and_then(|event| event.ok_or(Error::Closed)),
-            }
+            std::task::ready!(
+                self.stream
+                    .as_mut()
+                    .expect("response already polled")
+                    .pinned()
+                    .poll_head(cx)
+            )
         };
-        match event {
-            Ok(ResponseEvent::Metadata(metadata, length, trailers, empty)) => {
+        match head {
+            Ok(head) => {
                 let mut stream = self.stream.take();
-                if empty {
+                if head.empty {
                     // The decoder has already returned its input direction.
                     // Release storage even if this empty body is retained.
                     stream.take();
                 }
                 Poll::Ready(Ok(Response::from_parts(
-                    metadata,
+                    head.metadata,
                     StreamingResponseBody {
                         stream,
                         cancellation: self.cancellation.clone(),
-                        length,
-                        trailers,
-                        empty,
+                        length: head.length,
+                        trailers: head.trailers,
+                        empty: head.empty,
                         failure: None,
                     },
                 )))
             }
-            Ok(ResponseEvent::Part(_)) => unreachable!("first response event is metadata"),
             Err(error) => {
                 self.cancellation.cancel();
                 self.stream.take();
@@ -521,15 +709,11 @@ impl Drop for PendingResponse<'_> {
         }
     }
 }
-enum ResponseEvent {
-    Metadata(ResponseMetadata, Option<u64>, bool, bool),
-    Part(Part),
-}
 
 /// Pull input backed by the connection's HTTP reader, with no response frame
-/// queue. The boxed stream retains the decoder's borrowed state across reads.
-/// Dropping a pending read retains that state; cancelling an active read retires
-/// the exchange. Return/drop active handles before joining cancelled cleanup.
+/// queue: each read reads the transport into the caller's frame. Dropping a
+/// pending read loses nothing; cancelling an active read retires the
+/// exchange. Return/drop active handles before joining cancelled cleanup.
 pub struct StreamingResponseBody<'scope> {
     stream: Option<ResponseStream<'scope>>,
     cancellation: Cancellation,
@@ -553,20 +737,31 @@ impl ReadableBody for StreamingResponseBody<'_> {
     /// Abandon the rest of the response, which retires its connection unless
     /// the body had ended. Later reads report `error`, or the end without one.
     fn close(&mut self, error: Option<Error>) {
+        if let Some(body) = self.stream.as_mut().map(|stream| stream.pinned().body()) {
+            body.close(None);
+        }
         self.stream.take();
         self.empty = true;
         self.failure = error;
     }
-    /// The end of a body known to be empty or read to its end, which is all
-    /// it has ready without waiting.
+    /// Input the connection has already buffered, or the end of a body read
+    /// to its end.
     fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Error> {
         if let Some(failure) = &self.failure {
             return Err(failure.clone());
         }
         if self.empty {
             frame.end(None);
+            return Ok(true);
         }
-        Ok(self.empty)
+        if frame.is_full() {
+            return Ok(false);
+        }
+        let Some(body) = self.stream.as_mut().map(|stream| stream.pinned().body()) else {
+            return Err(Error::Closed);
+        };
+        let result = body.try_read(frame);
+        self.settle(result, frame)
     }
     async fn read(
         &mut self,
@@ -587,29 +782,29 @@ impl ReadableBody for StreamingResponseBody<'_> {
         if frame.is_full() {
             return Ok(());
         }
-        let event = checked(
-            async {
-                self.stream
-                    .as_mut()
-                    .ok_or(Error::Closed)?
-                    .next()
-                    .await
-                    .transpose()?
-                    .ok_or(Error::Closed)
-            },
-            cancellation,
-        )
-        .await;
-        match event {
-            Ok(ResponseEvent::Part(part)) => {
-                if part.end {
+        let Some(body) = self.stream.as_mut().map(|stream| stream.pinned().body()) else {
+            return Err(Error::Closed);
+        };
+        // Input already buffered needs no future; otherwise one box keeps the
+        // read's readiness wait, and with it the task's wakeup, until it
+        // returns.
+        let result = body.read(frame, cancellation).await;
+        self.settle(result, frame)
+    }
+}
+
+impl StreamingResponseBody<'_> {
+    // After a read: an ended body releases its input's storage, and a failed
+    // or cancelled one retires the exchange.
+    fn settle<T>(&mut self, result: Result<T, Error>, frame: &Frame<'_>) -> Result<T, Error> {
+        match result {
+            Ok(value) => {
+                if frame.is_end() {
                     self.empty = true;
                     self.stream.take();
                 }
-                part.give(frame);
-                Ok(())
+                Ok(value)
             }
-            Ok(ResponseEvent::Metadata(..)) => unreachable!("response metadata is delivered once"),
             Err(error) => {
                 self.cancellation.cancel();
                 self.stream.take();
@@ -804,84 +999,55 @@ where
                          lifetime: Cancellation| {
         let exchange = output.completion.clone();
         let local = exchange.cancellation.clone();
-        let writing_lifetime = lifetime.clone();
         let writing = writing_cache.take(|| {
             owned_sink(
-                output,
-                move |mut owner, (part, cancellation): (Part, Cancellation)| {
-                    let lifetime = writing_lifetime.clone();
-                    async move {
-                        let end = part.end;
-                        let mut frame = part.into_frame();
-                        checked(
-                            checked(
-                                async {
-                                    owner
-                                        .value
-                                        .as_mut()
-                                        .expect(
-                                            "request output drops its sink after the final frame",
-                                        )
-                                        .write(&mut frame, &owner.completion.cancellation)
-                                        .await
-                                        .map_err(Error::from)
-                                },
-                                &cancellation,
-                            ),
-                            &lifetime,
-                        )
-                        .await?;
-                        if end {
-                            owner.complete();
-                        }
-                        Ok(owner)
-                    }
+                Writer {
+                    output,
+                    // Given data is taken whole, without a copy.
+                    frame: Frame::new().with_threshold(0),
+                    lifetime: lifetime.clone(),
+                },
+                move |mut owner: Writer<'scope, W>, cancellation: Cancellation| async move {
+                    let Writer {
+                        output,
+                        frame,
+                        lifetime,
+                    } = &mut owner;
+                    send(output, lifetime, frame, &cancellation).await?;
+                    Ok(owner)
                 },
             )
         });
         let receive_cancel = local.clone();
-        let receiving = receiving_cache.take(|| {
-            async_stream::try_stream! {
+        let receiving = receiving_cache.take(|| Receiving::Head {
+            future: async move {
                 let mut observer = observer;
                 let mut interim = InterimResponses::new(Interim(observer.as_mut()));
                 // Socket reads and interim callbacks already observe receive_cancel.
                 // Keep only the separate caller-lifetime check around that operation.
-                let response = checked(
+                let (metadata, body) = checked(
                     async {
-                        input.value.as_mut().unwrap()
-                            .read_response(&metadata, &mut interim, &receive_cancel)
-                            .await.map_err(Error::from)
+                        input
+                            .value
+                            .as_mut()
+                            .unwrap()
+                            .read_response_detached(&metadata, &mut interim, &receive_cancel)
+                            .await
+                            .map_err(Error::from)
                     },
                     &lifetime,
-                ).await?;
-                let (metadata, mut body) = response.into_parts();
-                let length = body.length();
-                let trailers = body.may_have_trailers();
-                if body.is_empty() {
-                    drop(body);
-                    input.complete();
-                    yield ResponseEvent::Metadata(metadata, length, trailers, true);
-                } else {
-                    yield ResponseEvent::Metadata(metadata, length, trailers, false);
-                    let mut frame = Frame::new();
-                    loop {
-                        if frame.is_empty() && !frame.is_end() {
-                            checked(
-                                async { body.read(&mut frame, &receive_cancel).await.map_err(Error::from) },
-                                &lifetime,
-                            ).await?;
-                        }
-                        let part = Part::take(&mut frame);
-                        if part.end {
-                            drop(body);
-                            input.complete();
-                            yield ResponseEvent::Part(part);
-                            break;
-                        }
-                        yield ResponseEvent::Part(part);
-                    }
-                }
-            }
+                )
+                .await?;
+                Ok(HeadRead {
+                    metadata,
+                    body: ResponseInput {
+                        input,
+                        body,
+                        lifetime,
+                        cancellation: receive_cancel,
+                    },
+                })
+            },
         });
         let response = PendingResponse {
             stream: Some(Reused::new(receiving)),

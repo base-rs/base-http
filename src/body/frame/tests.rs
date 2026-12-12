@@ -435,3 +435,23 @@ fn a_frame_grows_by_doubling_and_keeps_what_it_grew_when_emptied() {
         assert_eq!(own_length(&frame), grown);
     }
 }
+
+#[test]
+fn segments_hold_the_own_buffers_data_then_the_given_segment() {
+    let mut frame = Frame::new().with_threshold(0);
+    assert_eq!(frame.segments(), [&b""[..], &b""[..]]);
+    frame.extend(b"head");
+    frame.give(b"body".to_vec());
+    assert_eq!(frame.segments(), [&b"head"[..], &b"body"[..]]);
+    frame.advance(6);
+    assert_eq!(frame.segments(), [&b""[..], &b"dy"[..]]);
+}
+
+#[test]
+#[should_panic(expected = "segments with a slot open")]
+fn segments_with_a_slot_open_panic() {
+    let mut frame = Frame::new();
+    frame.extend(b"head");
+    frame.slot(4);
+    let _ = frame.segments();
+}

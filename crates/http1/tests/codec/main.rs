@@ -144,12 +144,17 @@ impl SocketStreamWriter for Output {
         }
         Ok(n)
     }
+    // One transfer of the slices' bytes, as `writev` makes.
     async fn write_vectored(
         &mut self,
-        _: &[IoSlice<'_>],
-        _: &Cancellation,
+        slices: &[IoSlice<'_>],
+        cancellation: &Cancellation,
     ) -> OperationResult<usize> {
-        unsupported()
+        let bytes: Vec<u8> = slices
+            .iter()
+            .flat_map(|slice| slice.iter().copied())
+            .collect();
+        self.write(&bytes, cancellation).await
     }
     async fn submit(
         &mut self,
@@ -2307,12 +2312,17 @@ impl SocketStreamWriter for Scripted {
         self.writes -= 1;
         Ok(bytes.len())
     }
+    // One transfer of the slices' bytes, as `writev` makes.
     async fn write_vectored(
         &mut self,
-        _: &[IoSlice<'_>],
-        _: &Cancellation,
+        slices: &[IoSlice<'_>],
+        cancellation: &Cancellation,
     ) -> OperationResult<usize> {
-        unsupported()
+        let bytes: Vec<u8> = slices
+            .iter()
+            .flat_map(|slice| slice.iter().copied())
+            .collect();
+        self.write(&bytes, cancellation).await
     }
     async fn submit(
         &mut self,
@@ -2363,9 +2373,10 @@ impl ReadableBody for ReadyThenWaiting {
 
 #[test]
 fn a_read_that_waits_after_a_sent_chunk_closes_it_and_flushes_first() {
-    // The head and size line, then the given chunk, are sent; the chunk's
-    // closing CRLF, sent before waiting, fails, and then the flush.
-    for (writes, unflushable) in [(2, false), (usize::MAX, true)] {
+    // The head and size line are sent with the given chunk, in one vectored
+    // write; the chunk's closing CRLF, sent before waiting, fails, and then
+    // the flush.
+    for (writes, unflushable) in [(1, false), (usize::MAX, true)] {
         let mut output = ResponseWriter::new(Scripted {
             writes,
             unflushable,
@@ -2887,6 +2898,53 @@ fn ended(data: &[u8], trailers: Option<Fields>) -> Frame<'static> {
     let mut frame = Frame::from(data.to_vec());
     frame.end(trailers);
     frame
+}
+
+// A chunked request writer over `Output`, failing once `fail_after` bytes are
+// written, with the head sent, returning the head's length.
+fn chunked_request(
+    bytes: &Arc<Mutex<Vec<u8>>>,
+    fail_after: Option<usize>,
+) -> (RequestWriter<Output>, usize) {
+    let mut metadata = RequestMetadata::new(Method::POST);
+    metadata.authority = Some("example".into());
+    let mut output = RequestWriter::new(Output {
+        bytes: bytes.clone(),
+        step: usize::MAX,
+        events: None,
+        fail_after,
+        released_read: None,
+    });
+    block_on(output.begin_request(&metadata, &Cancellation::never())).unwrap();
+    let head = bytes.lock().unwrap().len();
+    (output, head)
+}
+
+// Data written with the end and trailers goes with the last chunk in one
+// transfer, and the trailers after it.
+#[test]
+fn imperative_request_data_ending_with_trailers() {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let (mut output, head) = chunked_request(&bytes, None);
+    let trailers = Fields::try_from_pairs([("x-tail", "done")]).unwrap();
+    block_on(output.write(&mut ended(b"ab", Some(trailers)), &Cancellation::never())).unwrap();
+    assert_eq!(
+        &bytes.lock().unwrap()[head..],
+        b"2\r\nab\r\n0\r\nx-tail: done\r\n\r\n"
+    );
+}
+
+// Trailers that cannot be sent, after the last chunk, fail the write.
+#[test]
+fn imperative_request_trailers_that_cannot_be_sent_fail() {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let head = chunked_request(&bytes, None).1;
+    bytes.lock().unwrap().clear();
+    // The transport refuses what follows the last chunk.
+    let (mut output, _) = chunked_request(&bytes, Some(head + b"2\r\nab\r\n0\r\n".len()));
+    let trailers = Fields::try_from_pairs([("x-tail", vec![b'v'; 64 * 1024])]).unwrap();
+    let result = block_on(output.write(&mut ended(b"ab", Some(trailers)), &Cancellation::never()));
+    assert!(matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe));
 }
 
 #[test]

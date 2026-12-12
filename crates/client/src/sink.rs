@@ -6,6 +6,9 @@
 //! Equivalent to sink::unfold at this boundary, with pinned replacement on
 //! every transition. Pin::set emitted copies of inactive future storage on
 //! Rust 1.87, including when a completed write restored its small codec owner.
+use crate::Error;
+use base_http::body::Frame;
+use base_scheduler::Cancellation;
 use futures_util::Sink;
 use pin_project_lite::pin_project;
 use std::{
@@ -40,6 +43,35 @@ where
     OwnedSink {
         make,
         state: State::Idle { owner },
+    }
+}
+
+/// A write from a caller's frame, boxed since the owner's type is hidden.
+pub(crate) type BoxedWrite<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+
+/// A sink's owner: the frame its writes send, filled while it is idle, and a
+/// write from a caller's frame, which keeps that frame for the write.
+pub(crate) trait Owner: Send {
+    fn frame(&mut self) -> &mut Frame<'static>;
+    fn write_from<'a>(
+        &'a mut self,
+        frame: &'a mut Frame<'_>,
+        cancellation: &'a Cancellation,
+    ) -> BoxedWrite<'a>;
+}
+
+/// A sink whose owner is reached while it is idle.
+pub(crate) trait IdleOwner {
+    /// The owner, which is reached only while no write is in progress.
+    fn idle_owner(self: Pin<&mut Self>) -> &mut dyn Owner;
+}
+
+impl<T: Owner, M, F> IdleOwner for OwnedSink<T, M, F> {
+    fn idle_owner(self: Pin<&mut Self>) -> &mut dyn Owner {
+        match self.project().state.project() {
+            StateProjection::Idle { owner } => owner,
+            _ => unreachable!("a sink's owner is reached while it is idle"),
+        }
     }
 }
 

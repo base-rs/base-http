@@ -97,11 +97,34 @@ impl Sink {
         WRITES.fetch_add(1, Ordering::Relaxed);
         n
     }
+
+    // Copy a prefix of the slices' bytes, as one `writev` would.
+    fn copy_vectored(&mut self, slices: &[std::io::IoSlice<'_>]) -> usize {
+        let mut n = 0;
+        for slice in slices {
+            let take = slice.len().min(self.scratch.len() - n);
+            self.scratch[n..n + take].copy_from_slice(&slice[..take]);
+            n += take;
+        }
+        black_box(&self.scratch);
+        self.written += n;
+        self.writes += 1;
+        WRITES.fetch_add(1, Ordering::Relaxed);
+        n
+    }
 }
 
 impl WritableStream for &mut Sink {
     async fn write(&mut self, bytes: &[u8], _: &Cancellation) -> OperationResult<usize> {
         Ok(self.copy(bytes))
+    }
+
+    async fn write_vectored(
+        &mut self,
+        slices: &[std::io::IoSlice<'_>],
+        _: &Cancellation,
+    ) -> OperationResult<usize> {
+        Ok(self.copy_vectored(slices))
     }
 
     async fn flush(&mut self, _: &Cancellation) -> OperationResult<()> {

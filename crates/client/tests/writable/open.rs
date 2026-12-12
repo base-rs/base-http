@@ -148,6 +148,8 @@ fn request_output_flushes_and_rejects_writes_after_its_final_frame() {
         let never = Cancellation::never();
         let mut request = client.open(Method::POST, "/upload", &never).await.unwrap();
         request.write_all(b"data", &never).await.unwrap();
+        // A frame with no data and no end writes nothing.
+        request.write(&mut Frame::new(), &never).await.unwrap();
         request.flush(&never).await.unwrap();
         let (mut writer, response) = request.split();
         flush_then_end(&mut writer, &never).await;
@@ -214,6 +216,7 @@ fn a_read_into_a_full_frame_takes_nothing_from_the_response() {
         full.filled(1);
         assert!(full.is_full());
         response.body.read(&mut full, &never).await.unwrap();
+        assert!(!response.body.try_read(&mut full).unwrap());
         assert_eq!(full.data(), b"x");
         assert!(!full.is_end());
         let mut received = Vec::new();
@@ -287,6 +290,8 @@ fn reads_after_a_failed_response_read_report_closed() {
         assert_eq!(received, b"part");
         assert_eq!(chain(&error), ["truncated HTTP/1 message"]);
         let error = response.body.read(&mut frame, &never).await.unwrap_err();
+        assert_eq!(chain(&error), ["HTTP client is closed"]);
+        let error = response.body.try_read(&mut frame).unwrap_err();
         assert_eq!(chain(&error), ["HTTP client is closed"]);
         client.begin_close();
     });

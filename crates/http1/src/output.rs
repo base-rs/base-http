@@ -7,10 +7,10 @@ use base_http::{
     InterimHandler, Response, ResponseMetadata, Status, Version,
     body::{Frame, ReadableBody},
 };
-use base_scheduler::Cancellation;
+use base_scheduler::{Cancellation, OperationResult};
 use std::{
     future::{Future, poll_fn},
-    io,
+    io::{self, IoSlice},
     pin::pin,
     task::Poll,
 };
@@ -65,19 +65,53 @@ fn chunk_line(length: usize, after: bool, line: &mut [u8; CHUNK_LINE]) -> &[u8] 
     &line[start..]
 }
 
-// Write some of `bytes`, at least one.
-async fn send_some<W: WritableStream>(
+// Write all of the slices' bytes, in order, in as few transfers as the
+// transport takes them.
+async fn send_vectored<W: WritableStream>(
     writer: &mut W,
-    bytes: &[u8],
+    mut slices: &mut [IoSlice<'_>],
     cancellation: &Cancellation,
-) -> Result<usize, Error> {
-    let n = writer.write(bytes, cancellation).await?;
+) -> Result<(), Error> {
+    IoSlice::advance_slices(&mut slices, 0);
+    while !slices.is_empty() {
+        let n = progressed(write_slices(writer, slices, cancellation).await)?;
+        IoSlice::advance_slices(&mut slices, n);
+    }
+    Ok(())
+}
+
+// Write a prefix of the slices' bytes: one vectored write when more than one
+// holds data, and otherwise a plain write, which costs a socket less.
+async fn write_slices<W: WritableStream>(
+    writer: &mut W,
+    slices: &[IoSlice<'_>],
+    cancellation: &Cancellation,
+) -> OperationResult<usize> {
+    let mut data = slices.iter().filter(|slice| !slice.is_empty());
+    match (data.next(), data.next()) {
+        (Some(only), None) => writer.write(only, cancellation).await,
+        _ => writer.write_vectored(slices, cancellation).await,
+    }
+}
+
+// A write's count, which must show progress.
+fn progressed(result: OperationResult<usize>) -> Result<usize, Error> {
+    let n = result?;
     if n == 0 {
         return Err(
             io::Error::new(io::ErrorKind::WriteZero, "HTTP output made no progress").into(),
         );
     }
     Ok(n)
+}
+
+// Write some of `bytes`, at least one.
+async fn send_some<W: WritableStream>(
+    writer: &mut W,
+    bytes: &[u8],
+    cancellation: &Cancellation,
+) -> Result<usize, Error> {
+    progressed(writer.write(bytes, cancellation).await)
 }
 
 async fn send_all<W: WritableStream>(
@@ -173,11 +207,14 @@ impl<W: WritableStream> ResponseWriter<W> {
     async fn send_pending(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         // The lane is already poisoned while sending. On error/cancellation the
         // retained prefix must never be retried by a subsequent message or close.
-        // Each segment in turn, the own buffer's, then any given, advancing
-        // past what each write accepts, so that it is never sent again.
+        // Both segments, the own buffer's, then any given, in one vectored
+        // write, advancing past what each write accepts, so that it is never
+        // sent again.
         while !self.frame.is_empty() {
-            let n = send_some(&mut self.writer, self.frame.data(), cancellation).await?;
-            self.frame.advance(n);
+            let [own, given] = self.frame.segments();
+            let slices = [IoSlice::new(own), IoSlice::new(given)];
+            let n = write_slices(&mut self.writer, &slices, cancellation).await;
+            self.frame.advance(progressed(n)?);
         }
         Ok(())
     }
@@ -641,9 +678,10 @@ impl BodyEncoder {
     }
 
     /// Write all of the frame's data, advancing it, and finish the body when
-    /// the frame is ended, with its trailers. The frame is the caller's, so
-    /// its data is copied into the batch, or sent from where it is when
-    /// large.
+    /// the frame is ended, with its trailers. The data is sent from where it
+    /// is, in one vectored write with anything batched before it, a chunk's
+    /// framing around it, and the body's end after it unless it has
+    /// trailers. A write that fails leaves the frame's data in it.
     pub(crate) async fn write<W: WritableStream>(
         &mut self,
         output: &mut ResponseWriter<W>,
@@ -651,30 +689,48 @@ impl BodyEncoder {
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
         let length = frame.len();
-        let chunked = matches!(self.framing, Framing::Chunked(_));
         if length != 0 {
             self.count(length)?;
-            let mut line = [0; CHUNK_LINE];
-            if chunked {
-                output
-                    .write_all(chunk_line(length, false, &mut line), cancellation)
-                    .await?;
-            }
-            while !frame.is_empty() {
-                let data = frame.data();
-                output.write_all(data, cancellation).await?;
-                let n = data.len();
-                frame.advance(n);
-            }
-            if chunked {
-                output.write_all(b"\r\n", cancellation).await?;
-            }
         }
-        if frame.is_end() {
+        let end = frame.is_end();
+        if end {
             self.finish(frame.take_trailers())?;
-            if self.end_requires_output() {
-                self.write_end(output, false, cancellation).await?;
-            }
+        }
+        let chunked = self.end_requires_output();
+        let mut line = [0; CHUNK_LINE];
+        let prefix = if chunked && length != 0 {
+            chunk_line(length, false, &mut line)
+        } else {
+            b""
+        };
+        // The chunk's closing line, then the last chunk and, without
+        // trailers, the final line.
+        let suffix: &[u8] = match (chunked, length != 0, end, self.trailers.is_some()) {
+            (false, ..) | (true, false, false, _) => b"",
+            (true, true, false, _) => b"\r\n",
+            (true, true, true, false) => b"\r\n0\r\n\r\n",
+            (true, true, true, true) => b"\r\n0\r\n",
+            (true, false, true, false) => b"0\r\n\r\n",
+            (true, false, true, true) => b"0\r\n",
+        };
+        let [batched, batched_given] = output.frame.segments();
+        let [own, given] = frame.segments();
+        let mut slices = [
+            IoSlice::new(batched),
+            IoSlice::new(batched_given),
+            IoSlice::new(prefix),
+            IoSlice::new(own),
+            IoSlice::new(given),
+            IoSlice::new(suffix),
+        ];
+        let sent = send_vectored(&mut output.writer, &mut slices, cancellation).await;
+        // What was batched is sent, or, after a failure, never sent again.
+        output.frame.advance(output.frame.len());
+        sent?;
+        frame.advance(length);
+        if chunked && end && self.trailers.is_some() {
+            // The trailers are batched, and sent by the flush that follows.
+            self.write_end(output, true, cancellation).await?;
         }
         Ok(())
     }
@@ -958,7 +1014,6 @@ mod tests {
     use crate::{Options, RequestReader};
     use base_endpoint::stream::ReadableStream;
     use base_http::{Fields, Protocol, body::BufferedBody};
-    use base_scheduler::OperationResult;
     use futures_lite::future::block_on;
 
     struct Bytes(&'static [u8]);
@@ -1187,6 +1242,16 @@ mod tests {
         let mut output = ResponseWriter::new(Refusing);
         let result = block_on(output.write_all(b"x", &cancelled));
         assert!(matches!(result, Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn a_last_chunk_that_cannot_be_sent_fails() {
+        let never = Cancellation::never();
+        let mut output = ResponseWriter::new(Refusing);
+        block_on(output.write_all(&vec![b'.'; OUTPUT_BATCH_LIMIT - 1], &never)).unwrap();
+        let mut encoder = BodyEncoder::new(Framing::Chunked(None), false);
+        let result = block_on(encoder.write_end(&mut output, false, &never));
+        assert!(is_broken_pipe(result));
     }
 
     #[test]

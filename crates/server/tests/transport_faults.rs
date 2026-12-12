@@ -170,12 +170,17 @@ impl<B: IoBuf> SocketStreamWriter for Writer<'_, B> {
         Ok(buffer.len())
     }
 
+    // One transfer of the slices' bytes, as `writev` makes.
     async fn write_vectored(
         &mut self,
-        _: &[IoSlice<'_>],
-        _: &Cancellation,
+        slices: &[IoSlice<'_>],
+        cancellation: &Cancellation,
     ) -> OperationResult<usize> {
-        unreachable!("HTTP/1 uses borrowed writes")
+        let bytes: Vec<u8> = slices
+            .iter()
+            .flat_map(|slice| slice.iter().copied())
+            .collect();
+        self.write(&bytes, cancellation).await
     }
 
     async fn submit(&mut self, _: B, _: &Cancellation) -> Result<(), (OperationError, B)> {
