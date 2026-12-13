@@ -115,8 +115,8 @@ impl<'a> DecodedField<'a> {
 #[derive(Clone, Debug)]
 pub struct Decoder {
     core: DecoderCore,
-    /// An incomplete representation at the end of the last fragment, and the fragment after it while it is decoded.
-    // SECURITY: this buffer and `DecoderCore::scratch` keep the capacity of the largest field decoded, for reuse, so a peer can make each connection retain it. That is bounded by `string_length_limit`: at most two strings of that many encoded bytes are kept here, and their Huffman decoding, at most eight fifths of that, in `scratch`, about 330 KiB together with the defaults, besides the fragment being appended; HTTP/2's header block limit keeps both below 64 KiB and 103 KiB.
+    /// The start of a representation incomplete at the end of the last fragment, completed from the next fragment with only the bytes it needs; the rest of that fragment is decoded in place.
+    // SECURITY: this buffer and `DecoderCore::scratch` keep the capacity of the largest field decoded, for reuse, so a peer can make each connection retain it. That is bounded by `string_length_limit`: this buffer never holds more than one representation, at most two strings of that many encoded bytes and their headers, and `scratch` their Huffman decoding, at most eight fifths of that, about 330 KiB together with the defaults; HTTP/2's header block limit keeps both below 64 KiB and 103 KiB.
     pending: Vec<u8>,
 }
 
@@ -202,22 +202,44 @@ impl Decoder {
         fragment: &[u8],
         mut on_field: impl FnMut(DecodedField<'_>),
     ) -> Result<(), DecodeError> {
-        let result = if self.pending.is_empty() {
-            self.core
-                .decode(fragment, &mut on_field)
-                .map(|consumed| self.pending.extend_from_slice(&fragment[consumed..]))
-        } else {
-            self.pending.extend_from_slice(fragment);
-            self.core
-                .decode(&self.pending, &mut on_field)
-                .map(|consumed| {
-                    self.pending.drain(..consumed);
-                })
-        };
+        let result = self.decode_fragment(fragment, &mut on_field);
         if result.is_err() {
             self.reset_block();
         }
         result
+    }
+
+    fn decode_fragment(
+        &mut self,
+        mut fragment: &[u8],
+        on_field: &mut impl FnMut(DecodedField<'_>),
+    ) -> Result<(), DecodeError> {
+        // Complete the pending representation with only the bytes it needs, so that a field split between fragments does not copy the rest of the next one.
+        while !self.pending.is_empty() {
+            let progress = self.core.decode(&self.pending, on_field)?;
+            if progress.consumed != 0 {
+                // The pending bytes never extend past their representation, so it used them all.
+                self.pending.clear();
+                break;
+            }
+            let take = (progress.needed - self.pending.len()).min(fragment.len());
+            if take == 0 {
+                return Ok(());
+            }
+            let (head, rest) = fragment.split_at(take);
+            self.pending.extend_from_slice(head);
+            fragment = rest;
+        }
+        let progress = self.core.decode(fragment, on_field)?;
+        self.pending
+            .extend_from_slice(&fragment[progress.consumed..]);
+        Ok(())
+    }
+
+    /// The bytes kept from an incomplete representation.
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> &Vec<u8> {
+        &self.pending
     }
 
     /// Ends the current header block, returning its section's size and any limit it exceeded.
@@ -251,10 +273,18 @@ impl Decoder {
     }
 }
 
+/// How far decoding the start of an input went.
+struct Progress {
+    /// The bytes used by the complete representations.
+    consumed: usize,
+    /// If the input ended within a representation, the least length, from that representation's start, that could complete it or show it to be invalid: never more than the representation's length. Otherwise zero.
+    needed: usize,
+}
+
 /// The result of decoding one representation.
 enum Step<'a> {
-    /// The input ended within the representation; nothing was changed.
-    Incomplete,
+    /// The input ended within the representation, which needs at least this many bytes; nothing was changed.
+    Incomplete(usize),
     /// The representation used this many bytes, producing a field to deliver, if any.
     Consumed(usize, Option<DecodedField<'a>>),
 }
@@ -282,16 +312,21 @@ struct StringLiteral {
 }
 
 impl DecoderCore {
-    /// Decodes the complete representations at the start of `input`, returning the bytes they used.
+    /// Decodes the complete representations at the start of `input`.
     fn decode(
         &mut self,
         input: &[u8],
         on_field: &mut impl FnMut(DecodedField<'_>),
-    ) -> Result<usize, DecodeError> {
+    ) -> Result<Progress, DecodeError> {
         let mut position = 0;
         while position < input.len() {
             match self.step(&input[position..])? {
-                Step::Incomplete => break,
+                Step::Incomplete(needed) => {
+                    return Ok(Progress {
+                        consumed: position,
+                        needed,
+                    });
+                }
                 Step::Consumed(length, field) => {
                     position += length;
                     if let Some(field) = field {
@@ -300,7 +335,10 @@ impl DecoderCore {
                 }
             }
         }
-        Ok(position)
+        Ok(Progress {
+            consumed: position,
+            needed: 0,
+        })
     }
 
     /// Decodes the representation at the start of the non-empty `input`, RFC 7541 §6.
@@ -325,7 +363,7 @@ impl DecoderCore {
     /// An indexed field, RFC 7541 §6.1.
     fn indexed<'a>(&'a mut self, input: &'a [u8]) -> Result<Step<'a>, DecodeError> {
         let Some((index, length)) = integer::decode(input, 7)? else {
-            return Ok(Step::Incomplete);
+            return Ok(Step::Incomplete(input.len() + 1));
         };
         self.begin_field()?;
         let (name, value, static_index) = match index {
@@ -356,7 +394,7 @@ impl DecoderCore {
     /// A dynamic table size update, RFC 7541 §6.3, which may only begin a block, §4.2.
     fn table_size_update<'a>(&'a mut self, input: &'a [u8]) -> Result<Step<'a>, DecodeError> {
         let Some((size, length)) = integer::decode(input, 5)? else {
-            return Ok(Step::Incomplete);
+            return Ok(Step::Incomplete(input.len() + 1));
         };
         if self.block.field_seen {
             return Err(DecodeError::MisplacedTableSizeUpdate);
@@ -382,21 +420,22 @@ impl DecoderCore {
         prefix_bits: u32,
     ) -> Result<Step<'a>, DecodeError> {
         let Some((name_index, mut length)) = integer::decode(input, prefix_bits)? else {
-            return Ok(Step::Incomplete);
+            return Ok(Step::Incomplete(input.len() + 1));
         };
         self.begin_field()?;
         let name = match name_index {
             0 => match self.locate_string(input, &mut length)? {
-                Some(literal) => Name::Literal(literal),
-                None => return Ok(Step::Incomplete),
+                Ok(literal) => Name::Literal(literal),
+                Err(needed) => return Ok(Step::Incomplete(needed)),
             },
             1..=STATIC_TABLE_LEN => {
                 Name::Source(Source::Static(STATIC_TABLE[name_index - 1].0.as_bytes()))
             }
             _ => Name::Source(Source::TableName(self.dynamic_index(name_index)?)),
         };
-        let Some(value_literal) = self.locate_string(input, &mut length)? else {
-            return Ok(Step::Incomplete);
+        let value_literal = match self.locate_string(input, &mut length)? {
+            Ok(literal) => literal,
+            Err(needed) => return Ok(Step::Incomplete(needed)),
         };
 
         // The representation is complete: only now is any state changed.
@@ -438,15 +477,15 @@ impl DecoderCore {
         ))
     }
 
-    /// Locates the string literal at `*position`, RFC 7541 §5.2, advancing past it, or returns `None` if the input ends first.
+    /// Locates the string literal at `*position`, RFC 7541 §5.2, advancing past it, or, if the input ends first, returns the least input length that could complete it.
     fn locate_string(
         &self,
         input: &[u8],
         position: &mut usize,
-    ) -> Result<Option<StringLiteral>, DecodeError> {
+    ) -> Result<Result<StringLiteral, usize>, DecodeError> {
         let rest = &input[*position..];
         let Some((length, header)) = integer::decode(rest, 7)? else {
-            return Ok(None);
+            return Ok(Err(input.len() + 1));
         };
         if length > self.string_length_limit {
             return Err(DecodeError::StringTooLong {
@@ -454,12 +493,12 @@ impl DecoderCore {
                 limit: self.string_length_limit,
             });
         }
-        if rest.len() - header < length {
-            return Ok(None);
-        }
         let start = *position + header;
+        if input.len() - start < length {
+            return Ok(Err(start + length));
+        }
         *position = start + length;
-        Ok(Some(StringLiteral {
+        Ok(Ok(StringLiteral {
             huffman: rest[0] & 0x80 != 0,
             bytes: start..start + length,
         }))
@@ -561,3 +600,6 @@ fn resolve_literal<'a>(scratch: &'a [u8], input: &'a [u8], source: &Source) -> &
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -144,6 +144,47 @@ fn decodes_fragments_split_anywhere() {
 }
 
 #[test]
+fn decodes_fragments_split_anywhere_into_three() {
+    let mut encoder = Encoder::default();
+    // A table size update, a string length with continuation bytes, Huffman and plain strings, and a dynamic name.
+    encoder.set_table_size_limit(1024);
+    let fields = [
+        field(":method", "GET"),
+        field("x-long", &"v".repeat(130)),
+        field("x-name", "huffman coded value"),
+        field("x-name", "plain\u{1}"),
+    ];
+    let block = encode(&mut encoder, &fields, Indexing::Incremental);
+    assert!(block.len() > 150);
+    let whole = {
+        let mut decoder = Decoder::default();
+        decoder.set_table_size_limit(1024);
+        let fields = decode(&mut decoder, &block).unwrap();
+        (fields, table(decoder.table().iter()))
+    };
+    assert_eq!(whole.0, fields);
+    for first in 0..=block.len() {
+        for second in first..=block.len() {
+            let mut decoder = Decoder::default();
+            decoder.set_table_size_limit(1024);
+            let mut decoded = Vec::new();
+            for fragment in [&block[..first], &block[first..second], &block[second..]] {
+                decoder
+                    .decode(fragment, |field| decoded.push(owned(field)))
+                    .unwrap();
+            }
+            let summary = decoder.finish().unwrap();
+            assert_eq!(
+                (decoded, table(decoder.table().iter())),
+                whole,
+                "split at {first} and {second}"
+            );
+            assert_eq!(summary.field_count(), fields.len());
+        }
+    }
+}
+
+#[test]
 fn an_incremental_field_may_name_the_entry_it_evicts() {
     // RFC 7541 §4.4. The table holds one entry of 32 + 6 + 6 = 44; the new entry needs 32 + 6 + 20 bytes.
     let mut decoder = decoder_with(DecoderOptions {
