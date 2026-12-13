@@ -22,7 +22,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Poll, Waker},
     time::Duration,
@@ -36,6 +36,8 @@ type Work<'h> = Pin<Box<dyn Future<Output = ()> + Send + 'h>>;
 struct Gate {
     released: AtomicBool,
     finished: AtomicBool,
+    /// Bytes deferred work has read from request bodies.
+    received: AtomicUsize,
     waker: Mutex<Option<Waker>>,
 }
 impl Gate {
@@ -48,6 +50,12 @@ impl Gate {
     /// cannot race what the test observes.
     fn wait_finished(&self) {
         while !self.finished.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// Wait until deferred work has read `length` bytes of request bodies.
+    fn wait_received(&self, length: usize) {
+        while self.received.load(Ordering::Acquire) < length {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -107,7 +115,7 @@ enum Outcome {
     Failed(String),
 }
 
-async fn read_all<B: ReadableBody>(body: &mut B) -> Outcome {
+async fn read_all<B: ReadableBody>(body: &mut B, received: &AtomicUsize) -> Outcome {
     let mut data = Vec::new();
     let mut frame = Frame::new();
     loop {
@@ -116,6 +124,7 @@ async fn read_all<B: ReadableBody>(body: &mut B) -> Outcome {
                 while !frame.is_empty() {
                     let chunk = frame.data();
                     data.extend_from_slice(chunk);
+                    received.fetch_add(chunk.len(), Ordering::Release);
                     frame.advance(chunk.len());
                 }
                 if frame.is_end() {
@@ -160,14 +169,15 @@ impl<'h> Handler<'h, ServerContext> for Defer<'_, 'h> {
         }
         let mut first = None;
         if self.mode == Mode::ReadFirst {
-            first = Some(read_all(&mut body).await);
+            first = Some(read_all(&mut body, &self.deferred.gate.received).await);
         }
         let reads = self.reads.clone();
+        let gate = self.deferred.gate.clone();
         self.deferred.push(Box::pin(async move {
             if let Some(first) = first {
                 reads.lock().unwrap().push(first);
             }
-            let read = read_all(&mut body).await;
+            let read = read_all(&mut body, &gate.received).await;
             reads.lock().unwrap().push(read);
         }));
         match self.mode {
@@ -329,9 +339,12 @@ fn cancellation_takes_input_back_from_a_held_body() {
             .unwrap();
         let status = response(&mut peer);
         // The body has not been read at all; shutdown must not wait for it.
+        // The deferred work reads only once the connection has finished, so
+        // after it has seen the cancellation: the connection task, not this
+        // thread, takes the input back.
         cancellation.cancel();
-        gate.release();
         gate.wait_finished();
+        gate.release();
         status
     });
     assert_eq!(status, 200);
@@ -346,8 +359,8 @@ fn cancellation_stops_a_held_body_read_in_progress() {
             .write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhello")
             .unwrap();
         let status = response(&mut peer);
-        // Deferred work is waiting for the rest of the body.
-        std::thread::sleep(Duration::from_millis(50));
+        // Deferred work has read what was sent and waits for the rest of the body.
+        gate.wait_received(5);
         cancellation.cancel();
         gate.wait_finished();
         status
