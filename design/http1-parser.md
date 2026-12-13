@@ -40,7 +40,7 @@ The details below match current behaviour:
 - **Field names.** One or more token characters immediately followed by `:`. Whitespace between the name and the colon is invalid (RFC 9112 §5.1).
 - **Line folding.** A field line starting with SP or HTAB is invalid. This rejects obsolete line folding (RFC 9112 §5.2) and whitespace before the first field name.
 - **Field values.** Leading and trailing SP and HTAB are removed. The remaining bytes must be HTAB, SP, VCHAR or obs-text (0x80–0xFF), which excludes NUL, other controls and DEL. An empty value is valid.
-- **Limits.** A head longer than `max_head_bytes` is `Limit("message head")`, and more than `max_fields` field lines is `Limit("field count")`. Both are checked during the scan, so oversized input is rejected without being parsed past the limit.
+- **Limits.** A head longer than `max_head_bytes` is `Limit("message head")`, and more than `max_fields` field lines (1,024 by default, counting every field) is `Limit("field count")`. Both are checked during the scan, so oversized input is rejected without being parsed past the limit.
 - **Request fields.** Host, Content-Length, Transfer-Encoding, Connection, Upgrade, TE, Keep-Alive and Proxy-Connection are classified during the scan, and the existing duplicate, framing, Connection-option, Host-requirement and Expect rules apply unchanged. Host must be a valid authority (RFC 9112 §3.2).
 
 ## Comparison with nginx
