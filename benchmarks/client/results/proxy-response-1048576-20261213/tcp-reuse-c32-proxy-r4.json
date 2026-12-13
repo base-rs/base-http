@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 3.506304,
+  "client_cpu_us_per_request": 387.26573889993375,
+  "client_involuntary_switches_per_request": 0.0008835873647006848,
+  "client_system_us_per_request": 205.44543848022974,
+  "client_user_us_per_request": 181.820300419704,
+  "client_voluntary_switches_per_request": 31.24850894632207,
+  "concurrency": 32,
+  "elapsed_seconds": 5.01666046,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 33079.295,
+    "mean": 17695.337408438285,
+    "p50": 17334.271,
+    "p90": 18481.151,
+    "p99": 27869.183
+  },
+  "requests": 9054,
+  "requests_per_second": 1804.786286054528,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1784,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/proxy-20261213/proxy-main/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:34553",
+    "--identity",
+    "/tmp/base-http-client-identity-2gq1wo7r",
+    "--concurrency",
+    "32",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--payload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/proxy-20261213/proxy-main/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-2gq1wo7r",
+    "--payload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 10838,
+    "system_seconds": 3.6818709999999997,
+    "user_seconds": 0.8683550000000001
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/proxy-20261213/proxy-main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:38403",
+    "--concurrency",
+    "32"
+  ],
+  "proxy_cpu_us_per_request": 419.8400073814356,
+  "server": {
+    "connections": 32,
+    "failures": 0,
+    "requests": 10838
+  },
+  "server_cpu_seconds_including_warmup": 1.7588240000000042
+}

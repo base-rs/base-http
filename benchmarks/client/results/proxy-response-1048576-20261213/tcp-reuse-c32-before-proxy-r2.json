@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 3.3690049999999996,
+  "client_cpu_us_per_request": 407.3766626360338,
+  "client_involuntary_switches_per_request": 0.0008464328899637243,
+  "client_system_us_per_request": 211.00435308343407,
+  "client_user_us_per_request": 196.37230955259975,
+  "client_voluntary_switches_per_request": 43.85695284159613,
+  "concurrency": 32,
+  "elapsed_seconds": 5.018248664,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 36995.071,
+    "mean": 19375.982634099164,
+    "p50": 19365.887,
+    "p90": 21872.639,
+    "p99": 31375.359
+  },
+  "requests": 8270,
+  "requests_per_second": 1647.985294018503,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1659,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/proxy-20261213/proxy-main/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:41851",
+    "--identity",
+    "/tmp/base-http-client-identity-2gq1wo7r",
+    "--concurrency",
+    "32",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--payload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/proxy-20261213/proxy-main/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-2gq1wo7r",
+    "--payload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 9929,
+    "system_seconds": 3.4697039999999997,
+    "user_seconds": 1.120201
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/proxy-20261213/proxy-before/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:38277",
+    "--concurrency",
+    "32"
+  ],
+  "proxy_cpu_us_per_request": 462.27263571356633,
+  "server": {
+    "connections": 32,
+    "failures": 0,
+    "requests": 9929
+  },
+  "server_cpu_seconds_including_warmup": 1.7611270000000019
+}

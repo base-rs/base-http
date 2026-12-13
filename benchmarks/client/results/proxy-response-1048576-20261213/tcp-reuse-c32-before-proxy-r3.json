@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 3.2869919999999997,
+  "client_cpu_us_per_request": 398.3267086766844,
+  "client_involuntary_switches_per_request": 0.0006059137178865729,
+  "client_system_us_per_request": 189.7163111972855,
+  "client_user_us_per_request": 208.61039747939893,
+  "client_voluntary_switches_per_request": 45.654023267086764,
+  "concurrency": 32,
+  "elapsed_seconds": 5.018598771,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 25575.423,
+    "mean": 19419.22621425108,
+    "p50": 19431.423,
+    "p90": 20152.319,
+    "p99": 21184.511
+  },
+  "requests": 8252,
+  "requests_per_second": 1644.2836689165563,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1720,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/proxy-20261213/proxy-main/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:52477",
+    "--identity",
+    "/tmp/base-http-client-identity-2gq1wo7r",
+    "--concurrency",
+    "32",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--payload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/proxy-20261213/proxy-main/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-2gq1wo7r",
+    "--payload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 9972,
+    "system_seconds": 3.526393,
+    "user_seconds": 0.956585
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/proxy-20261213/proxy-before/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:37771",
+    "--concurrency",
+    "32"
+  ],
+  "proxy_cpu_us_per_request": 449.5565583634176,
+  "server": {
+    "connections": 32,
+    "failures": 0,
+    "requests": 9972
+  },
+  "server_cpu_seconds_including_warmup": 1.5109239999999886
+}
