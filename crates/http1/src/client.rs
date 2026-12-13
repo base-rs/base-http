@@ -130,10 +130,30 @@ impl<W: WritableStream> RequestWriter<W> {
     pub async fn flush(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         let result = self.output.flush(cancellation).await;
         if result.is_err() {
+            // The flush may have sent part of the request, so the output is
+            // neither reusable nor complete.
             self.body = None;
-            self.output.completed(false);
+            self.output.failed();
         }
         result
+    }
+
+    /// Whether every request begun has been written whole, so that ending the
+    /// output now cannot cut one short.
+    pub fn is_complete(&self) -> bool {
+        self.output.is_complete()
+    }
+
+    /// End the output, telling the peer no more follows while the response
+    /// lane keeps working, as [`WritableStream::finish`] does. Output with a
+    /// request cut short, which ending it could make look complete, is refused
+    /// and left as it is; see [`is_complete`](Self::is_complete). No further
+    /// request can be written.
+    pub async fn finish(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
+        if !self.output.is_complete() {
+            return Err(Error::Invalid("request output is incomplete"));
+        }
+        self.output.finish(cancellation).await
     }
 
     pub async fn close(&mut self) -> io::Result<()> {

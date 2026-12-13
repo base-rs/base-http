@@ -1286,3 +1286,47 @@ fn unfinished_detached_response_bodies_abandon_their_exchange() {
         }
     });
 }
+
+// Ending request output requires every request begun to be whole, and a flush
+// that fails mid-body leaves the output incomplete, not finished.
+#[test]
+fn finishing_request_output_refuses_a_request_cut_short() {
+    block_on(async {
+        let never = Cancellation::never();
+        let (mut writer, output) = request_writer();
+        assert!(writer.is_complete());
+        writer
+            .begin_request(&request(Method::POST, b"").metadata, &never)
+            .await
+            .unwrap();
+        assert!(!writer.is_complete());
+        writer.write(&mut data(b"abc"), &never).await.unwrap();
+        assert!(is_invalid(
+            writer.finish(&never).await,
+            "request output is incomplete"
+        ));
+        output.fail_flushes(1);
+        assert!(is_io(writer.flush(&never).await, io::ErrorKind::BrokenPipe));
+        assert!(!writer.is_complete());
+        assert!(!writer.is_reusable());
+        assert!(is_invalid(
+            writer.finish(&never).await,
+            "request output is incomplete"
+        ));
+
+        // Whole requests can be finished; this transport cannot end its output
+        // alone, which finishing reports.
+        let (mut writer, _) = request_writer();
+        assert!(
+            writer
+                .write_request(&mut request(Method::GET, b""), &never)
+                .await
+                .unwrap()
+        );
+        assert!(writer.is_complete());
+        assert!(is_io(
+            writer.finish(&never).await,
+            io::ErrorKind::Unsupported
+        ));
+    });
+}

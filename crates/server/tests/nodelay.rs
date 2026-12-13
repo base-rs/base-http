@@ -162,7 +162,7 @@ fn served_nodelay(options: Options) -> Vec<bool> {
     // The connection closes at once, rather than lingering for its client,
     // so that it closes before the listener.
     let options = Options {
-        linger_time: std::time::Duration::ZERO,
+        close_time: std::time::Duration::ZERO,
         ..options
     };
     let scheduler = scheduler();
