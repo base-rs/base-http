@@ -185,6 +185,40 @@ fn decodes_fragments_split_anywhere_into_three() {
 }
 
 #[test]
+fn the_default_limits_admit_a_cookie_split_into_crumbs() {
+    // RFC 9113 §8.2.3 lets a cookie be sent as one field per crumb.
+    let mut block = vec![0x82];
+    for crumb in 0..500 {
+        block.extend([0x0f, 0x11]); // Not indexed, static name 32, `cookie`.
+        let value = format!("c{crumb}=v");
+        block.push(value.len() as u8);
+        block.extend(value.as_bytes());
+    }
+    let mut decoder = Decoder::default();
+    let (fields, summary) = decode_detailed(&mut decoder, &block).unwrap();
+    assert_eq!(fields.len(), 501);
+    assert_eq!(summary.limit_exceeded(), None);
+}
+
+#[test]
+fn the_default_section_size_limit_admits_at_most_the_default_field_count() {
+    // The smallest field, an empty name and value, costs 32 bytes.
+    let empty = [0x00, 0x00, 0x00];
+    let options = DecoderOptions::default();
+    assert_eq!(options.section_size_limit / 32, options.field_count_limit);
+    let mut decoder = Decoder::default();
+    let summary = decoder
+        .decode_block(&empty.repeat(options.field_count_limit), |_| {})
+        .unwrap();
+    assert_eq!(summary.limit_exceeded(), None);
+    let summary = decoder
+        .decode_block(&empty.repeat(options.field_count_limit + 1), |_| {})
+        .unwrap();
+    assert_eq!(summary.limit_exceeded(), Some(SectionLimit::FieldCount));
+    assert_eq!(summary.size(), options.section_size_limit + 32);
+}
+
+#[test]
 fn an_incremental_field_may_name_the_entry_it_evicts() {
     // RFC 7541 §4.4. The table holds one entry of 32 + 6 + 6 = 44; the new entry needs 32 + 6 + 20 bytes.
     let mut decoder = decoder_with(DecoderOptions {

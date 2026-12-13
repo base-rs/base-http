@@ -54,7 +54,7 @@ Inspect the public interface for upstream types and for allocation-owning field 
 
 ### Requirement
 
-Every limit is finite by default. `DecoderOptions` has `table_size_limit` (4,096), `initial_table_size` (4,096), `section_size_limit` (32 KiB, in RFC 9113 §6.5.2's measure), `field_count_limit` (100) and `string_length_limit` (64 KiB of encoded bytes, matching HTTP/2's default header block limit).
+Every limit is finite by default. `DecoderOptions` has `table_size_limit` (4,096), `initial_table_size` (4,096), `section_size_limit` (32 KiB, in RFC 9113 §6.5.2's measure), `field_count_limit` (1,024) and `string_length_limit` (64 KiB of encoded bytes, matching HTTP/2's default header block limit).
 
 - An integer uses at most five continuation bytes and has a value of at most 2³²−1. Index, string length and table size are then checked against the table and the options. A string's length is checked as soon as it is read, before its bytes arrive.
 - A section over `section_size_limit` or `field_count_limit` is decoded to its end, updating the dynamic table, without delivering the field that exceeded the limit or any later one, and `SectionSummary::limit_exceeded` names the first limit exceeded. This is not an error.
@@ -63,6 +63,8 @@ Every limit is finite by default. `DecoderOptions` has `table_size_limit` (4,096
 ### Rationale
 
 These are the [header block requirements](http2.md#header-blocks-and-field-validation) of HTTP/2, with its [default limits](http2.md#default-limits). Five continuation bytes bound an integer's work and admit every 32-bit value, the largest any `SETTINGS` value can be, with room for a non-minimal encoding. Bounding a string's encoded length bounds both the bytes the decoder keeps for a split representation and the Huffman output, at most eight fifths of the input. With the defaults a string cannot exceed its limit without its block exceeding HTTP/2's header block limit, so the section limits, answered with 431, bound ordinary oversized fields.
+
+Each field costs at least 32 bytes of the section size, so the default `section_size_limit` already admits at most 1,024 fields and limits real requests first. The field count limit stays a separate, configurable bound on the work per field, which matters when the size limit is raised. A default of 1,024 rather than HTTP/1's 100 admits requests whose cookie is split into one field per crumb, as RFC 9113 §8.2.3 allows for compression, without HPACK knowing what a cookie is.
 
 ### Scope
 

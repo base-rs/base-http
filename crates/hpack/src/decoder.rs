@@ -24,7 +24,7 @@ pub struct DecoderOptions {
     pub initial_table_size: usize,
     /// The largest field section, in RFC 9113 §6.5.2's measure: each field's name and value lengths plus 32. HTTP/2's `SETTINGS_MAX_HEADER_LIST_SIZE`.
     pub section_size_limit: usize,
-    /// The most fields in a section.
+    /// The most fields in a section. It bounds the work per field separately from [`section_size_limit`](Self::section_size_limit), which already admits at most one field per 32 bytes, 1,024 with the defaults, and limits ordinary sections first. The default of 1,024 admits a request whose cookie is split into one field per crumb, as RFC 9113 §8.2.3 allows.
     pub field_count_limit: usize,
     /// The longest string literal, in encoded bytes. A Huffman coded string decodes to at most eight fifths of this. The default equals HTTP/2's default header block limit, so that the block limit, not this, bounds ordinary strings.
     pub string_length_limit: usize,
@@ -36,7 +36,7 @@ impl Default for DecoderOptions {
             table_size_limit: DEFAULT_TABLE_SIZE,
             initial_table_size: DEFAULT_TABLE_SIZE,
             section_size_limit: 32 * 1024,
-            field_count_limit: 100,
+            field_count_limit: 1024,
             string_length_limit: 64 * 1024,
         }
     }
