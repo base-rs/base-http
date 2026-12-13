@@ -48,7 +48,7 @@ The public interface of `base-http-hpack`.
 
 ### Validation
 
-Inspect the public interface for upstream types and for allocation-owning field types. `tests/decoder.rs` decodes blocks split once at every position, a field split at every pair of positions into three fragments, and blocks one byte at a time, and the decoder's unit tests check that a large fragment after a split field leaves only that field's bytes kept, and `tests/round_trip.rs` decodes random blocks in random fragments and arbitrary input whole and in fragments, requiring identical fields, outcomes and tables. Tests check the static index and indexing reported for each representation, and that never-indexed fields stay never-indexed through the encoder.
+Inspect the public interface for upstream types and for allocation-owning field types. `tests/decoder.rs` decodes blocks split once at every position, a block split at every pair of positions into three fragments, and blocks one byte at a time, and `tests/round_trip.rs` decodes random blocks in random fragments and arbitrary input whole and in fragments, requiring identical fields, outcomes and tables. Tests check the static index and indexing reported for each representation, and that never-indexed fields stay never-indexed through the encoder. Those tests check results, which copying the whole next fragment would also produce; what shows that only a split field's bytes are copied are the decoder's unit tests, which require a 16 KiB fragment after a split field to leave only the next field's start kept, and a 128 KiB field fed in 16 KiB fragments, and a Huffman coded field, to leave their buffers' capacity within the representation and its decoding bound.
 
 ## Bounds and errors
 
@@ -141,7 +141,7 @@ Screening figures from 2026-11-24 on an AMD Ryzen 9 9950X3D workstation, not a d
 | Static table only, shorter Huffman | 26.6 (26.2–27.8) | 62.3 (62.1–62.7) |
 | Static table only, no Huffman | 10.1 (10.1–10.5) | 13.1 (13.0–13.4) |
 
-With both tables, the dynamic table, its linear search and its insertions, accounts for about 42 ns of the encoder's 52 ns per field without Huffman coding; [an open question](#encoder-dynamic-table-lookup) addresses the search. These figures were taken with a temporary harness that is not part of the repository; an isolated benchmark package would make them reproducible. In 21 runs each, decoding a maximum-size block of 64 KiB took 334 µs (329–360 µs) for 65,536 one-byte indexed fields, most of them past the field count limit, 186 µs for one 62 KiB Huffman string, and 94 µs for 64 KiB of distinct incremental literals that churn the table.
+With both tables, the dynamic table, its linear search and its insertions, accounts for about 42 ns of the encoder's 52 ns per field without Huffman coding; [an open question](#encoder-dynamic-table-lookup) addresses the search. These figures were taken with a temporary harness that is not part of the repository; an isolated benchmark package would make them reproducible. In 21 runs each, decoding a maximum-size block of 64 KiB took 334 µs (329–360 µs) for 65,536 one-byte indexed fields, most of them past the field count limit, then 100 (with the 1,024 default at most 1,024 of them, under 2%, are delivered, so the figure should change little, but it was not measured again), 186 µs for one 62 KiB Huffman string, and 94 µs for 64 KiB of distinct incremental literals that churn the table.
 
 ## Open questions
 

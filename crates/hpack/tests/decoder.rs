@@ -150,12 +150,13 @@ fn decodes_fragments_split_anywhere_into_three() {
     encoder.set_table_size_limit(1024);
     let fields = [
         field(":method", "GET"),
-        field("x-long", &"v".repeat(130)),
+        field("x-long", &"v".repeat(150)),
         field("x-name", "huffman coded value"),
         field("x-name", "plain\u{1}"),
     ];
     let block = encode(&mut encoder, &fields, Indexing::Incremental);
-    assert!(block.len() > 150);
+    // `v` has a seven bit code, so the value is 132 Huffman coded bytes, whose length takes a continuation byte: 127 in the prefix and 5 more.
+    assert!(block.windows(2).any(|pair| pair == [0xff, 0x05]));
     let whole = {
         let mut decoder = Decoder::default();
         decoder.set_table_size_limit(1024);

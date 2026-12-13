@@ -310,8 +310,8 @@ pub(crate) fn encode(bytes: &[u8], output: &mut Vec<u8>) {
 ///
 /// Fails with [`DecodeError::HuffmanEndOfString`] if the input codes the end-of-string symbol, and with [`DecodeError::HuffmanPadding`] if its final bits are not a prefix of at most seven bits of that symbol's code, as RFC 7541 §5.2 requires.
 pub(crate) fn decode(input: &[u8], output: &mut Vec<u8>) -> Result<(), DecodeError> {
-    // The shortest code has five bits, so the output is at most eight fifths of the input.
-    output.reserve(input.len() / 5 * 8 + 8);
+    // The shortest code has five bits, so the output is at most eight fifths of the input. The reservation is exact, so that a reused buffer's capacity stays within that bound rather than doubling past it.
+    output.reserve_exact(input.len() / 5 * 8 + 8);
     let mut state = 0;
     for &byte in input {
         for nibble in [byte >> 4, byte & 0x0f] {

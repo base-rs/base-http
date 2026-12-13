@@ -116,7 +116,7 @@ impl<'a> DecodedField<'a> {
 pub struct Decoder {
     core: DecoderCore,
     /// The start of a representation incomplete at the end of the last fragment, completed from the next fragment with only the bytes it needs; the rest of that fragment is decoded in place.
-    // SECURITY: this buffer and `DecoderCore::scratch` keep the capacity of the largest field decoded, for reuse, so a peer can make each connection retain it. That is bounded by `string_length_limit`: this buffer never holds more than one representation, at most two strings of that many encoded bytes and their headers, and `scratch` their Huffman decoding, at most eight fifths of that, about 330 KiB together with the defaults; HTTP/2's header block limit keeps both below 64 KiB and 103 KiB.
+    // SECURITY: this buffer and `DecoderCore::scratch` keep the capacity of the largest field decoded, for reuse, so a peer can make each connection retain it. That is bounded by `string_length_limit`: this buffer never holds more than one representation, at most two strings of that many encoded bytes and their headers, and `scratch` their Huffman decoding, at most eight fifths of that plus 16 bytes, or one decoded value and a dynamic table name, about 330 KiB together with the defaults; HTTP/2's header block limit keeps both below 64 KiB and 103 KiB. Both buffers grow only by exact reservations of what the representation needs, never by doubling, so their capacity, not only their length, stays within these bounds.
     pending: Vec<u8>,
 }
 
@@ -227,12 +227,14 @@ impl Decoder {
                 return Ok(());
             }
             let (head, rest) = fragment.split_at(take);
+            self.pending.reserve_exact(take);
             self.pending.extend_from_slice(head);
             fragment = rest;
         }
         let progress = self.core.decode(fragment, on_field)?;
-        self.pending
-            .extend_from_slice(&fragment[progress.consumed..]);
+        let tail = &fragment[progress.consumed..];
+        self.pending.reserve_exact(tail.len());
+        self.pending.extend_from_slice(tail);
         Ok(())
     }
 
@@ -240,6 +242,12 @@ impl Decoder {
     #[cfg(test)]
     pub(crate) fn pending(&self) -> &Vec<u8> {
         &self.pending
+    }
+
+    /// The buffer for Huffman decoding and copied names.
+    #[cfg(test)]
+    pub(crate) fn scratch(&self) -> &Vec<u8> {
+        &self.core.scratch
     }
 
     /// Ends the current header block, returning its section's size and any limit it exceeded.
@@ -458,7 +466,9 @@ impl DecoderCore {
             {
                 // Inserting will empty the table, removing the entry that holds the name.
                 let start = self.scratch.len();
-                self.scratch.extend_from_slice(self.table.entry(index).0);
+                let entry_name = self.table.entry(index).0;
+                self.scratch.reserve_exact(entry_name.len());
+                self.scratch.extend_from_slice(entry_name);
                 name = Source::Scratch(start..self.scratch.len());
             }
             let value_bytes = resolve_literal(&self.scratch, input, &value);
