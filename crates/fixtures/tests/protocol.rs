@@ -282,29 +282,31 @@ fn a_sequential_duplex_stream_stalls() {
                 .await;
                 body::payload(&mut response.unwrap().body).await;
             };
-            // Sample the upload twice once its buffers have had time to fill: a stalled upload makes no progress between the samples, whatever the host's buffer sizes.
-            let samples = or(
+            // Sample the upload until it makes no progress between two samples, however long a loaded host takes to fill the buffers, whatever their sizes. An upload that never stalls ends, or runs into the test's deadline.
+            let stalled = or(
                 async {
                     sequential.await;
                     None
                 },
                 async {
                     let never = Cancellation::never();
-                    let pause = || {
-                        context
+                    let mut last = written.get();
+                    loop {
+                        let _ = context
                             .scheduler()
                             .sleep(Duration::from_millis(250), &never)
-                    };
-                    let _ = pause().await;
-                    let first = written.get();
-                    let _ = pause().await;
-                    Some((first, written.get()))
+                            .await;
+                        if written.get() == last {
+                            return Some(last);
+                        }
+                        last = written.get();
+                    }
                 },
             )
             .await;
             assert!(
-                matches!(samples, Some((first, second)) if first == second),
-                "the upload did not stall: {samples:?} bytes written"
+                stalled.is_some_and(|written| written < SEQUENTIAL_BODY),
+                "the upload did not stall: {stalled:?} bytes written"
             );
         });
 }
