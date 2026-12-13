@@ -5,20 +5,27 @@
 use base_endpoint::tls::{TlsAcceptor, rustls::RustlsAcceptor};
 use base_http::{
     Request, Response, Status,
-    body::{BufferedBody, ReadableBody},
+    body::{BufferedBody, Frame, ReadableBody},
 };
 use base_http_protocol::{HttpProtocols, NegotiationError};
 use base_http_server::{Error, Handler, Options, ServerContext};
-use base_scheduler::{Cancellation, SocketAccept, SocketClose};
+use base_scheduler::{
+    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, Clock, IoBuf, IoBufSequence,
+    OperationError, OperationResult, SocketAccept, SocketAddress, SocketClose, SocketLocalAddress,
+    SocketOperation, SocketPeerAddress, SocketSendFlags, SocketStreamReader, SocketStreamReading,
+    SocketStreamWriter, SocketStreamWriting,
+};
+use base_scheduler_native::{NativeScheduler, NativeSocket};
 use futures_lite::future::block_on;
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use std::{
-    io::{self, BufReader, Read, Write},
+    future::Future,
+    io::{self, BufReader, IoSlice, Read, Write},
     net::TcpStream,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -78,13 +85,19 @@ fn handshake(address: std::net::SocketAddr, alpn: Vec<Vec<u8>>) -> Peer {
     peer
 }
 
-// Accept one TLS connection and serve it directly, with the server configured by the caller.
-fn tls_connection<T: Send + 'static>(
+// Accept one TLS connection and serve it directly with `handler`, with the
+// server configured by the caller, returning the connection's result, how long
+// serving took, and the peer's result.
+fn tls_connection<H, T: Send + 'static>(
+    handler: &H,
     config: Arc<ServerConfig>,
     options: Options,
     client_alpn: Vec<Vec<u8>>,
     peer: impl FnOnce(Peer) -> T + Send + 'static,
-) -> (Result<u64, Error>, T) {
+) -> (Result<u64, Error>, Duration, T)
+where
+    H: for<'h> Handler<'h, ServerContext>,
+{
     let scheduler = scheduler();
     let result = block_on(async {
         let (listener, address) = listener(&scheduler).await;
@@ -99,15 +112,17 @@ fn tls_connection<T: Send + 'static>(
             .accept(&scheduler, socket, &cancellation)
             .await
             .unwrap();
+        let started = Instant::now();
         let served = base_http_server::serve_tls_connection(
             &scheduler,
             connection,
-            &Hello,
+            handler,
             &options,
             &cancellation,
         )
         .await;
-        (served, peer.join().unwrap())
+        let elapsed = started.elapsed();
+        (served, elapsed, peer.join().unwrap())
     });
     block_on(scheduler.shutdown());
     result
@@ -161,7 +176,8 @@ fn negotiated_http1_serves_https_requests_on_an_accepted_connection() {
         protocols: protocols.clone(),
         ..Default::default()
     };
-    let (served, (negotiated, response)) = tls_connection(
+    let (served, _, (negotiated, response)) = tls_connection(
+        &Hello,
         server_config(protocols.alpn_protocols()),
         options,
         protocols.alpn_protocols(),
@@ -197,7 +213,8 @@ fn missing_alpn_is_rejected_when_negotiation_is_required() {
         protocols: protocols.clone(),
         ..Default::default()
     };
-    let (served, ()) = tls_connection(
+    let (served, _, ()) = tls_connection(
+        &Hello,
         server_config(protocols.alpn_protocols()),
         options,
         Vec::new(),
@@ -216,7 +233,8 @@ fn missing_alpn_is_rejected_when_negotiation_is_required() {
 
 #[test]
 fn unsupported_negotiated_protocol_is_never_served_as_http1() {
-    let (served, ()) = tls_connection(
+    let (served, _, ()) = tls_connection(
+        &Hello,
         server_config(vec![b"h2".to_vec()]),
         Options::default(),
         vec![b"h2".to_vec()],
@@ -242,7 +260,8 @@ fn invalid_http1_options_reject_a_negotiated_connection() {
         },
         ..Default::default()
     };
-    let (served, ()) = tls_connection(
+    let (served, _, ()) = tls_connection(
+        &Hello,
         server_config(HttpProtocols::default().alpn_protocols()),
         options,
         HttpProtocols::default().alpn_protocols(),
@@ -426,4 +445,384 @@ fn a_request_already_sent_over_tls_when_the_stop_arrives_is_served() {
         peer.join().unwrap();
     });
     block_on(scheduler.shutdown());
+}
+
+const LARGE: usize = 8 * 1024 * 1024;
+
+// How long a stalled write waits before it proceeds after all, so that a close
+// that is not bounded fails its assertions rather than hangs the test.
+const FAILSAFE: Duration = Duration::from_secs(5);
+
+// When the server's socket stopped accepting output, as a client that has
+// stopped reading makes it; `None` until then.
+type Stall = Arc<Mutex<Option<Instant>>>;
+
+// The native scheduler, but for socket writes started after `stall` is set,
+// which wait as they would for a client that does not read, until cancelled or
+// the failsafe passes.
+struct Stalling<'a> {
+    inner: &'a NativeScheduler,
+    stall: Stall,
+}
+
+struct StallingWriter<'a, W> {
+    inner: W,
+    clock: &'a NativeScheduler,
+    stall: Stall,
+}
+
+// Wait as a stalled socket does, once `stall` is set.
+async fn stalled(
+    stall: &Stall,
+    clock: &NativeScheduler,
+    cancellation: &Cancellation,
+) -> OperationResult<()> {
+    if stall.lock().unwrap().is_some() {
+        clock.sleep(FAILSAFE, cancellation).await?;
+    }
+    Ok(())
+}
+
+impl<W: SocketStreamWriter> SocketStreamWriter for StallingWriter<'_, W> {
+    type Buffer = W::Buffer;
+    async fn write(
+        &mut self,
+        buffer: &[u8],
+        cancellation: &Cancellation,
+    ) -> OperationResult<usize> {
+        stalled(&self.stall, self.clock, cancellation).await?;
+        self.inner.write(buffer, cancellation).await
+    }
+    async fn write_vectored(
+        &mut self,
+        buffers: &[IoSlice<'_>],
+        cancellation: &Cancellation,
+    ) -> OperationResult<usize> {
+        stalled(&self.stall, self.clock, cancellation).await?;
+        self.inner.write_vectored(buffers, cancellation).await
+    }
+    async fn submit(
+        &mut self,
+        buffer: Self::Buffer,
+        cancellation: &Cancellation,
+    ) -> Result<(), (OperationError, Self::Buffer)> {
+        if let Err(error) = stalled(&self.stall, self.clock, cancellation).await {
+            return Err((error, buffer));
+        }
+        self.inner.submit(buffer, cancellation).await
+    }
+    async fn flush(&mut self, cancellation: &Cancellation) -> OperationResult<()> {
+        stalled(&self.stall, self.clock, cancellation).await?;
+        self.inner.flush(cancellation).await
+    }
+    async fn shutdown_write(&mut self, cancellation: &Cancellation) -> OperationResult<()> {
+        stalled(&self.stall, self.clock, cancellation).await?;
+        self.inner.shutdown_write(cancellation).await
+    }
+    async fn write_vectored_with_flags(
+        &mut self,
+        buffers: &[IoSlice<'_>],
+        flags: SocketSendFlags,
+        cancellation: &Cancellation,
+    ) -> OperationResult<usize> {
+        stalled(&self.stall, self.clock, cancellation).await?;
+        self.inner
+            .write_vectored_with_flags(buffers, flags, cancellation)
+            .await
+    }
+    async fn write_owned_vectored<Buffers: IoBufSequence>(
+        &mut self,
+        buffers: Buffers,
+        flags: SocketSendFlags,
+        cancellation: &Cancellation,
+    ) -> (OperationResult<usize>, Buffers) {
+        if let Err(error) = stalled(&self.stall, self.clock, cancellation).await {
+            return (Err(error), buffers);
+        }
+        self.inner
+            .write_owned_vectored(buffers, flags, cancellation)
+            .await
+    }
+    fn close(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        self.inner.close()
+    }
+}
+
+impl SocketOperation for Stalling<'_> {
+    type Socket = NativeSocket;
+}
+impl BufferPooling for Stalling<'_> {
+    type Pool = <NativeScheduler as BufferPooling>::Pool;
+    fn buffer_pool(&self, options: BufferPoolOptions) -> io::Result<Self::Pool> {
+        self.inner.buffer_pool(options)
+    }
+}
+impl Clock for Stalling<'_> {
+    fn now(&self) -> Instant {
+        self.inner.now()
+    }
+    fn sleep_until(
+        &self,
+        deadline: Instant,
+        cancellation: &Cancellation,
+    ) -> impl Future<Output = OperationResult<()>> + Send {
+        self.inner.sleep_until(deadline, cancellation)
+    }
+}
+impl SocketPeerAddress for Stalling<'_> {
+    fn socket_peer_address(&self, socket: &NativeSocket) -> io::Result<SocketAddress> {
+        self.inner.socket_peer_address(socket)
+    }
+}
+impl SocketLocalAddress for Stalling<'_> {
+    fn socket_local_address(&self, socket: &NativeSocket) -> io::Result<SocketAddress> {
+        self.inner.socket_local_address(socket)
+    }
+}
+impl SocketClose for Stalling<'_> {
+    fn socket_close(&self, socket: NativeSocket) -> impl Future<Output = io::Result<()>> + Send {
+        self.inner.socket_close(socket)
+    }
+    fn socket_close_submit(
+        &self,
+        socket: NativeSocket,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        self.inner.socket_close_submit(socket)
+    }
+}
+impl<'a> SocketStreamReading for Stalling<'a> {
+    fn socket_stream_reader<'scheduler>(
+        &'scheduler self,
+        socket: &NativeSocket,
+    ) -> io::Result<
+        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
+        + 'scheduler
+        + use<'scheduler, 'a>,
+    > {
+        self.inner.socket_stream_reader(socket)
+    }
+    fn socket_stream_reader_with_pool<'scheduler>(
+        &'scheduler self,
+        socket: &NativeSocket,
+        pool: Self::Pool,
+    ) -> io::Result<
+        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
+        + 'scheduler
+        + use<'scheduler, 'a>,
+    > {
+        self.inner.socket_stream_reader_with_pool(socket, pool)
+    }
+}
+impl<'a> SocketStreamWriting for Stalling<'a> {
+    fn socket_stream_writer<'scheduler>(
+        &'scheduler self,
+        socket: &NativeSocket,
+    ) -> io::Result<
+        impl SocketStreamWriter<Buffer = <Self::Pool as BufferPool>::Buffer>
+        + 'scheduler
+        + use<'scheduler, 'a>,
+    > {
+        Ok(StallingWriter {
+            inner: self.inner.socket_stream_writer(socket)?,
+            clock: self.inner,
+            stall: self.stall.clone(),
+        })
+    }
+    fn socket_stream_writer_with_buffer<'scheduler, B: IoBuf>(
+        &'scheduler self,
+        socket: &NativeSocket,
+    ) -> io::Result<impl SocketStreamWriter<Buffer = B> + 'scheduler + use<'scheduler, 'a, B>> {
+        Ok(StallingWriter {
+            inner: self.inner.socket_stream_writer_with_buffer::<B>(socket)?,
+            clock: self.inner,
+            stall: self.stall.clone(),
+        })
+    }
+}
+
+// An 8 MiB response body which, once the server has handed all of it to the
+// socket, stalls the socket, as a client does that reads the response and then
+// stops reading, so that only the close is left to wait.
+struct ThenStall {
+    sent: bool,
+    stall: Stall,
+}
+
+impl ReadableBody for ThenStall {
+    type Error = io::Error;
+    fn length(&self) -> Option<u64> {
+        Some(LARGE as u64)
+    }
+    fn may_have_trailers(&self) -> bool {
+        false
+    }
+    fn close(&mut self, _: Option<io::Error>) {}
+    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), io::Error> {
+        if !std::mem::replace(&mut self.sent, true) {
+            frame.extend(&vec![0x5a; LARGE]);
+        } else {
+            // Waiting once makes the writer flush the response to the socket
+            // before the end is read.
+            futures_lite::future::yield_now().await;
+            *self.stall.lock().unwrap() = Some(Instant::now());
+            frame.end(None);
+        }
+        Ok(())
+    }
+}
+
+// Answers with `ThenStall`, or with an unstalled 8 MiB body when `stall` is
+// `None`.
+struct Large {
+    stall: Option<Stall>,
+}
+
+impl<'h> Handler<'h, ServerContext> for Large {
+    type Error = io::Error;
+    type Body<B: ReadableBody + 'h> = ThenStall;
+    async fn call<B: ReadableBody + 'h>(
+        &self,
+        _: Request<B>,
+        _: &mut ServerContext,
+        _: &Cancellation,
+    ) -> Result<Response<ThenStall>, io::Error> {
+        let stall = self.stall.clone();
+        let body = ThenStall {
+            sent: false,
+            // An unstalled body stalls a socket nothing observes.
+            stall: stall.unwrap_or_default(),
+        };
+        Ok(Response::new(Status::OK, body))
+    }
+}
+
+// Serve one TLS connection with `Large` through a scheduler whose socket
+// stalls once the response has been handed to it, when `stalls`. The peer sends
+// `request`, which may end its output too, reads the whole response, and then
+// `then` does what it will with the connection. Returns the connection's
+// result, how long its close took after the socket stalled, and the peer's
+// result.
+fn serve_large<T: Send + 'static>(
+    options: Options,
+    stalls: bool,
+    request: impl FnOnce(&mut Peer) + Send + 'static,
+    then: impl FnOnce(BufReader<Peer>) -> T + Send + 'static,
+) -> (Result<u64, Error>, Option<Duration>, T) {
+    let native = scheduler();
+    let stall = Stall::default();
+    let scheduler = Stalling {
+        inner: &native,
+        stall: stall.clone(),
+    };
+    let handler = Large {
+        stall: stalls.then(|| stall.clone()),
+    };
+    let alpn = HttpProtocols::default().alpn_protocols();
+    let config = server_config(alpn.clone());
+    let result = block_on(async {
+        let (listener, address) = listener(&native).await;
+        let never = Cancellation::never();
+        let peer = std::thread::spawn(move || {
+            let mut peer = handshake(address, alpn);
+            request(&mut peer);
+            let mut peer = BufReader::new(peer);
+            let response = head(&mut peer);
+            assert_eq!(response.status, 200);
+            let mut body = vec![0; LARGE];
+            peer.read_exact(&mut body).unwrap();
+            then(peer)
+        });
+        let (socket, _) = native.socket_accept(&listener, &never).await.unwrap();
+        native.socket_close(listener).await.unwrap();
+        let connection = RustlsAcceptor::new(config)
+            .accept(&native, socket, &never)
+            .await
+            .unwrap();
+        let served = base_http_server::serve_tls_connection(
+            &scheduler, connection, &handler, &options, &never,
+        )
+        .await;
+        let closing = stall.lock().unwrap().map(|stalled| stalled.elapsed());
+        (served, closing, peer.join().unwrap())
+    });
+    block_on(native.shutdown());
+    result
+}
+
+const CLOSE: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+fn close_request(peer: &mut Peer) {
+    peer.write_all(CLOSE).unwrap();
+    peer.flush().unwrap();
+}
+
+// A persistent request, after which the client ends its output with
+// `close_notify` and a write shutdown, so the server reads the end of its input
+// in place of another request and does not linger.
+fn request_then_end(peer: &mut Peer) {
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    peer.conn.send_close_notify();
+    peer.flush().unwrap();
+    peer.sock.shutdown(std::net::Shutdown::Write).unwrap();
+}
+
+// Holds the connection without reading further, long after any bound under
+// test.
+fn hold(peer: BufReader<Peer>) {
+    std::thread::sleep(Duration::from_secs(3));
+    drop(peer);
+}
+
+#[test]
+fn a_close_to_a_client_that_stopped_reading_ends_at_the_close_time() {
+    let options = Options {
+        close_time: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let (served, closing, ()) = serve_large(options, true, close_request, hold);
+    assert_eq!(served.unwrap(), 1);
+    let closing = closing.unwrap();
+    // `close_notify` could not be delivered; the close waited for it only as
+    // long as the close time.
+    assert!(closing >= Duration::from_millis(90), "{closing:?}");
+    assert!(closing < Duration::from_secs(1), "{closing:?}");
+}
+
+#[test]
+fn a_zero_close_time_closes_a_client_that_stopped_reading_at_once() {
+    let options = Options {
+        close_time: Duration::ZERO,
+        ..Default::default()
+    };
+    let (served, closing, ()) = serve_large(options, true, close_request, hold);
+    assert_eq!(served.unwrap(), 1);
+    let closing = closing.unwrap();
+    assert!(closing < Duration::from_millis(500), "{closing:?}");
+}
+
+#[test]
+fn a_close_that_does_not_linger_ends_at_the_close_time_for_a_client_that_stopped_reading() {
+    let options = Options {
+        close_time: Duration::from_millis(100),
+        ..Default::default()
+    };
+    // The client ended its input, so the server does not linger, but the
+    // close still waits for `close_notify` only as long as the close time.
+    let (served, closing, ()) = serve_large(options, true, request_then_end, hold);
+    assert_eq!(served.unwrap(), 1);
+    let closing = closing.unwrap();
+    assert!(closing >= Duration::from_millis(90), "{closing:?}");
+    assert!(closing < Duration::from_secs(1), "{closing:?}");
+}
+
+#[test]
+fn a_close_that_does_not_linger_still_sends_close_notify_to_a_reading_client() {
+    let (served, _, end) = serve_large(Options::default(), false, request_then_end, |mut peer| {
+        peer.read(&mut [0])
+    });
+    assert_eq!(served.unwrap(), 1);
+    // The whole response arrived, and then `close_notify`, which rustls reads
+    // as the end of the stream; without it the read fails.
+    assert_eq!(end.unwrap(), 0);
 }

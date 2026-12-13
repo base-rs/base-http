@@ -43,6 +43,8 @@ struct Scripted<'a> {
     // Each accept takes the next entry: an error to report, or `None` to accept a real peer. An empty script accepts real peers.
     script: Mutex<VecDeque<Option<io::Error>>>,
     closed: Mutex<Vec<Closed>>,
+    // The listener's native handle, which tells it from connections.
+    listener: Mutex<Option<u64>>,
     // Set when a backoff wait starts, so a peer can act during it.
     sleeping: Arc<AtomicBool>,
     // Whether each finished backoff wait was cancelled.
@@ -50,6 +52,16 @@ struct Scripted<'a> {
     // Report a failure after closing the listener.
     fail_listener_close: bool,
 }
+// The socket's native handle, which identifies it while it is open.
+#[cfg(unix)]
+fn handle(socket: &NativeSocket) -> u64 {
+    std::os::fd::AsRawFd::as_raw_fd(socket) as u64
+}
+#[cfg(windows)]
+fn handle(socket: &NativeSocket) -> u64 {
+    std::os::windows::io::AsRawSocket::as_raw_socket(socket)
+}
+
 impl SocketOperation for Scripted<'_> {
     type Socket = NativeSocket;
 }
@@ -113,10 +125,12 @@ impl SocketLocalAddress for Scripted<'_> {
 }
 impl SocketClose for Scripted<'_> {
     async fn socket_close(&self, socket: NativeSocket) -> io::Result<()> {
-        // Only an accepted connection has a peer.
-        let closed = match self.inner.socket_peer_address(&socket) {
-            Ok(_) => Closed::Connection,
-            Err(_) => Closed::Listener,
+        // A connection's peer can close first, so its peer address cannot
+        // tell it from the listener.
+        let closed = if *self.listener.lock().unwrap() == Some(handle(&socket)) {
+            Closed::Listener
+        } else {
+            Closed::Connection
         };
         let listener = closed == Closed::Listener;
         self.closed.lock().unwrap().push(closed);
@@ -244,12 +258,14 @@ fn serve_scripted<T: Send + 'static>(
         inner: &scheduler,
         script: Mutex::new(script.into_iter().collect()),
         closed: Mutex::default(),
+        listener: Mutex::default(),
         sleeping: sleeping.clone(),
         sleeps: Mutex::default(),
         fail_listener_close,
     };
     let (result, peer, refused) = block_on(async {
         let (listener, address) = listener(&scheduler).await;
+        *scripted.listener.lock().unwrap() = Some(handle(&listener));
         let cancellation = Cancellation::new();
         let peer = {
             let cancellation = cancellation.clone();
@@ -258,7 +274,7 @@ fn serve_scripted<T: Send + 'static>(
         // These tests order closes against cancellation, so connections close
         // at once rather than linger for their client.
         let options = Options {
-            linger_time: Duration::ZERO,
+            close_time: Duration::ZERO,
             ..Options::default()
         };
         let result = base_http_server::Server::new(

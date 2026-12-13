@@ -10,9 +10,9 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "base-endpoint"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39240c3765c556a6e0614800a656772366e8f671fd0e1cb8ef9821c3cfe77f46"
+checksum = "c5dab860df48ec6e85fb41a11316d937626162f831777beaacda4fffda99f053"
 dependencies = [
  "base-scheduler",
 ]

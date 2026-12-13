@@ -128,9 +128,9 @@ fn an_unread_upload_is_discarded_so_the_whole_response_arrives() {
 }
 
 #[test]
-fn lingering_ends_at_the_linger_time() {
+fn lingering_ends_at_the_close_time() {
     let options = Options {
-        linger_time: Duration::from_millis(100),
+        close_time: Duration::from_millis(100),
         ..Options::default()
     };
     let (served, elapsed, ()) = serve(options, Cancellation::new(), |address| {
@@ -139,7 +139,7 @@ fn lingering_ends_at_the_linger_time() {
         peer.read_exact(&mut body).unwrap();
         // The end of the response arrives at once, before the server closes.
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-        // This peer holds the connection long after the linger time, so the
+        // This peer holds the connection long after the close time, so the
         // server closes when lingering times out, not when the peer closes.
         std::thread::sleep(Duration::from_secs(3));
     });
@@ -151,7 +151,7 @@ fn lingering_ends_at_the_linger_time() {
 #[test]
 fn forcing_a_stop_ends_lingering_at_once() {
     let options = Options {
-        linger_time: Duration::from_secs(60),
+        close_time: Duration::from_secs(60),
         ..Options::default()
     };
     let cancellation = Cancellation::new();
@@ -167,7 +167,7 @@ fn forcing_a_stop_ends_lingering_at_once() {
         let _ = peer.read(&mut [0]);
     });
     assert_eq!(served.unwrap(), 1);
-    // It lingered until forced, then closed long before its linger time.
+    // It lingered until forced, then closed long before its close time.
     assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
 }
@@ -177,7 +177,7 @@ fn forcing_a_stop_ends_lingering_at_once() {
 #[test]
 fn a_client_that_closes_first_is_not_lingered_for() {
     let options = Options {
-        linger_time: Duration::from_secs(60),
+        close_time: Duration::from_secs(60),
         ..Options::default()
     };
     let (served, elapsed, ()) = serve(options, Cancellation::new(), |address| {
@@ -206,7 +206,7 @@ fn hold(mut peer: BufReader<TcpStream>, wait: Duration) {
 #[test]
 fn a_rejected_request_lingers_for_its_client() {
     let options = Options {
-        linger_time: Duration::from_secs(60),
+        close_time: Duration::from_secs(60),
         ..Options::default()
     };
     let (served, elapsed, ()) = serve(options, Cancellation::new(), |address| {
@@ -271,12 +271,12 @@ impl<'h> Handler<'h, ServerContext> for CutShort {
     }
 }
 
-// Serve one connection with `CutShort` and a long linger time, returning its
+// Serve one connection with `CutShort` and a long close time, returning its
 // result and how long serving took.
 fn serve_cut_short(request: &'static [u8]) -> (Result<u64, base_http_server::Error>, Duration) {
     let scheduler = scheduler();
     let options = Options {
-        linger_time: Duration::from_secs(60),
+        close_time: Duration::from_secs(60),
         ..Options::default()
     };
     let result = block_on(async {
@@ -319,9 +319,9 @@ fn a_switched_connection_closes_without_lingering() {
 }
 
 #[test]
-fn a_linger_time_beyond_the_clock_lingers_until_the_client_closes() {
+fn a_close_time_beyond_the_clock_lingers_until_the_client_closes() {
     let options = Options {
-        linger_time: Duration::MAX,
+        close_time: Duration::MAX,
         ..Options::default()
     };
     let (served, elapsed, ()) = serve(options, Cancellation::new(), |address| {
@@ -374,7 +374,7 @@ fn a_lingering_connection_is_not_counted_as_forced() {
             })
         };
         let options = Options {
-            linger_time: Duration::from_secs(60),
+            close_time: Duration::from_secs(60),
             ..Options::default()
         };
         let statistics = base_http_server::Server::new(
@@ -417,7 +417,7 @@ impl<'h> Handler<'h, ServerContext> for Refused {
 fn a_refused_response_to_a_request_with_a_body_lingers() {
     let scheduler = scheduler();
     let options = Options {
-        linger_time: Duration::from_secs(60),
+        close_time: Duration::from_secs(60),
         ..Options::default()
     };
     let (served, elapsed) = block_on(async {
@@ -445,4 +445,33 @@ fn a_refused_response_to_a_request_with_a_body_lingers() {
     assert!(served.is_err());
     // The request body held the input, which the server took back to linger.
     assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+}
+
+// A close that does not linger still ends its output within the close time,
+// which over plain TCP takes one attempt: a client that reads receives the
+// whole response and then the end of the stream, with any close time.
+#[test]
+fn a_close_that_does_not_linger_delivers_its_whole_response() {
+    for close_time in [Duration::ZERO, Duration::from_secs(60)] {
+        let options = Options {
+            close_time,
+            ..Options::default()
+        };
+        let (served, elapsed, received) = serve(options, Cancellation::new(), |address| {
+            let mut peer = connect(address);
+            // With a zero close time a close never lingers; otherwise the
+            // client ends its input, so the server reads that and does not.
+            peer.get_mut()
+                .write_all(b"GET /large HTTP/1.1\r\nHost: x\r\n\r\n")
+                .unwrap();
+            peer.get_mut().shutdown(std::net::Shutdown::Write).unwrap();
+            let response = head(&mut peer);
+            let (data, _) = body(&mut peer, &response);
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            data.len()
+        });
+        assert_eq!(served.unwrap(), 1);
+        assert_eq!(received, LARGE);
+        assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
+    }
 }

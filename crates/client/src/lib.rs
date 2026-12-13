@@ -29,6 +29,7 @@ use driver::Queue;
 use std::{
     net::SocketAddr,
     sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
 
 /// A resolved HTTP endpoint. Its HTTP policy is independent of TLS identity
@@ -99,6 +100,28 @@ pub struct Options {
     /// as streamed frames are not held back waiting for acknowledgement. This
     /// is a best-effort latency hint: a socket that rejects it remains usable.
     pub tcp_nodelay: bool,
+    /// How long closing a connection may take: the client ends its output,
+    /// over TLS with `close_notify`, so the server reads the end of the
+    /// stream, for at most this long, then closes. When it passes, output the
+    /// socket has not accepted is discarded; `close_notify` is a courtesy, not
+    /// a requirement. Every close the client makes is bounded by it, whether
+    /// the connection retires, is closed with the client, or is stopped
+    /// gracefully, so a server that has stopped reading cannot hold it. Unlike
+    /// the server, the client does not read and discard input before closing.
+    ///
+    /// Zero is a hard close: ending the output gets one attempt, then the rest
+    /// is discarded. Over TLS that sends no `close_notify` in practice, since
+    /// the attempt queues it and the close discards it before the transport
+    /// can send it; over plain TCP the FIN still goes out. A time too large
+    /// for the scheduler's clock waits until the output ends, or a stop is
+    /// forced. Forcing a stop ends a close at once.
+    ///
+    /// A connection whose request was cut short, as by an abandoned or failed
+    /// exchange, closes at once without ending its output, whatever this is.
+    /// HTTP/1 requests are never close-delimited, so their framing already
+    /// shows the server a truncated body; over TLS, closing at once sends no
+    /// `close_notify` and waits for nothing.
+    pub close_time: Duration,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -108,6 +131,7 @@ impl Default for Options {
             protocols: base_http_protocol::HttpProtocols::default(),
             max_requests: 1024,
             tcp_nodelay: true,
+            close_time: Duration::from_secs(2),
         }
     }
 }

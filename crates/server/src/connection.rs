@@ -8,7 +8,10 @@ use base_http::{InterimHandler, InterimRelay, Scheme, Status};
 use base_http_protocol::HttpProtocol;
 use base_http1::{LentInput, RequestReader, ResponseWriter};
 use base_scheduler::{Cancellation, Clock};
-use futures_util::future::{Either, select};
+use futures_util::{
+    FutureExt,
+    future::{Either, select},
+};
 use std::{pin::pin, sync::Arc, time::Duration};
 
 /// One inbound connection speaking the selected protocol, as Async::HTTP's
@@ -30,7 +33,7 @@ impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
                         .expect("validated options construct server codecs"),
                 ),
                 output: ResponseWriter::new(writer),
-                linger_time: options.linger_time,
+                close_time: options.close_time,
             }),
         }
     }
@@ -86,7 +89,7 @@ pub(crate) struct Signals<'a> {
 pub(crate) struct Http1Connection<R, W> {
     input: LentInput<R>,
     output: ResponseWriter<W>,
-    linger_time: Duration,
+    close_time: Duration,
 }
 
 impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
@@ -108,7 +111,7 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
         let Self {
             input,
             output,
-            linger_time,
+            close_time,
         } = &mut self;
         let result = exchanges(input, output, handler, peer, signals, progress, scheme).await;
         // After a normal end, wait for the last request body before retiring input,
@@ -124,36 +127,39 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
             },
             error => error,
         };
-        // The server is closing the connection, unless the client already has,
-        // a stop was forced, or a switched protocol owns the input: end the
-        // output, then read and discard input until the client closes, so that
-        // input left unread cannot reset the connection and discard the end of
-        // the last response.
+        // A clean close ends the output, so the client reads the end of the
+        // last response and then of the stream; over TLS, `close_notify` too.
+        // A forced stop or a response cut short closes without.
         let io = signals.io;
-        let lingers = !linger_time.is_zero()
-            && !io.is_cancelled()
+        let clean = !io.is_cancelled()
             && !matches!(result, Err(Error::Cancelled))
             // A response cut short ends abruptly, so the client cannot take it
             // as complete, as it could a close-delimited body.
-            && output.is_complete()
-            && input
-                .input()
-                .is_some_and(|input| !input.has_ended() && !input.is_switched());
-        if lingers {
-            let lingering = async {
-                if output.finish(io).await.is_ok() {
+            && output.is_complete();
+        if clean {
+            // The server is closing the connection, unless the client already
+            // has or a switched protocol owns the input: after ending the
+            // output, read and discard input until the client closes, so that
+            // input left unread cannot reset the connection and discard the end
+            // of the last response.
+            let lingers = !close_time.is_zero()
+                && input
+                    .input()
+                    .is_some_and(|input| !input.has_ended() && !input.is_switched());
+            let closing = async {
+                if output.finish(io).await.is_ok() && lingers {
                     let _ = input.discard(io).await;
                 }
             };
-            // The linger time bounds ending the output as well as discarding
-            // input, since a client that stops reading can hold either. A time
-            // the clock cannot represent means no bound but the I/O signal;
-            // `timeout` would instead fail at once and end lingering.
-            if clock.now().checked_add(*linger_time).is_some() {
-                let _ = clock.timeout(*linger_time, lingering).await;
-            } else {
-                lingering.await;
-            }
+            // The close time bounds the whole close, ending the output as well
+            // as discarding input, since a client that stops reading can hold
+            // either, whether or not the connection lingers. Zero gives
+            // `finish` one attempt, after which the transport discards the
+            // rest of the output: a hard close, which over TLS in practice
+            // sends no `close_notify`. A close that is not clean comes with a
+            // failed result or a forced stop, so over TLS teardown aborts
+            // rather than send `close_notify` and wait for it.
+            within_close_time(clock, *close_time, closing).await;
         }
         // Both cleanups run regardless of the exchange or the other cleanup result.
         let input_closed = input.close().await;
@@ -162,6 +168,20 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
         input_closed?;
         output_closed?;
         Ok(())
+    }
+}
+
+/// Run a connection's close for at most `close_time`, dropping it when the
+/// time passes. Zero polls it once, without a timer. A time the clock cannot
+/// represent means no bound but the I/O signal the close observes; `timeout`
+/// would instead fail at once and end the close.
+async fn within_close_time<C: Clock>(clock: &C, close_time: Duration, closing: impl Future + Send) {
+    if close_time.is_zero() {
+        let _ = closing.now_or_never();
+    } else if clock.now().checked_add(close_time).is_some() {
+        let _ = clock.timeout(close_time, closing).await;
+    } else {
+        closing.await;
     }
 }
 
@@ -187,7 +207,8 @@ where
             Ok(Some(pair)) => pair,
             Ok(None) => return Ok(()),
             // A stop that ends the wait for another request closes the
-            // connection cleanly, which over TLS sends close_notify.
+            // connection cleanly, ending the output within the close time,
+            // over TLS with close_notify when the client reads it.
             Err(base_http1::Error::Cancelled) if stop.is_cancelled() && !io.is_cancelled() => {
                 return Ok(());
             }

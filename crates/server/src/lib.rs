@@ -48,22 +48,33 @@ pub struct Options {
     /// This is a best-effort latency hint: a socket that rejects it is still
     /// served.
     pub tcp_nodelay: bool,
-    /// How long a connection the server closes lingers: having ended its
-    /// output, it reads and discards input until the client closes too, so
-    /// that unread input, such as a request body the handler did not read,
-    /// cannot make the transport reset the connection and discard the end of
-    /// the last response, as RFC 9112 §9.6 describes. Time is the only bound,
-    /// so an upload of any size is discarded until it ends or the time passes.
-    /// Over plain TCP it bounds ending the output too; over TLS, delivering
-    /// `close_notify` to a client that has stopped reading waits, as it did
-    /// before lingering, until the stop is forced.
+    /// How long closing a connection may take, on any transport. The server
+    /// ends its output, including the rest of the last response and, over
+    /// TLS, `close_notify`, so the client reads the end of the stream, then
+    /// lingers within the same time: it reads and discards input until the
+    /// client closes too, so that unread input, such as a request body the
+    /// handler did not read, cannot make the transport reset the connection
+    /// and discard the end of the last response, as RFC 9112 §9.6 describes.
+    /// Time is the only bound, so an upload of any size is discarded until it
+    /// ends or the time passes. A close that does not linger, because the
+    /// client has already ended its input or a switched protocol owns it,
+    /// still ends its output within this time.
     ///
-    /// A lingering connection still holds its place in `max_connections`, and
+    /// When it passes, the connection closes and output the socket has not
+    /// accepted is discarded, so a client that has stopped reading cannot hold
+    /// the connection; `close_notify` is a courtesy, not a requirement.
+    ///
+    /// A closing connection still holds its place in `max_connections`, and
     /// a graceful stop lets connections linger too, so a stop without a
     /// deadline can take up to this long for a client that does not close.
-    /// Forcing a stop ends lingering at once. Zero closes at once, and a time
-    /// too large for the scheduler's clock lingers until the client closes.
-    pub linger_time: Duration,
+    /// Forcing a stop ends a close at once. Zero is a hard close: ending the
+    /// output gets one attempt, then the rest is discarded and the connection
+    /// closes without lingering. Over TLS that sends no `close_notify` in
+    /// practice, since the attempt queues it and the close discards it before
+    /// the transport can send it; over plain TCP the FIN still goes out. A
+    /// time too large for the scheduler's clock lingers until the client
+    /// closes.
+    pub close_time: Duration,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -72,7 +83,7 @@ impl Default for Options {
             protocols: base_http_protocol::HttpProtocols::default(),
             max_connections: 256,
             tcp_nodelay: true,
-            linger_time: Duration::from_secs(2),
+            close_time: Duration::from_secs(2),
         }
     }
 }
@@ -826,8 +837,9 @@ fn record(statistics: &mut Statistics, placed: Result<Outcome, TaskError>) {
 
 /// Serve HTTP/1 over an already authenticated TLS connection. ALPN is
 /// interpreted by HTTP before any request is admitted. A graceful stop behaves
-/// as for [`serve_connection`], and a connection it ends closes with
-/// `close_notify`.
+/// as for [`serve_connection`]. A connection the server closes cleanly sends
+/// `close_notify` within [`Options::close_time`], when the client reads it,
+/// and otherwise closes without it once that time passes.
 #[cfg(feature = "rustls")]
 pub fn serve_tls_connection<'scope, S, H>(
     scheduler: &'scope S,

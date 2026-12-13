@@ -10,7 +10,7 @@ readme = "readme.md"
 
 [dependencies]
 base-http-protocol = { version = "0.4.0", path = "../protocol" }
-base-endpoint = "0.4.3"
+base-endpoint = "0.4.4"
 base-http = { version = "0.4.0", path = "../.." }
 base-http1 = { version = "0.4.0", path = "../http1" }
 base-pool = "0.6.0"

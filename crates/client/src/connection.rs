@@ -16,14 +16,18 @@ use base_http_protocol::HttpProtocol;
 use base_http1::{RequestWriter, ResponseReader};
 use base_pool::{Admission, MultiplexBuildPermit, MultiplexResource};
 use base_scheduler::{
-    Cancellation, OperationError, OperationResult, SocketClose, SocketConnect, SocketOpen,
+    Cancellation, Clock, OperationError, OperationResult, SocketClose, SocketConnect, SocketOpen,
     SocketSetOption, SocketStreamReading, SocketStreamWriting, TcpNoDelay,
 };
 use event_listener::Event;
 use futures_channel::oneshot;
-use std::sync::{
-    Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+use futures_util::FutureExt;
+use std::{
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 struct Inner<'scope> {
@@ -132,12 +136,21 @@ pub(crate) async fn run<'scope, S>(
         + SocketClose
         + SocketSetOption<TcpNoDelay>
         + SocketStreamReading
-        + SocketStreamWriting,
+        + SocketStreamWriting
+        + Clock,
     S::Socket: 'static,
 {
     // The connection's waits share one registration with each of its signals.
     // A stop ends its session once no exchange holds it.
     let (cancellation, stop) = (cancellation.watch(), lifetime.stop.watch());
+    // The deferred `io` governs closing as well as the exchange in progress,
+    // so forcing a stop ends a close at once.
+    let io = lifetime.io.watch();
+    let closing = Closing {
+        clock: scheduler,
+        time: options.close_time,
+        io: &io,
+    };
     let connection = Connection::new();
     let mut owner = Owner {
         connection: connection.clone(),
@@ -168,11 +181,11 @@ pub(crate) async fn run<'scope, S>(
             let selected = transport.negotiated_protocol().map(<[u8]>::to_vec);
             // The TLS lanes finish the exchange in progress under the deferred
             // `io`; plain exchanges use their own signals, children of it.
-            let io = lifetime.io.watch();
-            return transport
+            let mut abrupt = false;
+            let result = transport
                 .with_duplex(scheduler, &io, |reader, writer| async {
                     let protocol = options.protocols.negotiated(selected.as_deref())?;
-                    match protocol {
+                    let closed = match protocol {
                         HttpProtocol::Http1 => {
                             let input = ResponseReader::new(reader, options.http1.clone())
                                 .expect("Client::new validated the HTTP/1 options");
@@ -184,13 +197,31 @@ pub(crate) async fn run<'scope, S>(
                                 &mut ready,
                                 &cancellation,
                                 &stop,
+                                &closing,
                                 queue.clone(),
                             )
                             .await
                         }
-                    }
+                    };
+                    // A close that did not end the output fails the session,
+                    // so that teardown aborts, sending no `close_notify` of its
+                    // own and waiting for nothing, as it would after a success.
+                    // The error is only a signal, replaced below.
+                    closed.and_then(|closed| match closed {
+                        Closed::Ended => Ok(()),
+                        Closed::Abrupt => {
+                            abrupt = true;
+                            Err(Error::Closed)
+                        }
+                    })
                 })
                 .await;
+            // Closing without ending the output is not a failure of the
+            // connection. This also hides any error of teardown and of closing
+            // the socket, which plain TCP reports below; that is harmless,
+            // since the exchange that cut its request short has already
+            // reported its own error to its caller.
+            return if abrupt { Ok(()) } else { result };
         }
         // A plain TCP connection negotiates nothing, so select its engine before connecting.
         let protocol = options.protocols.plaintext()?;
@@ -226,6 +257,7 @@ pub(crate) async fn run<'scope, S>(
                     &mut ready,
                     &cancellation,
                     &stop,
+                    &closing,
                     queue.clone(),
                 )
                 .await
@@ -233,6 +265,7 @@ pub(crate) async fn run<'scope, S>(
             Err(error) => Err(error),
         };
         let closed = scheduler.socket_close(socket).await;
+        // A plain close needs no abort: closing the socket ends the connection.
         result?;
         closed?;
         Ok(())
@@ -335,7 +368,7 @@ impl<R: ReadableStream, W: WritableStream> Http1Connection<'_, R, W> {
             self.changed.notify(usize::MAX);
         }
     }
-    async fn close(&self) -> Result<(), Error> {
+    async fn close<C: Clock>(&self, closing: &Closing<'_, C>) -> Result<Closed, Error> {
         self.closing.store(true, Ordering::Release);
         let (mut input, mut output) = loop {
             event_listener::listener!(self.changed => listener);
@@ -352,13 +385,68 @@ impl<R: ReadableStream, W: WritableStream> Http1Connection<'_, R, W> {
             }
             listener.await;
         };
-        let a = input.close().await;
-        let b = output.close().await;
-        drop(input);
-        drop(output);
-        a?;
-        b?;
-        Ok(())
+        closing.close(&mut input, &mut output).await
+    }
+}
+
+/// Whether a close ended the output, so that the server could read the end of
+/// the stream.
+enum Closed {
+    /// `finish` was attempted within the close time. Over TLS it queued
+    /// `close_notify`, which teardown then neither sends again nor waits for.
+    Ended,
+    /// The output was left as it was, because a request was cut short or a
+    /// stop was forced. Over TLS, teardown must then abort, rather than send
+    /// `close_notify` and wait for it.
+    Abrupt,
+}
+
+/// How a connection closes: within `time` on `clock`, unless `io` is cancelled,
+/// as when a stop is forced.
+struct Closing<'a, C> {
+    clock: &'a C,
+    time: Duration,
+    io: &'a Cancellation,
+}
+impl<C: Clock> Closing<'_, C> {
+    /// End the output within the close time, so the server reads the end of
+    /// the stream, over TLS `close_notify` too, then close both directions.
+    /// A server that has stopped reading cannot hold the close longer: when the
+    /// time passes, the transport discards what the socket has not accepted.
+    /// A zero close time polls `finish` once: over plain TCP the socket's
+    /// close still sends a FIN, but over TLS teardown discards the queued
+    /// `close_notify` before the transmit lane can send it, so in practice
+    /// none is sent.
+    ///
+    /// Output with a request cut short, as by an abandoned or failed exchange,
+    /// and a forced stop close abruptly, leaving the output as it is: no
+    /// `close_notify` is sent, and a close-delimited request cannot look
+    /// complete.
+    async fn close<R: ReadableStream, W: WritableStream>(
+        &self,
+        input: &mut ResponseReader<R>,
+        output: &mut RequestWriter<W>,
+    ) -> Result<Closed, Error> {
+        let ends = !self.io.is_cancelled() && output.is_complete();
+        if ends {
+            let finishing = output.finish(self.io);
+            // Zero polls it once, without a timer. A time the clock cannot
+            // represent means no bound but `io`; `timeout` would instead fail
+            // at once and end the close.
+            if self.time.is_zero() {
+                let _ = finishing.now_or_never();
+            } else if self.clock.now().checked_add(self.time).is_some() {
+                let _ = self.clock.timeout(self.time, finishing).await;
+            } else {
+                let _ = finishing.await;
+            }
+        }
+        // Both directions close regardless of the other's result.
+        let input_closed = input.close().await;
+        let output_closed = output.close().await;
+        input_closed?;
+        output_closed?;
+        Ok(if ends { Closed::Ended } else { Closed::Abrupt })
     }
 }
 impl<'scope, R: ReadableStream + 'scope, W: WritableStream + 'scope> Http1Exchanges<'scope>
@@ -477,7 +565,7 @@ impl<'scope, R: ReadableStream + 'scope, W: WritableStream + 'scope>
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn session<'scope, R, W>(
+async fn session<'scope, R, W, C>(
     mut input: ResponseReader<R>,
     mut output: RequestWriter<W>,
     owner: &mut Owner<'scope>,
@@ -485,11 +573,13 @@ async fn session<'scope, R, W>(
     ready: &mut Option<oneshot::Sender<Result<(), Error>>>,
     cancellation: &Cancellation,
     stop: &Cancellation,
+    closing: &Closing<'_, C>,
     queue: Weak<Queue<'scope>>,
-) -> Result<(), Error>
+) -> Result<Closed, Error>
 where
     R: ReadableStream + 'scope,
     W: WritableStream + 'scope,
+    C: Clock,
 {
     if cancellation.is_cancelled() {
         let _ = input.close().await;
@@ -515,9 +605,8 @@ where
             .ok()
     };
     let Some(registration) = registration else {
-        let _ = input.close().await;
-        let _ = output.close().await;
-        return Ok(());
+        let closed = closing.close(&mut input, &mut output).await;
+        return Ok(closed.unwrap_or(Closed::Abrupt));
     };
     owner.registration = Some(registration.clone());
     let state = Arc::new(Http1Connection {
@@ -541,7 +630,7 @@ where
     // the session only keeps the connection until it is stopped.
     owner.connection.stopped(stop).await;
     state.registration.retire();
-    state.close().await
+    state.close(closing).await
 }
 
 /// An empty frame marked ended, which finishes a request's output.

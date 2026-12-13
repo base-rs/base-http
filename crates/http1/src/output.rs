@@ -452,6 +452,13 @@ impl<W: WritableStream> ResponseWriter<W> {
         self.complete = true;
     }
 
+    /// A failure that may have sent part of a message, which leaves the output
+    /// neither reusable nor complete.
+    pub(crate) fn failed(&mut self) {
+        self.usable = false;
+        self.complete = false;
+    }
+
     pub(crate) async fn flush(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         self.send_pending(cancellation).await?;
         Ok(self.writer.flush(cancellation).await?)
