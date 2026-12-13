@@ -3,7 +3,7 @@
 
 //! Helpers shared by the `client` and `writable` test suites.
 use base_http_client::{Client, Endpoint, Options};
-use base_scheduler::Cancellation;
+use base_scheduler::{Cancellation, Clock};
 use base_scheduler_native::NativeScheduler;
 use futures_lite::future::{block_on, zip};
 use std::{
@@ -73,13 +73,6 @@ pub fn run_endpoint(
     let scheduler = NativeScheduler::new().unwrap();
     block_on(async {
         let lifetime = Cancellation::new();
-        let watchdog = lifetime.clone();
-        let (done, wait) = std::sync::mpsc::channel::<()>();
-        let timer = thread::spawn(move || {
-            if wait.recv_timeout(Duration::from_secs(15)).is_err() {
-                watchdog.cancel();
-            }
-        });
         let options = Options {
             pool: base_pool::Options {
                 max_resources: 1,
@@ -89,12 +82,17 @@ pub fn run_endpoint(
         };
         let (client, driver) = Client::new(&scheduler, endpoint, options).unwrap();
         let stats = client.clone();
-        let (driven, ()) = zip(driver.run(&scheduler, &lifetime), application(client)).await;
-        let _ = done.send(());
-        timer.join().unwrap();
+        // Bound a broken test: on expiry the driver and the application are dropped, closing their connections, and the scheduler still shuts down before the test fails.
+        let finished = scheduler
+            .timeout_local(
+                Duration::from_secs(15),
+                zip(driver.run(&scheduler, &lifetime), application(client)),
+            )
+            .await;
+        scheduler.shutdown().await;
+        let (driven, ()) = finished.expect("the client and its driver did not finish within 15 s");
         driven.unwrap();
         assert_eq!(stats.pool_stats().total(), 0);
-        scheduler.shutdown().await;
     });
 }
 

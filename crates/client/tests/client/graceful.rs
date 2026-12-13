@@ -12,20 +12,26 @@ use std::{sync::mpsc, time::Instant};
 
 // Drive `application` with a client of `address` until the driver returns.
 // Every test's stop has a deadline, so a client that fails to stop is forced
-// rather than leaving the test waiting.
+// rather than leaving the test waiting; a broken test is still bounded, its
+// driver and application dropped before the scheduler shuts down.
 fn drive_client(
     address: SocketAddr,
     lifetime: &Cancellation,
     application: impl for<'scope> AsyncFnOnce(Client<'scope>),
 ) -> Result<(), Error> {
     let scheduler = NativeScheduler::new().unwrap();
-    let result = block_on(async {
+    let finished = block_on(async {
         let (client, driver) =
             Client::new(&scheduler, Endpoint::new(address), Options::default()).unwrap();
-        let (result, ()) = zip(driver.run(&scheduler, lifetime), application(client)).await;
-        result
+        scheduler
+            .timeout_local(
+                Duration::from_secs(15),
+                zip(driver.run(&scheduler, lifetime), application(client)),
+            )
+            .await
     });
     block_on(scheduler.shutdown());
+    let (result, ()) = finished.expect("the client and its driver did not finish within 15 s");
     result
 }
 

@@ -12,13 +12,12 @@ use base_http::{
 };
 use base_http_client::{Client, Endpoint, Error, Options};
 use base_http_server::ServerContext;
-use base_scheduler::Cancellation;
+use base_scheduler::{Cancellation, Clock};
 use base_scheduler_native::NativeScheduler;
 use futures_lite::future::{block_on, poll_once, zip};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    thread,
     time::Duration,
 };
 use support::{chain, head, payload, peer, remainder, run_endpoint, unconnected};
@@ -1314,61 +1313,58 @@ fn established_http1_runs_without_polling_client_driver() {
     });
     let scheduler = NativeScheduler::new().unwrap();
     block_on(async {
-        let lifetime = Cancellation::new();
-        let watchdog = lifetime.clone();
-        let (done, wait) = std::sync::mpsc::channel();
-        let timer = thread::spawn(move || {
-            if wait.recv_timeout(Duration::from_secs(10)).is_err() {
-                watchdog.cancel();
-            }
-        });
-        let (client, driver) = Client::new(
-            &scheduler,
-            Endpoint::new(address),
-            Options {
-                pool: base_pool::Options {
-                    max_resources: 1,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let mut driven = Box::pin(driver.run(&scheduler, &lifetime));
-        {
-            // Only connection establishment and this queued warmup call are
-            // driven by the supervisor.
-            let mut warmup = Box::pin(async {
-                let mut response = client
-                    .call(Request::new(Method::GET, "/0", EmptyBody), &lifetime)
-                    .await
-                    .unwrap();
-                assert_eq!(payload(&mut response.body).await, b"ok");
-            });
-            poll_fn(|cx| {
-                assert!(driven.as_mut().poll(cx).is_pending());
-                warmup.as_mut().poll(cx)
+        // Bound a broken test: on expiry the driver and the calls are dropped, and the scheduler still shuts down before the test fails.
+        let finished = scheduler
+            .timeout_local(Duration::from_secs(10), async {
+                let lifetime = Cancellation::new();
+                let (client, driver) = Client::new(
+                    &scheduler,
+                    Endpoint::new(address),
+                    Options {
+                        pool: base_pool::Options {
+                            max_resources: 1,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let mut driven = Box::pin(driver.run(&scheduler, &lifetime));
+                {
+                    // Only connection establishment and this queued warmup call are
+                    // driven by the supervisor.
+                    let mut warmup = Box::pin(async {
+                        let mut response = client
+                            .call(Request::new(Method::GET, "/0", EmptyBody), &lifetime)
+                            .await
+                            .unwrap();
+                        assert_eq!(payload(&mut response.body).await, b"ok");
+                    });
+                    poll_fn(|cx| {
+                        assert!(driven.as_mut().poll(cx).is_pending());
+                        warmup.as_mut().poll(cx)
+                    })
+                    .await;
+                }
+                // Complete warmup's queued accounting before freezing the driver.
+                assert!(poll_once(&mut driven).await.is_none());
+                assert_eq!(client.pool_stats().uses, 0);
+                for index in 1..5 {
+                    let mut metadata = RequestMetadata::new(Method::GET);
+                    metadata.path = Some(format!("/{index}").into());
+                    metadata.content_length = Some(0);
+                    let request = client.open_request(metadata, &lifetime).await.unwrap();
+                    let mut response = request.finish(&lifetime).await.unwrap();
+                    assert_eq!(payload(&mut response.body).await, b"ok");
+                    assert_eq!(client.pool_stats().uses, 0);
+                }
+                client.begin_close();
+                driven.await.unwrap();
+                assert_eq!(client.pool_stats().total(), 0);
             })
             .await;
-        }
-        // Complete warmup's queued accounting before freezing the driver.
-        assert!(poll_once(&mut driven).await.is_none());
-        assert_eq!(client.pool_stats().uses, 0);
-        for index in 1..5 {
-            let mut metadata = RequestMetadata::new(Method::GET);
-            metadata.path = Some(format!("/{index}").into());
-            metadata.content_length = Some(0);
-            let request = client.open_request(metadata, &lifetime).await.unwrap();
-            let mut response = request.finish(&lifetime).await.unwrap();
-            assert_eq!(payload(&mut response.body).await, b"ok");
-            assert_eq!(client.pool_stats().uses, 0);
-        }
-        client.begin_close();
-        driven.await.unwrap();
-        assert_eq!(client.pool_stats().total(), 0);
-        let _ = done.send(());
-        timer.join().unwrap();
         scheduler.shutdown().await;
+        finished.expect("the client and its driver did not finish within 10 s");
     });
     peer.join().unwrap();
 }

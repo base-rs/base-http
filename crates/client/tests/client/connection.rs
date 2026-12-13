@@ -28,7 +28,6 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
-    thread,
     time::Duration,
 };
 
@@ -70,7 +69,7 @@ async fn wait_until(condition: impl Fn() -> bool) {
     }
 }
 
-// Drive one client and its driver together. The watchdog only bounds a broken test.
+// Drive one client and its driver together. The timeout only bounds a broken test.
 fn drive<'scope, S>(
     scheduler: &'scope S,
     address: SocketAddr,
@@ -116,16 +115,12 @@ where
 {
     let (client, driver) = Client::new(scheduler, Endpoint::new(address), options).unwrap();
     let stats = client.clone();
-    let watchdog = lifetime.clone();
-    let (done, wait) = mpsc::channel::<()>();
-    let timer = thread::spawn(move || {
-        if wait.recv_timeout(Duration::from_secs(15)).is_err() {
-            watchdog.cancel();
-        }
-    });
-    let (result, ()) = block_on(zip(driver.run(scheduler, lifetime), application(client)));
-    let _ = done.send(());
-    timer.join().unwrap();
+    // On expiry the driver and the application are dropped, closing their connections, before the test fails.
+    let (result, ()) = block_on(scheduler.timeout_local(
+        Duration::from_secs(15),
+        zip(driver.run(scheduler, lifetime), application(client)),
+    ))
+    .expect("the client and its driver did not finish within 15 s");
     assert_eq!(stats.pool_stats().total(), 0);
     result
 }
