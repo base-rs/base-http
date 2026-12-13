@@ -48,6 +48,13 @@ pub fn fuzz_trailers(bytes: &[u8]) {
 #[derive(Clone, Debug)]
 pub struct Options {
     pub max_head_bytes: usize,
+    /// The most fields accepted in one section: a request head, a response head
+    /// or a trailer section. Every field line counts, including Host, framing
+    /// and connection fields. Defaults to 1,024. The parser counts down as it
+    /// scans and allocates nothing in proportion to this limit, so a high limit
+    /// costs nothing up front; it bounds the per-field work that
+    /// `max_head_bytes` alone would not, since 32 KiB of tiny fields could hold
+    /// thousands of them.
     pub max_fields: usize,
     pub max_chunk_line_bytes: usize,
     pub read_size: usize,
@@ -57,7 +64,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             max_head_bytes: 32 * 1024,
-            max_fields: 100,
+            max_fields: 1024,
             max_chunk_line_bytes: 4096,
             read_size: 16 * 1024,
         }

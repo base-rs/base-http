@@ -1599,6 +1599,73 @@ fn configured_field_limits_work_below_and_above_stack_capacity_in_both_direction
     });
 }
 
+// The default limit is 1,024 fields per section, counting every field:
+// requests (Host included), responses (Content-Length included) and trailers.
+#[test]
+fn default_field_limit_admits_1024_fields_per_section() {
+    assert_eq!(base_http1::Options::default().max_fields, 1024);
+    block_on(async {
+        for count in [1024, 1025] {
+            let fields = "a: b\r\n".repeat(count - 1);
+            let request: &'static [u8] = Box::leak(
+                format!("GET / HTTP/1.1\r\nHost: x\r\n{fields}\r\n")
+                    .into_bytes()
+                    .into_boxed_slice(),
+            );
+            let mut input = reader(request, usize::MAX);
+            let result = input.read_request(&Cancellation::never()).await;
+            if count == 1024 {
+                assert_eq!(result.unwrap().unwrap().0.fields.len(), count - 1);
+            } else {
+                assert!(matches!(result, Err(Error::Limit("field count"))));
+            }
+
+            let response: &'static [u8] = Box::leak(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n{fields}\r\n")
+                    .into_bytes()
+                    .into_boxed_slice(),
+            );
+            let mut input = response_reader(response, usize::MAX);
+            let result = input
+                .read_response(
+                    &RequestMetadata::new(Method::GET),
+                    &mut observer(),
+                    &Cancellation::never(),
+                )
+                .await;
+            if count == 1024 {
+                assert_eq!(result.unwrap().fields.len(), count - 1);
+            } else {
+                assert!(matches!(result, Err(Error::Limit("field count"))));
+            }
+
+            let trailers = "a: b\r\n".repeat(count);
+            let chunked: &'static [u8] = Box::leak(
+                format!(
+                    "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n{trailers}\r\n"
+                )
+                .into_bytes()
+                .into_boxed_slice(),
+            );
+            let mut input = reader(chunked, usize::MAX);
+            let (mut request, _) = input
+                .read_request(&Cancellation::never())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut frame = Frame::new();
+            let result = request.body.read(&mut frame, &Cancellation::never()).await;
+            if count == 1024 {
+                result.unwrap();
+                assert!(frame.is_end());
+                assert_eq!(frame.take_trailers().unwrap().len(), count);
+            } else {
+                assert!(matches!(result, Err(Error::Limit("trailer count"))));
+            }
+        }
+    });
+}
+
 struct ManyReadyChunks {
     remaining: usize,
     closed: bool,
