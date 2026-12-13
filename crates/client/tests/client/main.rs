@@ -16,7 +16,7 @@ use base_http::{
     body::{EmptyBody, Frame, ReadableBody},
 };
 use base_http_client::{Client, Endpoint, Options};
-use base_scheduler::Cancellation;
+use base_scheduler::{Cancellation, Clock};
 use base_scheduler_native::NativeScheduler;
 use futures_lite::future::{block_on, zip};
 use std::{
@@ -61,18 +61,16 @@ fn run<'scope>(
     block_on(async {
         let (client, driver) = Client::new(scheduler, Endpoint::new(address), options).unwrap();
         let lifetime = Cancellation::new();
-        let watchdog = lifetime.clone();
-        let (done, wait) = std::sync::mpsc::channel::<()>();
-        let timer = thread::spawn(move || {
-            if wait.recv_timeout(Duration::from_secs(15)).is_err() {
-                watchdog.cancel();
-            }
-        });
-        let (result, ()) = zip(driver.run(scheduler, &lifetime), application(client)).await;
-        let _ = done.send(());
-        timer.join().unwrap();
-        result.unwrap();
+        // Bound a broken test: on expiry the driver and the application are dropped, and the scheduler still shuts down before the test fails.
+        let finished = scheduler
+            .timeout_local(
+                Duration::from_secs(15),
+                zip(driver.run(scheduler, &lifetime), application(client)),
+            )
+            .await;
         scheduler.shutdown().await;
+        let (result, ()) = finished.expect("the client and its driver did not finish within 15 s");
+        result.unwrap();
     });
 }
 
