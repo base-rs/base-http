@@ -85,6 +85,18 @@ fn handshake(address: std::net::SocketAddr, alpn: Vec<Vec<u8>>) -> Peer {
     peer
 }
 
+// Wait until the server has completed the handshake as well. The client
+// completes first, on sending its Finished, which the server may not yet have
+// read, so a stop at that point abandons the handshake. The server sends its
+// session tickets once it has read the client's Finished, after which its
+// handshake no longer waits on anything that a stop could abandon.
+fn accepted(peer: &mut Peer) {
+    while peer.conn.tls13_tickets_received() == 0 {
+        assert_ne!(peer.conn.read_tls(&mut peer.sock).unwrap(), 0);
+        peer.conn.process_new_packets().unwrap();
+    }
+}
+
 // Accept one TLS connection and serve it directly with `handler`, with the
 // server configured by the caller, returning the connection's result, how long
 // serving took, and the peer's result.
@@ -361,6 +373,8 @@ fn a_stop_finishes_an_https_exchange_in_progress_and_closes_idle_connections_wit
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let alpn = HttpProtocols::default().alpn_protocols();
                     let mut idle = handshake(address, alpn.clone());
+                    // The connection is idle, rather than still in its handshake, when the stop arrives.
+                    accepted(&mut idle);
                     let mut slow = handshake(address, alpn);
                     slow.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
                         .unwrap();
