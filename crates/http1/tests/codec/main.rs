@@ -36,10 +36,7 @@ async fn read_data<B: ReadableBody<Error = Error>>(
     let mut buffer = BodyBuffer::new();
     let next = body.read(&mut buffer, usize::MAX, cancellation).await?;
     let data = buffer.data_mut().to_vec();
-    if let Some(End {
-        trailers: Some(trailers),
-    }) = &next.end
-    {
+    if let Some(trailers) = next.end.as_ref().and_then(End::trailers) {
         fields.append_trailers(trailers.clone())?;
     }
     if data.is_empty() {
@@ -60,12 +57,9 @@ async fn read_trailers<B: ReadableBody<Error = Error>>(
         .await
         .unwrap();
     assert!(buffer.is_empty(), "expected trailers");
-    match next.end {
-        Some(End {
-            trailers: Some(trailers),
-        }) => trailers,
-        _ => panic!("expected trailers"),
-    }
+    next.end
+        .and_then(End::into_trailers)
+        .expect("expected trailers")
 }
 
 struct Input {
@@ -1684,10 +1678,7 @@ fn default_field_limit_admits_1024_fields_per_section() {
                 .read(&mut buffer, usize::MAX, &Cancellation::never())
                 .await;
             if count == 1024 {
-                let Some(End {
-                    trailers: Some(trailers),
-                }) = result.unwrap().end
-                else {
+                let Some(trailers) = result.unwrap().end.and_then(End::into_trailers) else {
                     panic!("expected trailers");
                 };
                 assert_eq!(trailers.len(), count);
@@ -2017,10 +2008,7 @@ fn request_trailers_remain_owned_across_close_drop_and_reuse() {
                     buffer.is_empty() && next.is_end(),
                     "expected owned trailers"
                 );
-                let Some(End {
-                    trailers: Some(trailers),
-                }) = next.end
-                else {
+                let Some(trailers) = next.end.and_then(End::into_trailers) else {
                     panic!("expected owned trailers");
                 };
                 assert!(!request_headers.has_trailers());
@@ -2120,10 +2108,7 @@ fn response_trailers_remain_owned_across_interims_and_reuse() {
                     buffer.is_empty() && next.is_end(),
                     "expected owned trailers"
                 );
-                let Some(End {
-                    trailers: Some(trailers),
-                }) = next.end
-                else {
+                let Some(trailers) = next.end.and_then(End::into_trailers) else {
                     panic!("expected owned trailers");
                 };
                 assert!(!response_headers.has_trailers());
@@ -2314,10 +2299,7 @@ fn empty_request_trailers_publish_the_boundary_only_once() {
                     buffer.is_empty() && next.is_end(),
                     "expected owned trailers"
                 );
-                let Some(End {
-                    trailers: Some(trailers),
-                }) = next.end
-                else {
+                let Some(trailers) = next.end.and_then(End::into_trailers) else {
                     panic!("expected owned trailers");
                 };
                 assert!(!request_headers.has_trailers());
@@ -2374,10 +2356,7 @@ fn empty_response_trailers_publish_the_boundary_only_once() {
                     buffer.is_empty() && next.is_end(),
                     "expected owned trailers"
                 );
-                let Some(End {
-                    trailers: Some(trailers),
-                }) = next.end
-                else {
+                let Some(trailers) = next.end.and_then(End::into_trailers) else {
                     panic!("expected owned trailers");
                 };
                 assert!(!response_headers.has_trailers());
@@ -2468,7 +2447,7 @@ impl ReadableBody for Pieces {
         }
         Ok(Read {
             size,
-            end: piece.end.map(|trailers| End { trailers }),
+            end: piece.end.map(End::from_trailers),
         })
     }
 }
@@ -2593,7 +2572,7 @@ impl ReadableBody for ReadyPieces {
         }
         Ok(Some(Read {
             size,
-            end: piece.end.map(|trailers| End { trailers }),
+            end: piece.end.map(End::from_trailers),
         }))
     }
     async fn read(
@@ -2862,7 +2841,7 @@ fn incoming_final_data_leaves_the_next_request_unread_and_the_head_untouched() {
                     .unwrap();
                 data.extend_from_slice(buffer.data_mut());
                 buffer.clear();
-                if let Some(End { trailers }) = next.end {
+                if let Some(trailers) = next.end.map(End::into_trailers) {
                     break trailers.expect("expected final trailers");
                 }
             };
@@ -3198,9 +3177,7 @@ fn imperative_request_data_ending_with_trailers() {
     let trailers = Fields::try_from_pairs([("x-tail", "done")]).unwrap();
     block_on(output.write(
         &mut BodyBuffer::from(b"ab".to_vec()),
-        Some(End {
-            trailers: Some(trailers),
-        }),
+        Some(End::with_trailers(trailers)),
         &Cancellation::never(),
     ))
     .unwrap();
@@ -3221,9 +3198,7 @@ fn imperative_request_trailers_that_cannot_be_sent_fail() {
     let trailers = Fields::try_from_pairs([("x-tail", vec![b'v'; 64 * 1024])]).unwrap();
     let result = block_on(output.write(
         &mut BodyBuffer::from(b"ab".to_vec()),
-        Some(End {
-            trailers: Some(trailers),
-        }),
+        Some(End::with_trailers(trailers)),
         &Cancellation::never(),
     ));
     assert!(matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe));
@@ -3255,9 +3230,7 @@ fn imperative_request_output_handles_short_writes_and_both_terminal_write_shapes
                     output
                         .write(
                             &mut BodyBuffer::from(b"".to_vec()),
-                            Some(End {
-                                trailers: Some(fields),
-                            }),
+                            Some(End::with_trailers(fields)),
                             &cancel,
                         )
                         .await
@@ -3313,9 +3286,7 @@ fn imperative_request_output_rejects_forbidden_trailers_and_writes_after_the_end
             output
                 .write(
                     &mut BodyBuffer::from(b"".to_vec()),
-                    Some(End {
-                        trailers: Some(fields)
-                    }),
+                    Some(End::with_trailers(fields)),
                     &cancel
                 )
                 .await

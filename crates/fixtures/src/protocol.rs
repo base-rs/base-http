@@ -787,9 +787,7 @@ pub async fn request_trailer<S: Scheduler, H: Borrow<App>>(context: &Context<'_,
         writer
             .write(
                 &mut BodyBuffer::new(),
-                Some(End {
-                    trailers: Some(trailers),
-                }),
+                Some(End::with_trailers(trailers)),
                 &never(),
             )
             .await

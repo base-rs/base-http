@@ -77,7 +77,7 @@ impl DataWriter {
             }
             if let Some(end) = read.end {
                 self.ended = true;
-                self.trailers = end.trailers;
+                self.trailers = end.into_trailers();
             }
             if read.size == 0 {
                 break;
@@ -253,9 +253,7 @@ fn an_end_alone_or_with_trailers_frames_as_http2_does() {
     let trailers = Fields::try_from_pairs([("x-digest", "1")]).unwrap();
     block_on(producer.write(
         &mut BodyBuffer::from(bytes(10)),
-        Some(base_http::body::End {
-            trailers: Some(trailers.clone()),
-        }),
+        Some(base_http::body::End::with_trailers(trailers.clone())),
         &Cancellation::never(),
     ))
     .unwrap();

@@ -89,9 +89,7 @@ fn fixed_length_uploads_drop_their_trailers_and_stay_reusable() {
         request
             .write(
                 &mut BodyBuffer::new(),
-                Some(End {
-                    trailers: Some(fields),
-                }),
+                Some(End::with_trailers(fields)),
                 &cancel,
             )
             .await
@@ -149,9 +147,7 @@ fn sequential_writes_flush_without_reading_and_share_pool_with_call() {
         request
             .write(
                 &mut BodyBuffer::new(),
-                Some(End {
-                    trailers: Some(fields),
-                }),
+                Some(End::with_trailers(fields)),
                 &cancel,
             )
             .await
@@ -171,7 +167,7 @@ fn sequential_writes_flush_without_reading_and_share_pool_with_call() {
                 received.extend_from_slice(data);
                 read.advance(data.len());
             }
-            if let Some(End { trailers }) = next.end {
+            if let Some(trailers) = next.end.map(End::into_trailers) {
                 break trailers;
             }
         };
@@ -1008,9 +1004,7 @@ fn native_echo(tls: Option<bool>) {
                             output
                                 .write(
                                     &mut BodyBuffer::new(),
-                                    Some(End {
-                                        trailers: Some(fields),
-                                    }),
+                                    Some(End::with_trailers(fields)),
                                     &lifetime,
                                 )
                                 .await
@@ -1034,7 +1028,7 @@ fn native_echo(tls: Option<bool>) {
                                     length += data.len();
                                     buffer.advance(data.len());
                                 }
-                                if let Some(End { trailers }) = next.end {
+                                if let Some(trailers) = next.end.map(End::into_trailers) {
                                     break trailers
                                         .is_some_and(|fields| fields.contains("x-checksum"));
                                 }

@@ -311,7 +311,7 @@ async fn read_dropping_pending_reads(
             let data = buffer.data().to_vec();
             assert_eq!(next.size, data.len());
             let end = next.is_end();
-            let trailers = next.end.and_then(|end| end.trailers);
+            let trailers = next.end.and_then(End::into_trailers);
             results.push(ReadResult {
                 data,
                 end,
@@ -488,7 +488,7 @@ fn only_chunked_request_bodies_may_have_trailers() {
         let ended_with_trailers = loop {
             let next = block_on(request.body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
             buffer.clear();
-            if let Some(End { trailers: end }) = next.end {
+            if let Some(end) = next.end.map(End::into_trailers) {
                 break end.is_some();
             }
         };

@@ -9,8 +9,8 @@ use crate::Fields;
 /// given a limit of 0 or the body has ended. `end` is the body's end, with any
 /// trailers, reported by the read that adds the last data, or by a read that
 /// adds nothing once the body knows it has ended; after that, every read
-/// returns `Read { size: 0, end: Some(End { trailers: None }) }`, so trailers
-/// are reported once.
+/// returns [`Read::ended`], an end without trailers, so trailers are
+/// reported once. It is three words, so reads return it in registers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Read {
     /// The bytes the read added to the buffer.
@@ -29,10 +29,10 @@ impl Read {
     /// A read that added `size` bytes, the body's last, ending with
     /// `trailers`.
     #[inline]
-    pub const fn last(size: usize, trailers: Option<Fields>) -> Self {
+    pub fn last(size: usize, trailers: Option<Fields>) -> Self {
         Self {
             size,
-            end: Some(End { trailers }),
+            end: Some(End::from_trailers(trailers)),
         }
     }
 
@@ -40,7 +40,10 @@ impl Read {
     /// trailers.
     #[inline]
     pub const fn ended() -> Self {
-        Self::last(0, None)
+        Self {
+            size: 0,
+            end: Some(End::new()),
+        }
     }
 
     /// Whether the body ended with this read.
@@ -53,8 +56,62 @@ impl Read {
 /// A body's end, with any trailers. A read returns it with the body's last
 /// data, and a write takes it with the data it sends, so that the last data
 /// and the end travel together.
+///
+/// It is one word: trailers are kept behind a box, allocated only when a body
+/// has them, so that a read's result stays small on every read.
+///
+/// ```rust
+/// use base_http::{Fields, body::End};
+///
+/// assert!(End::new().trailers().is_none());
+/// let fields = Fields::try_from_pairs([("x-checksum", "1")]).unwrap();
+/// let end = End::with_trailers(fields.clone());
+/// assert_eq!(end.trailers(), Some(&fields));
+/// assert_eq!(end.into_trailers(), Some(fields));
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct End {
+    trailers: Option<Box<Fields>>,
+}
+
+impl End {
+    /// An end without trailers.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { trailers: None }
+    }
+
+    /// An end with `trailers`.
+    #[inline]
+    pub fn with_trailers(trailers: Fields) -> Self {
+        Self {
+            trailers: Some(Box::new(trailers)),
+        }
+    }
+
+    /// An end with `trailers`, when there are any.
+    #[inline]
+    pub fn from_trailers(trailers: Option<Fields>) -> Self {
+        Self {
+            trailers: trailers.map(Box::new),
+        }
+    }
+
     /// The trailer fields, when the body has any.
-    pub trailers: Option<Fields>,
+    #[inline]
+    pub fn trailers(&self) -> Option<&Fields> {
+        self.trailers.as_deref()
+    }
+
+    /// Take the trailer fields, leaving an end without them.
+    #[inline]
+    pub fn take_trailers(&mut self) -> Option<Fields> {
+        self.trailers.take().map(|trailers| *trailers)
+    }
+
+    /// The trailer fields, when the body has any.
+    #[inline]
+    pub fn into_trailers(self) -> Option<Fields> {
+        self.trailers.map(|trailers| *trailers)
+    }
 }

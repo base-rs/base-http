@@ -48,9 +48,7 @@ fn reader(test: impl AsyncFnOnce(Sample<BodyReader>)) {
         writer
             .write(
                 &mut BodyBuffer::new(),
-                Some(End {
-                    trailers: Some(fields),
-                }),
+                Some(End::with_trailers(fields)),
                 &never,
             )
             .await

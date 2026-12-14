@@ -261,7 +261,7 @@ impl BodyWriter {
     ) -> Result<(), BodyError> {
         cancellation.check()?;
         let (end, mut trailers) = match end {
-            Some(End { trailers }) => (true, trailers),
+            Some(end) => (true, end.into_trailers()),
             None => (false, None),
         };
         // An empty buffer queues nothing, but fails as any write would once

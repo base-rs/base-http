@@ -399,9 +399,7 @@ fn the_body_length_overrides_a_contradicted_typed_declaration() {
 
 // The end of a body, with a trailer.
 fn trailer() -> Option<End> {
-    Some(End {
-        trailers: Some(fields(&[("x-digest", b"1")])),
-    })
+    Some(End::with_trailers(fields(&[("x-digest", b"1")])))
 }
 
 // With nothing batched, an imperative write sends a buffer's data from where it is, in one write: a chunk's framing is put around data in a writing buffer's own buffer, while given data, or a buffer without room in front, is copied with its framing, and a chunked body's last data is batched with its end.
@@ -581,9 +579,7 @@ fn http_11_requests_of_known_length_drop_their_trailers() {
         // Dropped trailers are still validated.
         writer.begin_request(&metadata, &never).await.unwrap();
         writer.write(&mut data(b"hi"), None, &never).await.unwrap();
-        let forbidden = Some(End {
-            trailers: Some(fields(&[("content-length", b"2")])),
-        });
+        let forbidden = Some(End::with_trailers(fields(&[("content-length", b"2")])));
         assert!(
             writer
                 .write(&mut BodyBuffer::new(), forbidden, &never)

@@ -237,7 +237,7 @@ pub async fn collect_into<B: ReadableBody>(
             let n = data.len();
             buffer.advance(n);
         }
-        if let Some(End { trailers }) = next.end {
+        if let Some(trailers) = next.end.map(End::into_trailers) {
             collected.trailers = trailers;
             return Ok(collected);
         }

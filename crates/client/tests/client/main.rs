@@ -342,7 +342,7 @@ fn interim_responses_and_trailers_preserve_order() {
                 bytes.extend_from_slice(data);
                 buffer.advance(data.len());
             }
-            if let Some(End { trailers }) = next.end {
+            if let Some(trailers) = next.end.map(End::into_trailers) {
                 if let Some(fields) = trailers {
                     headers.append_trailers(fields).unwrap();
                 }

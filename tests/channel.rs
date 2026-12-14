@@ -313,9 +313,7 @@ fn trailers_larger_than_the_byte_limit_fail_with_chunk_too_large() {
         let cancel = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(4, 8);
         // Trailers count their names and values against the byte limit.
-        let end = Some(End {
-            trailers: Some(trailers("x", "1234")),
-        });
+        let end = Some(End::with_trailers(trailers("x", "1234")));
         assert!(matches!(
             writer.write(&mut BodyBuffer::new(), end, &cancel).await,
             Err(BodyError::ChunkTooLarge {
@@ -326,9 +324,7 @@ fn trailers_larger_than_the_byte_limit_fail_with_chunk_too_large() {
         // Refused with data, the write queues none of it, and leaves it in
         // the buffer.
         let mut data = BodyBuffer::from(vec![9u8; 2]);
-        let end = Some(End {
-            trailers: Some(trailers("x", "1234")),
-        });
+        let end = Some(End::with_trailers(trailers("x", "1234")));
         assert!(matches!(
             writer.write(&mut data, end, &cancel).await,
             Err(BodyError::ChunkTooLarge { .. })
@@ -373,9 +369,7 @@ fn trailers_are_delivered_with_the_end() {
         writer
             .write(
                 &mut BodyBuffer::new(),
-                Some(End {
-                    trailers: Some(trailers("x-check", "1")),
-                }),
+                Some(End::with_trailers(trailers("x-check", "1"))),
                 &cancel,
             )
             .await
@@ -385,11 +379,8 @@ fn trailers_are_delivered_with_the_end() {
         let mut buffer = BodyBuffer::new();
         let (data, next) = read_once(&mut body, &mut buffer, &cancel).await;
         assert_eq!(data, b"hello");
-        let Some(End {
-            trailers: Some(trailers),
-        }) = next.end
-        else {
-            panic!("trailers with the end: {next:?}");
+        let Some(trailers) = next.end.and_then(End::into_trailers) else {
+            panic!("trailers with the end");
         };
         assert_eq!(trailers.values("x-check").next(), Some(&b"1"[..]));
         // Trailers come once; a later read reports the end without them.
@@ -406,9 +397,7 @@ fn an_end_with_trailers_waits_for_room() {
         writer.write_all(&[1; 4], &never).await.unwrap();
         {
             let mut buffer = BodyBuffer::new();
-            let end = Some(End {
-                trailers: Some(trailers("x", "1")),
-            });
+            let end = Some(End::with_trailers(trailers("x", "1")));
             let mut pending = pin!(writer.write(&mut buffer, end, &never));
             assert!(poll_once(pending.as_mut()).await.is_none());
         }
@@ -420,9 +409,7 @@ fn an_end_with_trailers_waits_for_room() {
         writer
             .write(
                 &mut BodyBuffer::new(),
-                Some(End {
-                    trailers: Some(trailers("x", "1")),
-                }),
+                Some(End::with_trailers(trailers("x", "1"))),
                 &never,
             )
             .await
@@ -435,11 +422,8 @@ fn an_end_with_trailers_waits_for_room() {
         ));
         let next = body.read(&mut buffer, usize::MAX, &never).await.unwrap();
         assert!(buffer.is_empty());
-        let Some(End {
-            trailers: Some(trailers),
-        }) = next.end
-        else {
-            panic!("trailers with the end: {next:?}");
+        let Some(trailers) = next.end.and_then(End::into_trailers) else {
+            panic!("trailers with the end");
         };
         assert_eq!(trailers.values("x").next(), Some(&b"1"[..]));
     });
@@ -635,9 +619,7 @@ fn forwarding_through_the_writable_trait_moves_data_and_trailers_without_a_copy(
         producer
             .write(
                 &mut BodyBuffer::new(),
-                Some(End {
-                    trailers: Some(fields),
-                }),
+                Some(End::with_trailers(fields)),
                 &cancel,
             )
             .await
@@ -672,11 +654,8 @@ fn forwarding_through_the_writable_trait_moves_data_and_trailers_without_a_copy(
         let next = output.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
         assert_eq!(buffer.data().as_ptr(), data_pointer);
         assert_eq!(buffer.len(), 2048);
-        let Some(End {
-            trailers: Some(trailers),
-        }) = next.end
-        else {
-            panic!("trailers with the end: {next:?}");
+        let Some(trailers) = next.end.and_then(End::into_trailers) else {
+            panic!("trailers with the end");
         };
         assert_eq!(trailers.pairs()[0].value().as_ptr(), field_pointer);
     });
@@ -692,9 +671,7 @@ fn messages_deliver_trailers_without_mutating_the_initial_head() {
         writer
             .write(
                 &mut BodyBuffer::new(),
-                Some(End {
-                    trailers: Some(trailers("x-tail", "tail")),
-                }),
+                Some(End::with_trailers(trailers("x-tail", "tail"))),
                 &cancel,
             )
             .await
@@ -705,11 +682,8 @@ fn messages_deliver_trailers_without_mutating_the_initial_head() {
             .await
             .unwrap();
         assert!(buffer.is_empty());
-        let Some(End {
-            trailers: Some(fields),
-        }) = next.end
-        else {
-            panic!("owned trailers: {next:?}");
+        let Some(fields) = next.end.and_then(End::into_trailers) else {
+            panic!("owned trailers");
         };
         assert!(!request.fields.contains("x-tail"));
         assert_eq!(request.fields.len(), 1);

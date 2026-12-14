@@ -10,7 +10,7 @@ mod readable;
 mod writable;
 
 use base_http::body::{
-    BodyBuffer, BodyError, BufferedBody, EmptyBody, HeadBody, Read, ReadableBody, SharedBytes,
+    BodyBuffer, BodyError, BufferedBody, EmptyBody, End, HeadBody, Read, ReadableBody, SharedBytes,
 };
 use base_scheduler::{Cancellation, Cancelled};
 use futures_lite::future::block_on;
@@ -23,7 +23,7 @@ async fn next_chunk<B: ReadableBody>(
 ) -> Result<(Vec<u8>, bool), B::Error> {
     let mut buffer = BodyBuffer::new();
     let next = body.read(&mut buffer, usize::MAX, cancellation).await?;
-    assert!(next.end.as_ref().is_none_or(|end| end.trailers.is_none()));
+    assert!(next.end.as_ref().is_none_or(|end| end.trailers().is_none()));
     let mut data = Vec::new();
     while !buffer.is_empty() {
         let chunk = buffer.data();
@@ -331,4 +331,25 @@ fn static_bodies_exclude_trailers_and_borrowing_preserves_the_capability() {
     assert!(!borrowed(BufferedBody::from(b"hello".to_vec())));
     let (body, _writer) = base_http::body::BodyReader::bounded(128, 4);
     assert!(borrowed(body));
+}
+
+#[test]
+fn an_end_keeps_its_trailers_behind_one_word() {
+    assert_eq!(std::mem::size_of::<End>(), std::mem::size_of::<usize>());
+    assert_eq!(
+        std::mem::size_of::<Read>(),
+        3 * std::mem::size_of::<usize>()
+    );
+    let fields = base_http::Fields::try_from_pairs([("x-checksum", "1")]).unwrap();
+    let mut end = End::from_trailers(Some(fields.clone()));
+    assert_eq!(end, End::with_trailers(fields.clone()));
+    assert_eq!(end.take_trailers(), Some(fields.clone()));
+    assert_eq!((end.trailers(), end.clone()), (None, End::new()));
+    assert_eq!(
+        Read::last(2, Some(fields.clone()))
+            .end
+            .and_then(End::into_trailers),
+        Some(fields)
+    );
+    assert_eq!(Read::last(2, None).end, Some(End::default()));
 }

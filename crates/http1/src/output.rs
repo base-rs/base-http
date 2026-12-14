@@ -70,7 +70,8 @@ fn checked_read(
     }
     match read.end {
         None => Ok(false),
-        Some(End { trailers }) => {
+        Some(end) => {
+            let trailers = end.into_trailers();
             encoding.finish(trailers)?;
             Ok(true)
         }
@@ -865,7 +866,8 @@ impl BodyEncoder {
         }
         let end = match end {
             None => false,
-            Some(End { trailers }) => {
+            Some(end) => {
+                let trailers = end.into_trailers();
                 self.finish(trailers)?;
                 true
             }
@@ -1335,7 +1337,10 @@ mod tests {
 
     // A buffer holding `data`, and the end with `trailers`.
     fn ended(data: &[u8], trailers: Option<Fields>) -> (BodyBuffer, Option<End>) {
-        (BodyBuffer::from(data.to_vec()), Some(End { trailers }))
+        (
+            BodyBuffer::from(data.to_vec()),
+            Some(End::from_trailers(trailers)),
+        )
     }
 
     #[test]
@@ -1385,9 +1390,7 @@ mod tests {
             .unwrap();
         block_on(writer.write(
             &mut BodyBuffer::new(),
-            Some(End {
-                trailers: Some(trailers),
-            }),
+            Some(End::with_trailers(trailers)),
             &never,
         ))
         .unwrap();

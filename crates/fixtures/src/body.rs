@@ -78,7 +78,7 @@ pub async fn collect_into<B: ReadableBody>(
             buffer.advance(n);
         }
         if let Some(end) = read.end {
-            collected.trailers = end.trailers;
+            collected.trailers = end.into_trailers();
             return Ok(collected);
         }
     }

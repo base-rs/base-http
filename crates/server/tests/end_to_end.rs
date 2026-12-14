@@ -70,7 +70,7 @@ impl<'h> Handler<'h, ServerContext> for Collect {
                 .await
                 .map_err(io::Error::other)?;
             drain(&mut buffer, &mut data);
-            if let Some(End { trailers }) = next.end {
+            if let Some(trailers) = next.end.map(End::into_trailers) {
                 if let Some(fields) = trailers {
                     headers.append_trailers(fields).map_err(io::Error::other)?
                 }
@@ -375,9 +375,7 @@ impl<'h> Handler<'h, ServerContext> for Trailed {
         writer
             .write(
                 &mut BodyBuffer::new(),
-                Some(End {
-                    trailers: Some(trailers),
-                }),
+                Some(End::with_trailers(trailers)),
                 cancellation,
             )
             .await
@@ -1158,7 +1156,7 @@ impl<'h> Handler<'h, ServerContext> for Racing {
             };
             let next = read.map_err(io::Error::other)?;
             drain(&mut buffer, &mut data);
-            if let Some(End { trailers }) = next.end {
+            if let Some(trailers) = next.end.map(End::into_trailers) {
                 if let Some(fields) = trailers {
                     for field in fields.pairs() {
                         data.extend_from_slice(field.value());

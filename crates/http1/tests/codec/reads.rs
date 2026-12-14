@@ -103,7 +103,7 @@ async fn read_checked<B: ReadableBody<Error = Error>>(
         }
         collected.data.extend_from_slice(buffer.data_mut());
         buffer.advance(length);
-        if let Some(End { trailers }) = next.end {
+        if let Some(trailers) = next.end.map(End::into_trailers) {
             collected.trailers = trailers;
             return Ok(collected);
         }
@@ -401,7 +401,7 @@ fn try_read_expecting_at<B: ReadableBody<Error = Error>>(
             assert_eq!(next.is_end(), end);
             let n = buffer.len();
             buffer.advance(n);
-            next.end.and_then(|end| end.trailers)
+            next.end.and_then(End::into_trailers)
         }
         None => {
             assert!(next.is_none(), "{next:?}");

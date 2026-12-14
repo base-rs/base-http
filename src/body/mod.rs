@@ -50,7 +50,7 @@
 //!         }
 //!         if let Some(end) = read.end {
 //!             // Forward the trailers, inspect them, or collect them.
-//!             assert!(end.trailers.is_none());
+//!             assert!(end.trailers().is_none());
 //!             break;
 //!         }
 //!     }
