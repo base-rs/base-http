@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.123536,
+  "client_cpu_us_per_request": 337.06920634920635,
+  "client_involuntary_switches_per_request": 0.0004761904761904762,
+  "client_system_us_per_request": 228.36523809523808,
+  "client_user_us_per_request": 108.70396825396826,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000709812,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 3000.319,
+    "mean": 793.524947301588,
+    "p50": 772.095,
+    "p90": 899.583,
+    "p99": 1215.487
+  },
+  "requests": 6300,
+  "requests_per_second": 1259.8211527655826,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1189,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:56873",
+    "--identity",
+    "/tmp/base-http-client-identity-70za0phz",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-70za0phz",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7489,
+    "system_seconds": 2.583726,
+    "user_seconds": 0.740954
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:35515",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 443.9417812792095,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7489
+  },
+  "server_cpu_seconds_including_warmup": 5.849380999999994
+}

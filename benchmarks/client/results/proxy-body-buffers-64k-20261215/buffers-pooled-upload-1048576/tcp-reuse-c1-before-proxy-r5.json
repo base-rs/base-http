@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.171706,
+  "client_cpu_us_per_request": 332.01437089130104,
+  "client_involuntary_switches_per_request": 0.00030576364470264486,
+  "client_system_us_per_request": 222.4260816388931,
+  "client_user_us_per_request": 109.58828925240789,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000503537,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 3104.767,
+    "mean": 764.228999847118,
+    "p50": 766.463,
+    "p90": 816.639,
+    "p99": 875.519
+  },
+  "requests": 6541,
+  "requests_per_second": 1308.0682678457226,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1282,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:44079",
+    "--identity",
+    "/tmp/base-http-client-identity-inx3vq1a",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-inx3vq1a",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7823,
+    "system_seconds": 2.663696,
+    "user_seconds": 0.73208
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:42059",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 434.07592995014693,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7823
+  },
+  "server_cpu_seconds_including_warmup": 6.021447999999964
+}

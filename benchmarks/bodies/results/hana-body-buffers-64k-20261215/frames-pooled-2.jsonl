@@ -1,0 +1,11 @@
+{"case":"read-length","size":16384,"units":295,"ns_per_unit":3392770.17,"gib_per_second":18.422,"reads_per_unit":4097.00,"writes_per_unit":0.00}
+{"case":"read-length","size":65536,"units":313,"ns_per_unit":3201865.09,"gib_per_second":19.520,"reads_per_unit":1025.00,"writes_per_unit":0.00}
+{"case":"read-chunked-8k","size":16384,"units":209,"ns_per_unit":4800630.58,"gib_per_second":13.019,"reads_per_unit":4101.00,"writes_per_unit":0.00}
+{"case":"read-chunked-8k","size":65536,"units":210,"ns_per_unit":4783501.76,"gib_per_second":13.066,"reads_per_unit":4101.00,"writes_per_unit":0.00}
+{"case":"read-chunked-64k","size":16384,"units":259,"ns_per_unit":3862472.30,"gib_per_second":16.181,"reads_per_unit":4097.00,"writes_per_unit":0.00}
+{"case":"read-chunked-64k","size":65536,"units":270,"ns_per_unit":3708484.40,"gib_per_second":16.853,"reads_per_unit":2049.00,"writes_per_unit":0.00}
+{"case":"channel-64","size":64,"units":6,"ns_per_unit":196748688.00,"gib_per_second":0.318,"reads_per_unit":1.00,"writes_per_unit":65536.00}
+{"case":"channel-1024","size":1024,"units":59,"ns_per_unit":17137798.69,"gib_per_second":3.647,"reads_per_unit":1.00,"writes_per_unit":4096.00}
+{"case":"channel-4096","size":4096,"units":114,"ns_per_unit":8829154.43,"gib_per_second":7.079,"reads_per_unit":1.00,"writes_per_unit":4096.00}
+{"case":"channel-8192","size":8192,"units":167,"ns_per_unit":6004290.59,"gib_per_second":10.409,"reads_per_unit":1.00,"writes_per_unit":4096.00}
+{"case":"channel-16384","size":16384,"units":239,"ns_per_unit":4189340.36,"gib_per_second":14.919,"reads_per_unit":1.00,"writes_per_unit":4096.00}

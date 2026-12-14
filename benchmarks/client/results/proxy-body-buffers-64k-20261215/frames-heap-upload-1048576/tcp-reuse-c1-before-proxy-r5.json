@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.2282669999999998,
+  "client_cpu_us_per_request": 348.3844590368981,
+  "client_involuntary_switches_per_request": 0.03861788617886179,
+  "client_system_us_per_request": 228.34287054409006,
+  "client_user_us_per_request": 120.041588492808,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000639268,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 1828.863,
+    "mean": 781.5944965603509,
+    "p50": 776.191,
+    "p90": 849.407,
+    "p99": 1024.511
+  },
+  "requests": 6396,
+  "requests_per_second": 1279.0364705827049,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1238,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:44551",
+    "--identity",
+    "/tmp/base-http-client-identity-gkl2awge",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-gkl2awge",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7634,
+    "system_seconds": 2.639567,
+    "user_seconds": 0.777207
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:42891",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 447.57322504584755,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7634
+  },
+  "server_cpu_seconds_including_warmup": 5.9785870000000045
+}

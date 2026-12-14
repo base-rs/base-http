@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.171457,
+  "client_cpu_us_per_request": 334.1731301939058,
+  "client_involuntary_switches_per_request": 0.0007694675284702986,
+  "client_system_us_per_request": 228.88011695906437,
+  "client_user_us_per_request": 105.2930132348415,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000600039,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 2070.527,
+    "mean": 769.3291277316099,
+    "p50": 771.071,
+    "p90": 825.343,
+    "p99": 891.391
+  },
+  "requests": 6498,
+  "requests_per_second": 1299.4440565775471,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1264,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:59805",
+    "--identity",
+    "/tmp/base-http-client-identity-inx3vq1a",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-inx3vq1a",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7762,
+    "system_seconds": 2.662284,
+    "user_seconds": 0.78446
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:35927",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 444.05359443442416,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7762
+  },
+  "server_cpu_seconds_including_warmup": 6.101530000000025
+}

@@ -1,0 +1,67 @@
+{
+  "client_cpu_seconds": 3.541949,
+  "client_cpu_us_per_request": 12.788296842956587,
+  "client_involuntary_switches_per_request": 2.166315242194044e-05,
+  "client_system_us_per_request": 5.8718082955431665,
+  "client_user_us_per_request": 6.91648854741342,
+  "client_voluntary_switches_per_request": 0.6145186447531845,
+  "concurrency": 32,
+  "elapsed_seconds": 5.001131213,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 9576.447,
+    "mean": 577.4437886831687,
+    "p50": 569.343,
+    "p90": 602.111,
+    "p99": 698.879
+  },
+  "requests": 276968,
+  "requests_per_second": 55381.07044263228,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 54667,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:41347",
+    "--identity",
+    "/tmp/base-http-client-identity-jhs79feo",
+    "--concurrency",
+    "32",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-jhs79feo"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 331635,
+    "system_seconds": 2.322563,
+    "user_seconds": 2.499533
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:42707",
+    "--concurrency",
+    "32"
+  ],
+  "proxy_cpu_us_per_request": 14.540371191219263,
+  "server": {
+    "connections": 32,
+    "failures": 0,
+    "requests": 331635
+  },
+  "server_cpu_seconds_including_warmup": 2.863218999999999
+}

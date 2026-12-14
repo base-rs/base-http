@@ -45,3 +45,20 @@ Instruction counts below are user instructions per unit from `perf stat`. Sample
 - **64 KiB responses** still run 3.4–3.9% more instructions than `main`. That comes from the given segment's handle (a clone, a list push and pop) and from `Read`, 88 bytes because `End` holds its `Fields` inline, moved through the read and its check. Owned 64 KiB responses cost 5.3% more than both `main` and `buffer-frames`, apart; profiling has not explained why.
 - **Forwarding a `Content-Length` body** runs 17.7% more instructions than `main` but no more cycles, since copying 64 MiB dominates.
 - **1 MiB responses** lost the first round's 2.7–4.4% margin over the new build. The first storage's size moves them: with the read size as first storage again, they recover and 64 KiB responses cost 5.4–7.5% more, all apart. `perf stat` counts the same instructions, cycles, and cache and TLB misses for 1 MiB responses in all three builds, so where the storage lies affects the timed process's 1 MiB copy, not work per message. It is not isolated.
+
+## The 64 KiB round
+
+The user asked on 2026-12-15 for one more round on 64 KiB responses, which ran 3.4–3.9% more instructions than `main` and owned ones 5.1% more time than `buffer-frames`. The same method, instructions per response for static, shared and owned 64 KiB responses:
+
+| Change | Static | Owned | `main` static / owned |
+|---|---|---|---|
+| Before the round | 4,288 | 4,836 | 4,121 / 4,650 |
+| An end's trailers behind a box, so `Read` is 24 bytes, not 88 | 4,301 | 4,836 | |
+| `SharedBytesList` keeps its first segment inline | 4,208 | 4,766 | |
+| A buffered body of one chunk built directly, not through `new`'s iterator | 4,186 | 4,705 | 4,125 / 4,648 |
+
+- **Boxing the trailers** left 64 KiB responses unchanged, so `Read`'s size was not their cost; it did cut every read: 64-byte channel writes from 1,526M to 1,471M instructions per unit, below `main`'s 1,550M, and chunked 8 KiB reads from 15.10M to 14.89M.
+- **The inline first segment.** Samples put a third of `BufferedBody::try_read` on the queue's `push_back` of the 64-byte handle and a tenth of `discard_batch` on its pop. A list of one segment, a response's single chunk, now never touches its queue. 4 KiB channel writes also drop from 47.0M to 44.9M instructions.
+- **Building a one-chunk body.** `BufferedBody::from(Vec)` ran 92 sampled instructions against `main`'s 41, through the iterator in `new`, moving the 64-byte handle; `buffer-frames` ran 98, so this was the owned gap to it in instructions.
+- **Not kept:** emptying without reading the block's header for its capacity changed nothing measurable, the header being in cache, and was reverted.
+- **Left:** about 1.5% more instructions than `main`, spread over the read, its check, the send and the discard, none above 2% of a response. The owned case's remaining time is placement: run alone, its case takes 2,768–2,826 ns against `main`'s 2,697–2,806 and `buffer-frames`' 3,081–3,110, with the same cache, LLC and TLB misses, while in the full benchmark, after the cases before it, it is 7.1% slower than `main`, apart.

@@ -1,0 +1,73 @@
+{
+  "client_cpu_seconds": 1.550942,
+  "client_cpu_us_per_request": 349.23260526908354,
+  "client_involuntary_switches_per_request": 0.00022517451024544022,
+  "client_system_us_per_request": 240.2283269533889,
+  "client_user_us_per_request": 109.00427831569468,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000957309,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 1924.095,
+    "mean": 1125.8122548975464,
+    "p50": 1082.367,
+    "p90": 1400.831,
+    "p99": 1512.447
+  },
+  "requests": 4441,
+  "requests_per_second": 888.0299761823061,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 871,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:40533",
+    "--identity",
+    "/tmp/base-http-client-identity-h6cyn0cs",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576",
+    "--chunked"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-h6cyn0cs",
+    "--upload",
+    "1048576",
+    "--chunked"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 5312,
+    "system_seconds": 2.6124639999999997,
+    "user_seconds": 0.913534
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:33931",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 663.7797439759036,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 5312
+  },
+  "server_cpu_seconds_including_warmup": 6.685255999999981
+}

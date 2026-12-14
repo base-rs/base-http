@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.209223,
+  "client_cpu_us_per_request": 333.8707873658758,
+  "client_involuntary_switches_per_request": 0.000755629439322956,
+  "client_system_us_per_request": 230.44748375396705,
+  "client_user_us_per_request": 103.42330361190872,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000693314,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 1864.703,
+    "mean": 755.5124461236213,
+    "p50": 758.271,
+    "p90": 807.423,
+    "p99": 854.015
+  },
+  "requests": 6617,
+  "requests_per_second": 1323.2165190924563,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1290,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:48251",
+    "--identity",
+    "/tmp/base-http-client-identity-70za0phz",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-70za0phz",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7907,
+    "system_seconds": 2.73909,
+    "user_seconds": 0.787669
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:33949",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 446.0299734412546,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7907
+  },
+  "server_cpu_seconds_including_warmup": 5.908957999999998
+}
