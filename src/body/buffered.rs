@@ -87,6 +87,19 @@ impl BufferedBody {
         }
     }
 
+    // A body of one chunk, built without walking an iterator.
+    #[inline]
+    fn one(chunk: SharedBytes) -> Self {
+        let length = u64::try_from(chunk.len()).ok();
+        Self {
+            chunks: Chunks::One(chunk),
+            index: 0,
+            offset: 0,
+            ended: false,
+            length,
+        }
+    }
+
     /// All original chunks, including data already read.
     pub fn chunks(&self) -> &[SharedBytes] {
         self.chunks.as_slice()
@@ -200,8 +213,9 @@ impl Default for BufferedBody {
 macro_rules! from_chunk {
     ($($type:ty),*) => {
         $(impl From<$type> for BufferedBody {
+            #[inline]
             fn from(chunk: $type) -> Self {
-                Self::new([chunk])
+                Self::one(chunk.into())
             }
         })*
     };
@@ -210,8 +224,9 @@ macro_rules! from_chunk {
 from_chunk!(SharedBytes, Vec<u8>, String, &'static [u8], &'static str);
 
 impl<const N: usize> From<&'static [u8; N]> for BufferedBody {
+    #[inline]
     fn from(chunk: &'static [u8; N]) -> Self {
-        Self::new([chunk])
+        Self::one(chunk.into())
     }
 }
 
