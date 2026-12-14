@@ -25,6 +25,8 @@ mod decoder;
 mod encoder;
 mod error;
 mod frame;
+#[cfg(test)]
+mod input;
 mod mask;
 mod utf8;
 

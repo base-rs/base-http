@@ -16,6 +16,9 @@ publish = false
 [dependencies]
 
 [dev-dependencies]
+# The prototype of the fourth step's input reads into a base-buffer buffer.
+base-buffer = "0.1"
+futures-lite = "2.6.1"
 tungstenite = { version = "0.30.0", default-features = false }
 
 # The differential oracle compares the decoder with tungstenite.
