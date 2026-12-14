@@ -144,7 +144,7 @@ pub trait WritableBody: Send {
 
 ### Bodies that hold their data
 
-- **`BufferedBody`** gives its chunks as shared or static data, taken by their handle, so it rewinds. Owned chunks, such as the default `Vec<u8>`, are held as `SharedBytes` once, when the body is built, without a copy, and shared with each read, so that a rewindable response is written from where it is rather than cloned. A read with a limit shorter than the chunk gives the chunk's front and keeps an offset into it, so the next read gives the rest. It provides `try_read`, since its data is always ready. `HeadBody` and `EmptyBody` return the end.
+- **`BufferedBody`** gives its chunks as shared or static data, taken by their handle, so it rewinds. Owned chunks, such as the default `Vec<u8>`, are held as `SharedBytes` once, when the body is built, without a copy, and shared with each read, so that a rewindable response is written from where it is rather than cloned. A read with a limit shorter than the chunk gives the chunk's front and keeps an offset into it, so the next read gives the rest. It provides `try_read`, since its data is always ready. Once a read has reported its end, or the body was closed, reads keep returning the end and `write` refuses more chunks, until the body is rewound or cleared. `HeadBody` and `EmptyBody` return the end.
 - **The channel**, `BodyReader` and `BodyWriter`, keeps a queue of the `SharedBytes` it took from buffers with `take_front`, and gives the front of it to the reader's buffer, splitting a piece longer than the read's limit and leaving the rest queued. A producer's given data moves without a copy; its own data is shared when a piece is large and copied when small, so a queued piece never keeps a whole block of the producer's storage alive, and a channel's memory stays near its byte limit. Data is queued in pieces that fit the byte limit, however the buffer holds it: a front segment that fits waits for room and is queued whole, and a longer one is taken in views of the same bytes, so the same data is never accepted or refused according to how the buffer stores it. The byte limit counts data bytes and trailer name and value bytes, not the storage they keep; only trailers larger than the limit are refused.
 
 ### HTTP/1 bodies
@@ -410,6 +410,10 @@ Decided by the user on 2026-12-14: `ReadableBody::read` takes the buffer and a l
 ### The writer's head and body buffers
 
 Decided by the user on 2026-12-14: HTTP/1's writer keeps a `StreamBuffer` for heads, framing and trailers and a `BodyBuffer` for the body, and sends the head, the chunk's size line, the body's segments, its closing CRLF and the ending in one vectored write; batching ready reads into one chunk stays the writer's. The fixes of the final review round stay: the ending goes in the same write, a flush refuses poisoned output, and `write_response`'s future stays small. It supersedes the decision on the writer's frame as its batch buffer.
+
+### Writers read without a limit
+
+Decided by the user on 2026-12-14: HTTP/1's writer and the client's upload read bodies with no limit, `usize::MAX`, rather than the batch size. A body holding its data then gives each chunk whole, without a copy, so a large cached or static response is one chunk sent from where it is rather than many chunks of 16 KiB each with framing and a write of their own; a body reading a source still reads at most its buffer's read size, and the batch size still decides when a batch is sent. A body that reports other than it added, or adds nothing without ending, fails the message, since the writer measures what each read added rather than trusting the report.
 
 ## Scope
 
