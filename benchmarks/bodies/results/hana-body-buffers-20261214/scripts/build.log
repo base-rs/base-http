@@ -1,0 +1,11 @@
+rustc 1.99.1 (58cf8f9c3 2026-10-13) (Arch Linux rust 1:1.99.1-1)
+main: name = "base-scheduler" version = "0.6.6" source = "registry+https://github.com/rust-lang/crates.io-index" 
+frames/base-http-buffers: name = "base-scheduler" version = "0.6.7" dependencies = [ 
+buffers/base-http-body-buffers: name = "base-scheduler" version = "0.6.8" source = "registry+https://github.com/rust-lang/crates.io-index" 
+996332537d21b0188e114dba9f40db4000601d796195a95cda024d7e586b9911  main/benchmarks/bodies/target/release/base-http-bodies-benchmark
+adc3a1d2d784c8807395e58378e62fec605904a62ac2b64916aae571824d4440  main/benchmarks/client/target/release/base-http-client-benchmark
+c69a8d9cfb9a51b22634e2ad0cf693cb1b18cbaaf1b9d2995aafa34cab1fcb43  frames/base-http-buffers/benchmarks/bodies/target/release/base-http-bodies-benchmark
+002d5f98eed7bab1e71ede982b65a44c862722b991f73157a8f97ee79235a1af  frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark
+ce8addd9acb84da8890de7521c061b20b6768b296c3f67b3389a2893376c4528  buffers/base-http-body-buffers/benchmarks/bodies/target/release/base-http-bodies-benchmark
+8d1774b88fbf0f9c1dfb0666af014a19236b6042d6a12b5741e4eb727e91f894  buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark
+build-finished

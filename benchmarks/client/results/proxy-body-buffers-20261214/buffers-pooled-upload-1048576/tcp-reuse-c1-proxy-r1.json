@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.19261,
+  "client_cpu_us_per_request": 342.5953125,
+  "client_involuntary_switches_per_request": 0.00046875,
+  "client_system_us_per_request": 231.86703125,
+  "client_user_us_per_request": 110.72828125,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000655927,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 1732.607,
+    "mean": 781.124359999999,
+    "p50": 774.655,
+    "p90": 837.631,
+    "p99": 1185.791
+  },
+  "requests": 6400,
+  "requests_per_second": 1279.8321047134102,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1231,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:45379",
+    "--identity",
+    "/tmp/base-http-client-identity-y76v9rj4",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-y76v9rj4",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7631,
+    "system_seconds": 2.640757,
+    "user_seconds": 0.767743
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:34079",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 446.6649194076791,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7631
+  },
+  "server_cpu_seconds_including_warmup": 6.055784999999986
+}

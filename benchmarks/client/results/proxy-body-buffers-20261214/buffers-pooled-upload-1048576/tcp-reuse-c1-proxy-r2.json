@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.209696,
+  "client_cpu_us_per_request": 337.87400611620797,
+  "client_involuntary_switches_per_request": 0.0009174311926605505,
+  "client_system_us_per_request": 229.87064220183487,
+  "client_user_us_per_request": 108.00336391437308,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000409999,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 1350.655,
+    "mean": 764.3720415902143,
+    "p50": 767.487,
+    "p90": 818.175,
+    "p99": 870.911
+  },
+  "requests": 6540,
+  "requests_per_second": 1307.8927530558278,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1254,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:33631",
+    "--identity",
+    "/tmp/base-http-client-identity-y76v9rj4",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-y76v9rj4",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7794,
+    "system_seconds": 2.698049,
+    "user_seconds": 0.754287
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:37403",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 442.94790864767776,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7794
+  },
+  "server_cpu_seconds_including_warmup": 6.092846999999992
+}

@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.224246,
+  "client_cpu_us_per_request": 354.4615139442231,
+  "client_involuntary_switches_per_request": 0.0007968127490039841,
+  "client_system_us_per_request": 237.65896414342635,
+  "client_user_us_per_request": 116.8025498007968,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000032424,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 6029.311,
+    "mean": 796.5753115537831,
+    "p50": 786.943,
+    "p90": 870.399,
+    "p99": 1142.783
+  },
+  "requests": 6275,
+  "requests_per_second": 1254.9918616287757,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1092,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:57513",
+    "--identity",
+    "/tmp/base-http-client-identity-4itpofqt",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-4itpofqt",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7367,
+    "system_seconds": 2.581255,
+    "user_seconds": 0.726416
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:37511",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 448.98479706800595,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7367
+  },
+  "server_cpu_seconds_including_warmup": 5.959095999999988
+}
