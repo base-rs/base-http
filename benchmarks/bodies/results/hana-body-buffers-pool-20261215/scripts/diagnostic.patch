@@ -1,0 +1,33 @@
+--- buffers/base-http-body-buffers/benchmarks/bodies/src/main.rs	2026-12-14 18:32:29.505247205 +1300
++++ diag/buffers/base-http-body-buffers/benchmarks/bodies/src/main.rs	2026-12-15 11:05:32.523972011 +1300
+@@ -144,7 +144,9 @@
+ }
+ 
+ fn selected(case: &str) -> bool {
+-    case.contains(&std::env::args().nth(2).unwrap_or_default())
++    // Diagnostic: alternatives separated by commas.
++    let filter = std::env::args().nth(2).unwrap_or_default();
++    filter.split(',').any(|part| case.contains(part))
+ }
+ 
+ // Run `round` until `budget` passes, each returning units and bytes, and
+--- buffers/base-http-body-buffers/benchmarks/client/run.py	2026-12-14 14:05:59.860666169 +1300
++++ diag/buffers/base-http-body-buffers/benchmarks/client/run.py	2026-12-15 11:28:29.708182416 +1300
+@@ -4,6 +4,7 @@
+ import hashlib
+ import json
+ import os
++import shlex
+ from pathlib import Path
+ import platform
+ import random
+@@ -76,6 +77,9 @@
+             if tls:
+                 raise RuntimeError("the proxy forwards cleartext only")
+             proxy_cmd = [str(client_binary), "proxy", "--origin", address, "--concurrency", str(concurrency)]
++            # Diagnostic: a command to run the proxy under, such as perf record.
++            if os.environ.get("PROXY_WRAP"):
++                proxy_cmd = shlex.split(os.environ["PROXY_WRAP"]) + proxy_cmd
+             proxy = subprocess.Popen(proxy_cmd, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, preexec_fn=pinned(proxy_cpus))
+             selector = selectors.DefaultSelector()

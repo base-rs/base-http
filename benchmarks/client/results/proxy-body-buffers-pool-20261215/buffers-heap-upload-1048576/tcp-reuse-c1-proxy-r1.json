@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.276612,
+  "client_cpu_us_per_request": 339.69143539242015,
+  "client_involuntary_switches_per_request": 0.009101760668457177,
+  "client_system_us_per_request": 235.225753506416,
+  "client_user_us_per_request": 104.46568188600418,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000414478,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 2459.647,
+    "mean": 745.8178788421372,
+    "p50": 746.495,
+    "p90": 799.231,
+    "p99": 849.919
+  },
+  "requests": 6702,
+  "requests_per_second": 1340.288895947797,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1295,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:42229",
+    "--identity",
+    "/tmp/base-http-client-identity-ehbylmg0",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-ehbylmg0",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7997,
+    "system_seconds": 2.6912619999999996,
+    "user_seconds": 0.824016
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:44889",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 439.57459047142675,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7997
+  },
+  "server_cpu_seconds_including_warmup": 5.905976000000003
+}

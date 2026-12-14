@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 3.1222070000000004,
+  "client_cpu_us_per_request": 359.45279760534197,
+  "client_involuntary_switches_per_request": 0.0008058945429426663,
+  "client_system_us_per_request": 185.10246373474558,
+  "client_user_us_per_request": 174.35033387059636,
+  "client_voluntary_switches_per_request": 32.5985493898227,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000509158,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 940.543,
+    "mean": 575.5437476398799,
+    "p50": 568.319,
+    "p90": 617.983,
+    "p99": 682.495
+  },
+  "requests": 8686,
+  "requests_per_second": 1737.0231161568447,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1657,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:54835",
+    "--identity",
+    "/tmp/base-http-client-identity-27tbjebe",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--payload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-27tbjebe",
+    "--payload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 10343,
+    "system_seconds": 3.119539,
+    "user_seconds": 0.767371
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:33089",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 375.80102484772317,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 10343
+  },
+  "server_cpu_seconds_including_warmup": 1.322415999999997
+}

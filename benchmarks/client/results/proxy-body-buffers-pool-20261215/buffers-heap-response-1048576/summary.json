@@ -1,0 +1,126 @@
+[
+  {
+    "tls": false,
+    "fresh": false,
+    "concurrency": 1,
+    "implementation": "before-proxy",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 1677.1229147348947,
+      "min": 1597.730111450373,
+      "max": 1716.4816389786954
+    },
+    "client_cpu_us_per_request": {
+      "median": 364.26515814476807,
+      "min": 355.6299912379522,
+      "max": 370.6329596947293
+    },
+    "proxy_cpu_us_per_request": {
+      "median": 385.0891364902507,
+      "min": 374.1191240875912,
+      "max": 402.8349545026671
+    },
+    "p50_us_median": 584.703,
+    "p99_us_median": 707.583,
+    "accepted_connections": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  {
+    "tls": false,
+    "fresh": false,
+    "concurrency": 1,
+    "implementation": "proxy",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 1666.9794221392215,
+      "min": 1628.7642460187772,
+      "max": 1693.3206066313733
+    },
+    "client_cpu_us_per_request": {
+      "median": 372.71669089147287,
+      "min": 357.7785520255108,
+      "max": 379.6689587426327
+    },
+    "proxy_cpu_us_per_request": {
+      "median": 396.5254389465283,
+      "min": 386.6387665198238,
+      "max": 402.7150487930149
+    },
+    "p50_us_median": 585.727,
+    "p99_us_median": 717.823,
+    "accepted_connections": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  {
+    "tls": false,
+    "fresh": false,
+    "concurrency": 32,
+    "implementation": "before-proxy",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 1800.0427032323373,
+      "min": 1732.4479297967282,
+      "max": 1822.1883477211254
+    },
+    "client_cpu_us_per_request": {
+      "median": 381.99745293466225,
+      "min": 376.74018159938737,
+      "max": 383.10686759461635
+    },
+    "proxy_cpu_us_per_request": {
+      "median": 418.0915877640204,
+      "min": 412.2644456992283,
+      "max": 424.5399000185151
+    },
+    "p50_us_median": 17416.191,
+    "p99_us_median": 27213.823,
+    "accepted_connections": [
+      32,
+      32,
+      32,
+      32,
+      32
+    ]
+  },
+  {
+    "tls": false,
+    "fresh": false,
+    "concurrency": 32,
+    "implementation": "proxy",
+    "runs": 5,
+    "requests_per_second": {
+      "median": 1731.2259707163028,
+      "min": 1695.202127088855,
+      "max": 1780.0963309364395
+    },
+    "client_cpu_us_per_request": {
+      "median": 381.1993517017828,
+      "min": 378.13792706775564,
+      "max": 387.4877159985894
+    },
+    "proxy_cpu_us_per_request": {
+      "median": 426.7222601737094,
+      "min": 415.7772584183917,
+      "max": 427.7374409410857
+    },
+    "p50_us_median": 18464.767,
+    "p99_us_median": 20578.303,
+    "accepted_connections": [
+      32,
+      32,
+      32,
+      32,
+      32
+    ]
+  }
+]

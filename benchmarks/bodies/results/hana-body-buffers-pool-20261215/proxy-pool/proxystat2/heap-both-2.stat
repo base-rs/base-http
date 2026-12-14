@@ -1,0 +1,9 @@
+# started on Tue Dec 15 11:32:51 2026
+
+4907943086,,cycles:u,3430473640,57.00,,
+303925352,,L1-dcache-load-misses:u,3430947188,57.00,,
+1086812103,,L1-dcache-load-misses:k,3430641399,57.00,,
+39449414,,LLC-load-misses,3432135124,57.00,,
+7847646,,dTLB-load-misses,3432052961,57.00,,
+1447326,,dTLB-store-misses,3431213337,57.00,,
+525609920,,ld_blocks_partial.address_alias,3432201199,57.00,,

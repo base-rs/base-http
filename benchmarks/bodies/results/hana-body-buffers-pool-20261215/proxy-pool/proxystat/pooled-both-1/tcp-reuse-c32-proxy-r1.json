@@ -1,0 +1,82 @@
+{
+  "client_cpu_seconds": 2.726168,
+  "client_cpu_us_per_request": 51.06617963847523,
+  "client_involuntary_switches_per_request": 5.6195560550716494e-05,
+  "client_system_us_per_request": 28.504636133745436,
+  "client_user_us_per_request": 22.561543504729794,
+  "client_voluntary_switches_per_request": 0.7672567200524492,
+  "concurrency": 32,
+  "elapsed_seconds": 5.002410704,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 6365.183,
+    "mean": 2996.227903418561,
+    "p50": 2963.455,
+    "p90": 3172.351,
+    "p99": 3459.071
+  },
+  "requests": 53385,
+  "requests_per_second": 10671.854663455078,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 10208,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target-fp/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:40021",
+    "--identity",
+    "/tmp/base-http-client-identity-df9izuts",
+    "--concurrency",
+    "32",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--payload",
+    "65536",
+    "--upload",
+    "65536"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target-fp/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-df9izuts",
+    "--payload",
+    "65536",
+    "--upload",
+    "65536"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 63593,
+    "system_seconds": 3.396803,
+    "user_seconds": 1.431498
+  },
+  "proxy_command": [
+    "perf",
+    "stat",
+    "-x,",
+    "-e",
+    "cycles:u,cycles:k,instructions:u,instructions:k,page-faults,context-switches",
+    "-o",
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/proxystat/pooled-both-1.stat",
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target-fp/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:45265",
+    "--concurrency",
+    "32"
+  ],
+  "proxy_cpu_us_per_request": 75.92503891937793,
+  "server": {
+    "connections": 32,
+    "failures": 0,
+    "requests": 63593
+  },
+  "server_cpu_seconds_including_warmup": 4.6944659999999985
+}
