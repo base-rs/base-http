@@ -1,128 +1,79 @@
 # Body frames
 
-Proposed 2026-12-09, accepted by the user on 2026-12-10. The user asked on 2026-12-09 to revisit whether a body should be readable into storage the caller gives, as they had sometimes wondered whether `Body#read(buffer)` should exist in Ruby's `protocol-http`, after the [WebSocket codec's benchmark](../benchmarks/websocket/readme.md) showed fastwebsockets decoding large messages faster because it reads each frame into a buffer of the frame's length. Over the same day they had prototypes measured, had the design reviewed three times, and settled its shape: a body is read into a frame the caller owns, `read(&mut Frame)`, and written from one, `write(&mut Frame)`, and how a frame stores its bytes is its own business. The [decisions](#decisions) record each step. The prototype's [measurements](#measurements) are taken, and the user accepted the design on 2026-12-10, after six reviews; it is implemented in four measured steps, frames and the read side, the writers, the client and the decoder, before the WebSocket sessions.
+Proposed 2026-12-09, accepted by the user on 2026-12-10. The user asked on 2026-12-09 to revisit whether a body should be readable into storage the caller gives, as they had sometimes wondered whether `Body#read(buffer)` should exist in Ruby's `protocol-http`, after the [WebSocket codec's benchmark](../benchmarks/websocket/readme.md) showed fastwebsockets decoding large messages faster because it reads each frame into a buffer of the frame's length. Over the same day they had prototypes measured, had the design reviewed three times, and settled its shape: a body is read into a frame the caller owns, `read(&mut Frame)`, and written from one, `write(&mut Frame)`, and how a frame stores its bytes is its own business. The [decisions](#decisions) record each step. The prototype's [measurements](#measurements) are taken, and the user accepted the design on 2026-12-10, after six reviews; it is implemented in four measured steps, frames and the read side, the writers, the client and the decoder, before the WebSocket sessions. On 2026-12-14, after reviewing the buffer that base-scheduler had gained for it, the user moved buffers into a crate of their own, `base-buffer`, and settled the body interface described here: a `BodyBuffer` of given and own data, reads with a limit that return a `Read`, and the end as an `End` beside the data.
 
-In plain terms: today a body hands out data as owned chunks, and a consumer that wants the data in its own storage copies it there; over HTTP/1, every byte of a large WebSocket message is copied three times before an application sees it, where fastwebsockets copies once. Here the consumer keeps a `Frame`, a reusable container for a body's output, and lends it to each read, as Ruby's `IO#read(length, buffer)` takes a buffer. A body reading from a transport reads straight into the frame; a body that already holds its data, owned, shared or static, gives it to the frame, which takes it without copying. The frame also carries whether the data ended the body, and the trailers, so a read reports everything it reported before. A frame's storage may be its own buffer, data a body gave it, or a slice its caller lends it, and which it is stays hidden behind its methods, so that each copy is made once, where the data is used, and the frame's owner keeps the data's life cycle.
+In plain terms: a body used to hand out data as owned chunks, and a consumer that wanted the data in its own storage copied it there; over HTTP/1, every byte of a large WebSocket message was copied three times before an application saw it, where fastwebsockets copies once. Here the consumer keeps a `BodyBuffer` and lends it to each read, with a limit, as Ruby's `IO#read(length, buffer)` takes a length and a buffer. A body reading from a transport reads straight into the buffer's own storage, a base-buffer `StreamBuffer`; a body that already holds its data, owned, shared or static, gives it to the buffer as `SharedBytes`, which the buffer keeps in order without copying. Each read returns a `Read`: the bytes it added and, when the body has ended, its `End`, with any trailers. The buffer's owner keeps the data's life cycle, and each copy is made once, where the data is used.
 
 ## Summary
 
-- **A body is read into a frame the caller owns:** `read(&mut Frame)` adds the body's next data to the frame, or marks its end, with any trailers. It is the one way to read a body; `BodyFrame` and owned chunks go.
-- **A body is written from a frame:** `write(&mut Frame)` takes data from the frame's front, so forwarding a body is reading into a frame and writing from it.
-- **`Frame` is a declared type with hidden storage:** its own buffer, with a read size and room in front of its data, followed by at most one segment a body gave it, owned, shared or static, taken without copying; or a slice its caller lends it. Bodies fill it with `spare` and `filled` or by giving; consumers take from it with `data` and `advance`.
-- **Transport data is read straight into the frame,** which removes a copy and an allocation from every HTTP/1 body read; **data a body holds is given to the frame,** so cached, static, rewindable and application-built responses are written from where they are, and a rewindable body keeps its data.
-- **A read consumes at once,** as today, and the frame's owner holds what it read, so a dropped read loses nothing and a writer's frame keeps a write in progress: the client's hand-off of an upload to its driver stays as safe as today.
-- **Bodies stay pulled.** Writers, and later HTTP/2's and HTTP/3's connection drivers, read each body into a frame of their own when they choose; the HTTP/1 writer's frame is also its batch buffer. Streamable bodies stay as accepted, for switched exchanges only.
-- **A body is a `ReadableStream` without a copy of its own:** the adapter lends the stream caller's slice to the body as a frame.
-- **The WebSocket decoder's input is a frame:** `push` gives it a buffer, and a body reads into it, growing in bounded steps, so a large message arrives contiguous and is read with one copy.
-- **Measured on prototypes on hana:** at the same read size, HTTP/1 bodies take 20–30% less time read into a frame than by chunks; forwarding takes 24% less; built, cached and static responses given to a writer's frame are written as cheaply as today from 64 KiB up, within 4%, and rewindable ones 24–60% more cheaply, where reading them into the writer's buffer costs 16–28% more; small requests read with `try_read` take 4–5% less time than by chunks; a body read as a stream through a borrowed frame takes 40% less time than through chunks; and WebSocket messages over HTTP/1 read into the decoder's storage match fastwebsockets from 4 KiB up, where by chunks they took up to 58% longer.
+- **A body is read into a buffer the caller owns, with a limit:** `read(&mut BodyBuffer, limit)` adds at most `limit` bytes of the body's next data to the buffer and returns `Read { size, end }`, the bytes it added and, with the body's last data when the body knows it, the body's `End` with any trailers. It is the one way to read a body; `BodyFrame` and owned chunks go.
+- **A body is written from a buffer:** `write(&mut BodyBuffer, Option<End>)` takes all of the buffer's data and, given an end, finishes the body, so forwarding a body is reading into a buffer and writing it with the end the read returned.
+- **The buffer is base-http's `BodyBuffer`:** data given to it, a base-buffer `SharedBytesList` of `SharedBytes` kept without a copy, followed by data read into its own storage, a base-buffer `StreamBuffer`. Giving moves any own data into the given list first, so the order is always the given data, then the own data. Bodies fill it with `spare_up_to` and `filled` or by giving; consumers take from it with `data` and `advance`, send it from `segments`, or keep its data beyond it with `take_front`, which shares large pieces and copies small ones. `base-http` has no `unsafe` code.
+- **The limit is a parameter of each read, not state of the buffer,** so a flow-controlled writer passes its credit, a stream adapter its slice's length, and a consumer that only wants a known end passes 0. A read adds nothing only when its limit is 0 or the body has ended; a body holding a chunk longer than the limit gives the chunk's front, a view of the same bytes.
+- **Transport data is read straight into the buffer,** which removes a copy and an allocation from every HTTP/1 body read; **data a body holds is given to the buffer,** so cached, static, rewindable and application-built responses are written from where they are, and a rewindable body keeps its data.
+- **A read consumes at once,** and the buffer's owner holds what it read, so a dropped read loses nothing and a writer's buffer keeps a write in progress: the client's hand-off of an upload to its driver stays safe.
+- **Bodies stay pulled.** Writers, and later HTTP/2's and HTTP/3's connection drivers, read each body into a buffer of their own when they choose. HTTP/1's writer writes heads, framing and trailers into a `StreamBuffer` of its own and reads the body into a `BodyBuffer`, and sends the head, a chunk's size line, the body's segments, its closing CRLF and the ending in one vectored write. The data read into one batch is one chunk. Streamable bodies stay as accepted, for switched exchanges only.
+- **The channel queues what it takes with `take_front`,** so a producer's small writes are queued as small copies, and gives each queued piece to the reader's buffer without a copy, splitting it at the read's limit.
+- **A body is a `ReadableStream` through a buffer of the adapter's,** read with the caller's slice's length as the limit and copied once into the slice.
+- **The WebSocket decoder keeps its input in a `StreamBuffer`:** a session reads its input into it, so a large message arrives contiguous and is read with one copy; a message the application keeps is taken with `take_front`.
+- **Measured on prototypes on hana:** at the same read size, HTTP/1 bodies take 20–30% less time read into a caller's storage than by chunks; forwarding takes 24% less; built, cached and static responses given to a writer's batch are written as cheaply as before from 64 KiB up, within 4%, and rewindable ones 24–60% more cheaply, where reading them into the writer's buffer costs 16–28% more; small requests read with `try_read` take 4–5% less time than by chunks; and WebSocket messages over HTTP/1 read into the decoder's storage match fastwebsockets from 4 KiB up, where by chunks they took up to 58% longer.
 - It is a breaking change for base-http's unreleased 0.5.0: both body traits, every body, every consumer and `Handler`'s body types, which lose their `Data` bounds.
 
 ## Requirement
 
-### Frames
+### The body buffer
 
 ```rust
-/// A body's output, which its owner lends to each read and write: data, then
-/// whether it ended the body, and the trailers. How the data is stored is the
-/// frame's own business.
-pub struct Frame<'a> { /* private */ }
-
-impl Frame<'static> {
-    /// A frame with its own buffer, reading 16 KiB at a time.
-    pub fn new() -> Self;
-    pub fn with_read_size(read_size: usize) -> Self;
-    /// Keep `front` bytes of room before the own buffer's data.
-    pub fn with_front(self, front: usize) -> Self;
-    /// Take given data of at least `threshold` bytes without a copy; the
-    /// read size by default, and 0 for frames that hand data on.
-    pub fn with_threshold(self, threshold: usize) -> Self;
+/// The buffer a body is read into and written from.
+pub struct BodyBuffer {
+    given: SharedBytesList,
+    own: StreamBuffer,
 }
 
-impl<'a> Frame<'a> {
-    /// A frame over the caller's slice, which bodies read into.
-    pub fn borrowing(buffer: &'a mut [u8]) -> Self;
+impl BodyBuffer {
+    pub const fn new() -> Self;
+    pub const fn with_read_size(read_size: usize) -> Self;
+    /// Take the own storage from a pool's slots when one is free.
+    pub fn with_pool(self, pool: HeapBufferPool) -> Self;
 
     // Filling, for bodies:
-    /// Writable space after the data, of at least the read size, or what is
-    /// left of a borrowed slice; empty when the frame is full.
-    pub fn spare(&mut self) -> &mut [u8];
-    /// As `spare`, for a body that needs at most `limit` bytes, so that a new
-    /// frame allocates no more than that.
-    pub fn spare_up_to(&mut self, limit: usize) -> &mut [u8];
-    /// Record that `n` bytes were written at the start of `spare`.
-    pub fn filled(&mut self, n: usize);
-    /// Add data the body holds: taken without a copy, after the own buffer's
-    /// data, when it is at least the threshold and the frame holds no given
-    /// data, and copied into the own buffer otherwise.
-    pub fn give(&mut self, data: Vec<u8>);
-    /// Add data shared with others, taken by its handle: a `Shared`, built
-    /// without a copy from a `Vec<u8>`, a static slice, an `Arc<[u8]>` or any
-    /// `Arc` of bytes.
-    pub fn give_shared(&mut self, data: impl Into<Shared>);
-    /// Give a segment taken from another frame.
-    pub fn give_segment(&mut self, segment: Segment);
-    /// Take the front segment whole: given data without a copy, and the own
-    /// buffer's data copied into an owned segment, so the frame keeps its
-    /// own buffer. A writable body that queues data takes it this way.
-    pub fn take_segment(&mut self) -> Option<Segment>;
-    /// Copy `bytes` into the frame, as `write_all` does; its owner may also
-    /// after the end, as a writer adds a message's closing framing.
+    pub fn give(&mut self, data: impl Into<SharedBytes>);
     pub fn extend(&mut self, bytes: &[u8]);
-    /// Whether the frame can take no more in this read: a borrowed frame
-    /// holding a given segment or with its slice filled. An owned frame is
-    /// never full. Giving to a full frame panics.
-    pub fn is_full(&self) -> bool;
-    /// Mark the data as the body's last, with any trailers.
-    pub fn end(&mut self, trailers: Option<Fields>);
+    pub fn spare_up_to(&mut self, limit: usize) -> &mut [u8];
+    pub fn filled(&mut self, n: usize);
+    /// The own storage, for reads that lend its room or read through a
+    /// closure.
+    pub fn own_mut(&mut self) -> &mut StreamBuffer;
 
     // Owning, for consumers:
-    /// Keep room for at least `room` bytes after the data, past the read
-    /// size, until `reset`, for an owner that needs data contiguous.
-    pub fn reserve(&mut self, room: usize);
-    /// Set the read size, which `spare` offers and the own buffer returns to.
-    pub fn set_read_size(&mut self, read_size: usize);
-    /// Limit what `spare` offers, as a flow-controlled writer limits a read
-    /// to a stream's credit, without changing the read size; 0 means not to
-    /// read. Given data is not limited, so the writer sends at most its
-    /// credit and keeps the rest. The limit stays until it is set again.
-    pub fn set_read_limit(&mut self, limit: usize);
-    /// Keep up to `room` bytes of the own buffer when it shrinks, so that an
-    /// owner such as the WebSocket decoder reuses what it grew.
-    pub fn retain(&mut self, room: usize);
-    /// The length of all the data, in both segments.
     pub fn len(&self) -> usize;
     pub fn is_empty(&self) -> bool;
-    /// The front segment of the data: the own buffer's, or else the given.
     pub fn data(&self) -> &[u8];
-    /// All the data, contiguous and mutable: gathered into the own buffer
-    /// first when it is in two segments, or shared or static.
     pub fn data_mut(&mut self) -> &mut [u8];
-    /// Drop `n` bytes from the front, as a writer does with what it sent.
+    pub fn segments(&self) -> impl Iterator<Item = &[u8]>;
     pub fn advance(&mut self, n: usize);
-    /// Fill the room before the data with `bytes`, returning whether it fit.
-    pub fn prepend(&mut self, bytes: &[u8]) -> bool;
-    /// Reserve `width` bytes after the own buffer's data, to be filled once
-    /// what follows is known, as a chunk's size line after a response head.
-    /// The frame tracks its one open slot through compaction and `prepend`;
-    /// the data may not be advanced while it is open.
-    pub fn slot(&mut self, width: usize);
-    /// Fill the open slot with `bytes`, at most its width, moving the data
-    /// before it, such as a response head, to close the gap.
-    pub fn fill_slot(&mut self, bytes: &[u8]);
-    pub fn is_end(&self) -> bool;
-    pub fn take_trailers(&mut self) -> Option<Fields>;
-    /// Ready the frame for another body, keeping its own buffer.
-    pub fn reset(&mut self);
+    pub fn take_front(&mut self, limit: usize) -> Option<SharedBytes>;
+    /// Empty the buffer for another body, keeping its own storage.
+    pub fn clear(&mut self);
+}
+
+/// What a read added to a buffer, and whether the body ended there.
+pub struct Read {
+    pub size: usize,
+    pub end: Option<End>,
+}
+
+/// A body's end, with any trailers.
+pub struct End {
+    pub trailers: Option<Fields>,
 }
 ```
 
-- **Storage.** A frame's data is its own buffer's data followed by at most one given segment: a buffer a body gave it, data shared with others through an `Arc` of any owner, such as `Vec<u8>`, `[u8]`, `Bytes` or later `base-scheduler`'s pooled `FrozenBuffer`, or a static slice. A borrowed frame's own buffer is its caller's slice. Consumers take the data a segment at a time, as `bytes::Buf` chains are read, with `data` and `advance` until the frame is empty, and an owner that needs it contiguous, such as a parser or the WebSocket decoder, uses `data_mut`, which gathers the two segments into the own buffer only when both hold data. A given segment keeps its bytes' address and length beside its owner, as `Bytes` does, so that reading it does not depend on the owner's kind; this is the one place `base-http` allows `unsafe` code. Its safety rests on two invariants, stated in its comments and checked where they can be: no owner keeps its bytes inside itself, so moving the owner does not move them, and every owner is `Send` and `Sync`, which a compile-time assertion checks. Tests run under Miri in CI, under both its aliasing models, including segments moved across threads, owners returning other bytes on each call, and segments outliving their frame. `bytes::Bytes` would avoid `unsafe` code here, but its `from_owner` allocates on every give of an `Arc` owner.
-- **The own buffer.** A frame keeps its own buffer through every body it reads. `spare` offers at least the read size, moving unread data to the front when the room after it is short. A new frame's first allocation is what `spare_up_to` asks for, up to the read size, so a frame created for a 1 KiB `Content-Length` body allocates 1 KiB; a chunked body knows its need only within a chunk. The buffer grows past the read size when its owner reserves room, which it keeps until `reset`, and when data must be gathered or copied past it. Once it empties, a buffer grown past twice its read size and its room in front, and past the room its owner retained, returns to them, so that no large buffer is left behind, and a batch that overflows a little does not reallocate at every message. A per-read limit, such as a stream's credit, caps what `spare` offers without changing the read size, so it never shrinks or grows the buffer. Data given to the frame is used until it is drained, and the frame then returns to its own buffer.
-- **Room in front.** The own buffer keeps the room its owner declared before its data, through emptying, compacting and resetting, so that a writer can `prepend` a header, such as a chunk's size line, to a batch that started in an empty frame, and send it with the data in one write. Given, shared, static and borrowed storage has no such room. Where the data does not start the frame, as a body's first data after a response head, a writer reserves a `slot` for the header and fills it once the data is known, which moves the data before it, such as the head, to close the gap.
-- **Giving.** A frame takes given data without a copy, as its given segment, when the data is at least its threshold and the frame holds no given data, even after data in its own buffer, such as a response head waiting to be sent. Smaller data is copied into the own buffer, as a writer batches small data. The threshold is the read size by default, and frames that hand data on, such as a channel producer's and the WebSocket decoder's input, use 0, so that owned buffers move through them without copies, as they do today. Shared and static data are taken by their handle, so the giving body keeps its data.
-- **After a given segment.** Data added after a given segment, by `spare`, a second give or `extend`, gathers the segment into the own buffer, a copy; HTTP/1's writers therefore send a given segment before adding anything after it, so that a response never copies a given body.
-- **A borrowed frame.** Over a caller's slice, `spare` offers what is left of the slice, and the frame neither grows nor keeps room in front. Given data that fits is copied into the slice; larger data is held as the given segment, which the stream adapter copies into the slice as far as it fits and keeps the rest of for the next read. Once it holds a given segment or its slice is filled, the frame is full: `spare` is empty, and a body adding several queued pieces in one read stops. The adapter returns 0 without reading for an empty slice.
-- **Ending.** `end` marks the frame's data, possibly none, as the body's last. The trailers travel in the frame, so a wrapper passing the frame through forwards them by construction. Adding data to a frame already marked ended panics, so a frame reused without `reset` cannot make a new body look ended; a read that only marks the end again, as a body past its end does, is allowed, so a caller that reads once more after the end sees the end again rather than a panic.
+- **Storage.** A buffer's data is the `SharedBytes` given to it, in order, followed by the data in its own storage, a [base-buffer](https://github.com/base-rs/base-buffer/blob/main/design/buffers.md) `StreamBuffer`. Giving moves any own data into the given list first, taking it with the own storage's `take_front`, which shares a large piece and copies a small one, so the order is always the given data, then the own data, and nothing is gathered to add data after a given segment. Reads from a source fill the own storage after the given data.
+- **Consuming.** Consumers take the data a segment at a time with `data` and `advance`, which crosses from the given segments into the own data, send every segment at once from `segments`, or keep data beyond the buffer with `take_front`, a given segment as it is, split when longer, unless it is a small part of a large storage, or the own data's front, shared or copied as the own storage decides. `data_mut` returns the data contiguous and mutable: the own data in place, after gathering any given data into new own storage before it.
+- **The own storage.** A buffer keeps its own storage through every body it reads. Its read size, 16 KiB by default, is the room a read is offered; a new buffer's first allocation is what `spare_up_to` asks for, up to the read size, so a buffer created for a 1 KiB `Content-Length` body allocates 1 KiB. A buffer given a pool takes its storage from the pool's slots, and falls back to the heap when none is free. base-buffer's design records how the own storage grows, shrinks, shares and lends.
+- **Giving.** Given data is always kept without a copy: shared and static data by their handle, so the giving body keeps its data, and owned data once, as `SharedBytes`. There is no threshold below which giving copies.
+- **The end is returned, not stored.** A read returns its `Read`; the buffer holds only bytes, so it needs no reset to read another body, only `clear`, and a wrapper that passes a read's result on forwards the trailers by construction.
 
 ### Reading
 
@@ -130,32 +81,37 @@ impl<'a> Frame<'a> {
 pub trait ReadableBody: Send {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Add the body's next data to `frame`, or mark its end, with any
-    /// trailers. Returns once the frame has more data or is marked ended.
+    /// Add at most `limit` bytes of the body's next data to `buffer`,
+    /// returning what was added and, at the end, the trailers.
     fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Read, Self::Error>> + Send;
 
-    /// Add data that is ready without waiting, returning whether any was
-    /// added or the end marked; never ready by default.
-    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Self::Error> {
-        Ok(false)
+    /// Add data that is ready without waiting, as `read` does, or return
+    /// `None` when nothing is ready and the end is not known; never ready by
+    /// default.
+    fn try_read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, Self::Error> {
+        Ok(None)
     }
 
-    // length, is_empty, may_have_trailers, rewind, close and
-    // take_streamable as today.
+    // length, is_empty, may_have_trailers, is_rewindable, rewind and close.
 }
 ```
 
-- **A synchronous path.** `try_read`, as `ReadableStream::try_read_into`, lets a consumer take input that is already buffered without creating a read's future; consumers call it before `read`, and wrappers forward it. It returns true only when it added data or marked the end, so it returns false for a full frame. A body that does not provide it is correct, and only slower.
-- **Consumption.** The data a read adds is consumed from the body at once and belongs to the frame's owner.
-- **Cancellation.** Pre-cancellation prevents consumption. A dropped or cancelled read loses nothing and leaves the frame's data as it was, though `spare` may have moved or grown its storage. A read is implementable this way because it records what it added with `filled`, `give` or `end` only in its final synchronous step, after which it does not wait, and because transports transfer bytes only within the poll that returns them, as scheduler socket readers and the TLS stream do.
-- **Progress.** A read into a frame that is not full adds at least one byte or marks the end. It never goes past the body's end and never waits once it has data. It may stop at a framing unit, a chunked-encoding chunk or an HTTP/2 or HTTP/3 data frame, and may add several units that are already queued, while the frame is not full. Empty units are skipped.
-- **The last data.** A body that knows its data has ended marks the frame in the same read that adds the last data, so a writer can finish a message without another read, and an HTTP/2 or HTTP/3 writer set END_STREAM on the last data frame.
-- **Read size.** A body reads into the frame's spare room, so the frame's owner chooses the read size.
-- **Streams.** An adapter makes any readable body a `ReadableStream`, lending the stream caller's slice to the body as a borrowed frame and mapping its errors to `io::Error`, so a body reading a transport reads it straight into the caller's slice. A body keeps its own error type.
+- **A synchronous path.** `try_read`, as `ReadableStream::try_read_into`, lets a consumer take input that is already in memory without creating a read's future; consumers call it before `read`, and wrappers forward it. It performs no I/O, and reports everything the body knows without waiting, including a known end. A body that does not provide it is correct, and only slower.
+- **Consumption.** The data a read adds is consumed from the body at once and belongs to the buffer's owner.
+- **Cancellation.** Pre-cancellation prevents consumption. A dropped or cancelled read loses nothing and leaves the buffer's data as it was, though `spare_up_to` may have moved or grown its own storage. A read is implementable this way because it records what it added with `filled` or `give` only in its final synchronous step, after which it does not wait, and because transports transfer bytes only within the poll that returns them, as scheduler socket readers and the TLS stream do.
+- **Progress.** `size` is the number of bytes the read added, at most `limit`. A read adds at least one byte unless its limit is 0 or the body has ended. It never goes past the body's end and never waits once it has data. It may stop at a framing unit, a chunked-encoding chunk or an HTTP/2 or HTTP/3 data frame, and may add several units that are already queued. Empty units are skipped.
+- **The last data.** A body that knows its data has ended returns its `End` from the read that adds the last data, so a writer can finish a message without another read, and an HTTP/2 or HTTP/3 writer set END_STREAM on the last data frame. A body that learns of its end only later reports it from a read that adds nothing.
+- **Past the end.** After the end, a read returns `Read { size: 0, end: Some(End { trailers: None }) }` and adds nothing: trailers are reported once. A `try_read` past the end returns the same, or `None` from a body that never takes data without waiting.
+- **A limit of 0.** A read with a limit of 0 adds nothing and returns at once: the end when the body knows it has ended, and otherwise `Read { size: 0, end: None }`, without reading, parsing framing or waiting; `try_read` returns `None` unless the end is known.
+- **A limit shorter than a unit.** A body holding a chunk or queued piece longer than the limit gives the front of it, a view of the same bytes, and gives the rest to later reads; a body reading a source reads at most the limit.
+- **Between bodies.** The buffer is the caller's: it calls `clear` before reading another body into it. The limit is each read's own, so nothing about it is reset.
+- **Read size.** A body reads into the own storage's room, so the buffer's owner chooses the read size; the limit caps a read, and never changes the read size or the storage.
+- **Streams.** An adapter makes any readable body a `ReadableStream`, reading it into a buffer the adapter keeps with the caller's slice's length as the limit, copying into the slice and mapping its errors to `io::Error`. A body keeps its own error type.
 
 ### Writing
 
@@ -163,57 +119,60 @@ pub trait ReadableBody: Send {
 pub trait WritableBody: Send {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Accept all of the frame's data, advancing the frame as each part is
-    /// accepted, and finish the body with the frame's trailers when it is
-    /// ended. A cancelled or dropped write leaves what it had not accepted in
-    /// the frame.
+    /// Accept all of the buffer's data, advancing the buffer as each part
+    /// is accepted, and then, when `end` is given, finish the body with its
+    /// trailers. A cancelled or dropped write leaves what it had not accepted
+    /// in the buffer and does not finish the body.
     fn write(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        end: Option<End>,
         cancellation: &Cancellation,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Deliver what was accepted, as `WritableStream::flush` does.
     fn flush(&mut self, cancellation: &Cancellation) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    // close_write and abort as today.
+    // write_all, close_write and abort.
 }
 ```
 
-- **Accepting all.** A write accepts all of the frame's data before it returns, rather than as much as can be accepted at once, so that callers need no loop of their own; it advances the frame as it goes, so a cancelled write still leaves unsent data in the frame. The client's direct writer, until its third step, takes each piece from the frame before its sink accepts it, and a cancelled send there abandons the exchange instead.
-- **Taking storage.** A writable body that queues data, such as a channel's writer, takes data a body gave the frame without copying, through `take_segment`, and copies data in the frame's own buffer, which stays with the frame. A `Segment` is opaque: it is read as bytes, converted into a `Vec<u8>`, or given to another frame, so the frame can later hold other storage without breaking its callers.
-- **Slices.** A producer holding only a slice writes it through a provided `write_all(&[u8])`, which copies it into a frame.
+- **Accepting all.** A write accepts all of the buffer's data before it returns, rather than as much as can be accepted at once, so that callers need no loop of their own; it advances the buffer as it goes, so a cancelled write still leaves unsent data in the buffer.
+- **The end alongside the data.** The end and its trailers are an argument, taken by value, so a forwarding loop passes on the `end` its read returned, and a write of an empty buffer with an end finishes the body alone. A write that is cancelled or dropped before it finishes drops the trailers with it, so a caller that may retry keeps a clone of an `End` carrying trailers, which costs nothing without them; taking `&mut Option<End>` instead, so that a write could leave the end behind, would make every forwarding loop and every writable body manage an end that only a retry needs.
+- **Taking storage.** A writable body that queues data, such as a channel's writer, takes the buffer's data a piece at a time through `take_front`. A taken `SharedBytes` is read as bytes, converted into a `Vec<u8>`, or given to another buffer.
+- **Slices.** A producer holding only a slice writes it through a provided `write_all(&[u8])`, which copies it into a buffer.
 
 ### Bodies that hold their data
 
-- **`BufferedBody`** gives its chunks as shared or static data, taken by their handle, so it rewinds as today. Owned chunks, such as the default `Vec<u8>`, are held in an `Arc` once, when the body is built, without a copy, and shared with each read, so that a rewindable response is written from where it is rather than cloned; `chunks()`, which returns the chunks as given, changes with it. It provides `try_read`, since its data is always ready. `HeadBody` and `EmptyBody` mark the end.
-- **The channel**, `BodyReader` and `BodyWriter`, keeps a queue of the storage it took from frames, and gives the front of it to the reader's frame. A producer's frame has a threshold of 0, so its owned buffers move through the channel without copies, as today, and only the writer's batch copies small data. Data is queued in pieces that fit the channel's byte limit, however the frame holds it: given data larger than the limit is shared, an owned vector behind an `Arc`, and taken in views of the same bytes, without a copy, so the same data is never accepted or refused according to how the frame stores it. Only trailers larger than the limit are refused.
+- **`BufferedBody`** gives its chunks as shared or static data, taken by their handle, so it rewinds. Owned chunks, such as the default `Vec<u8>`, are held as `SharedBytes` once, when the body is built, without a copy, and shared with each read, so that a rewindable response is written from where it is rather than cloned. A read with a limit shorter than the chunk gives the chunk's front and keeps an offset into it, so the next read gives the rest. It provides `try_read`, since its data is always ready. `HeadBody` and `EmptyBody` return the end.
+- **The channel**, `BodyReader` and `BodyWriter`, keeps a queue of the `SharedBytes` it took from buffers with `take_front`, and gives the front of it to the reader's buffer, splitting a piece longer than the read's limit and leaving the rest queued. A producer's given data moves without a copy; its own data is shared when a piece is large and copied when small, so a queued piece never keeps a whole block of the producer's storage alive, and a channel's memory stays near its byte limit. Data is queued in pieces that fit the byte limit, however the buffer holds it: a front segment that fits waits for room and is queued whole, and a longer one is taken in views of the same bytes, so the same data is never accepted or refused according to how the buffer stores it. The byte limit counts data bytes and trailer name and value bytes, not the storage they keep; only trailers larger than the limit are refused.
 
 ### HTTP/1 bodies
 
 `IncomingBody` and `LentBody`, which carry request bodies to servers and response bodies to clients, and raw input after a switch:
 
-- With input in the connection's buffer, a read copies as much as the framing allows into the frame's spare room and returns at once; with none, a read of at least the connection's read size, 16 KiB by default, reads the transport directly into the frame's spare room, limited to the body's remaining framed length or the current chunk's remaining length, or not at all for raw input, so input after the body, such as a pipelined request, is never read into the frame. A smaller read goes through the connection's buffer, so one system call also reads what follows, such as the next chunk's delimiter and size line, as many calls as before.
-- Chunked framing's sizes, delimiters and trailers are parsed from the connection's buffer as today. `try_read` parses them too when they are buffered, so a small chunked body is read without a read's future.
-- `LentBody`'s reads take the connection's input from its shared slot only for the length of a read, as today, so the connection reclaims its input at once.
+- With input in the connection's buffer, a read copies as much as the framing and the limit allow into the own storage's room and returns at once; with none, a read of at least the connection's read size, 16 KiB by default, reads the transport directly into the own storage's room, limited to the body's remaining framed length or the current chunk's remaining length and to the read's limit, or not by framing at all for raw input, so input after the body, such as a pipelined request, is never read into the buffer. A smaller read goes through the connection's buffer, so one system call also reads what follows, such as the next chunk's delimiter and size line.
+- Chunked framing's sizes, delimiters and trailers are parsed from the connection's buffer. `try_read` parses them too when they are buffered, so a small chunked body is read without a read's future.
+- At a limit of 0, a read returns the end when the body has ended or was closed, and otherwise `Read { size: 0, end: None }` without parsing framing; a switched exchange's body becomes raw input first.
+- `LentBody`'s reads take the connection's input from its shared slot only for the length of a read, so the connection reclaims its input at once.
 
 ### Writers
 
-- **HTTP/1's response and request writers** keep a frame each, which is also their batch buffer, with room in front for a chunk's size line. The head is written into the frame, and the body read after it, so small data from the head and successive reads or gives collects there and is sent together, once the batch holds 16 KiB, before a read that may wait, or at the end. Large given data, held as the frame's given segment, is sent from where it is, after the own buffer's data, in one vectored write with it. A chunk read into an empty frame takes its size line in the room in front; a chunk read after batched data takes it in a slot opened before the read, which, once the size is known, closes by moving the shorter side, the data before it or the chunk. The CRLF closing a chunk goes in front of the next size line or the last chunk, so nothing is added after data that may be given, and a chunk read into the frame's own buffer is sent with its framing in one write; before a read that may wait, the writer closes the open chunk, so the peer has whole chunks while the body waits. A large given chunk goes with its framing, and the head before it, in that one vectored write.
-- **HTTP/2's and HTTP/3's connection drivers**, when they come, read each stream's outgoing body into a frame whose read limit they set to the stream's flow-control credit, so that they keep choosing which stream to send and how much. Credit for received data is released by the read that takes it, as the [HTTP/2 design](http2.md) already requires.
+- **HTTP/1's response and request writers** keep a head buffer, a `StreamBuffer`, and a body buffer, a `BodyBuffer`. Heads, chunk framing written as bytes, trailers and small writes go into the head buffer; the body is read into the body buffer after them, and the head buffer records where its bytes before the body end, so a trailer section written after the body's data goes after it. A batch is sent in one vectored write: the head's bytes before the body, the body's data as one chunk, its size line and closing CRLF slices beside its segments when chunked, the head's bytes after the body, and the chunked ending, the last chunk and final line without trailers, as a static slice. Successive reads that are ready, taken with `try_read`, collect in the body buffer and are one chunk, costing one size line. The batch is sent once it holds 16 KiB, before a read that may wait, so the peer has whole chunks while the body waits, or at the end. The writer reads with no limit: a body holding its data gives each chunk whole, without a copy, so a large static or cached response is one chunk sent from where it is, and a source reads at most the body buffer's read size. Both buffers keep their own storage across messages; a message's head and small body are sent in one write.
+- **HTTP/2's and HTTP/3's connection drivers**, when they come, read each stream's outgoing body with the stream's flow-control credit as the limit, so that they keep choosing which stream to send and how much. Credit for received data is released by the read that takes it, as the [HTTP/2 design](http2.md) already requires.
 
 ### The client
 
-- **Uploads.** The request's sink keeps the frame being written. When the sink is idle, `call` reads the request body into the sink's frame and starts the sink's write in the same step as the read's result, with no wait between them; reading and writing stay serial, as today. Dropping the upload's future still loses nothing: the sink keeps a write in progress in its frame, and the driver continues the upload from it. A body that holds its data gives it to the frame, without a copy.
-- **Imperative writes.** `RequestBodyWriter::write` sends from the caller's frame, through one boxed write, as [erased bodies](#erased-bodies) describe, since the sink that owns the request writer hides its type. A write dropped before it returns abandons the exchange, so it needs no frame of the sink's to survive in.
-- **HTTP/1's direct writes.** A request's data is sent from where it is, the own buffer's and the given segment's, in one vectored write with a chunk's size line before it and its closing line after it, and, when the frame ends the body without trailers, the last chunk and final line too. Nothing is added to the caller's frame, so a write that fails leaves only its data there.
-- **Responses.** The streaming response body's input, before this step an erased generator yielding owned frames, is an erased object that reads the response head and then lets the body read the transport into the caller's frame. The response body owns the connection's reader through the client's return handle, rather than borrowing it, with the body's framing detached from the reader, as `base-http1`'s `ResponseReader::read_response_detached` and `read_body` provide. Its type is erased, so a read that may wait is boxed, as [erased bodies](#erased-bodies) describe: `read` first takes input the connection has already buffered, as `try_read` does, without one. The erased object lives in the per-connection reused allocation the generator had.
+- **Uploads.** The request's sink keeps the `BodyBuffer` being written and the `Option<End>` its last read returned. When the sink is idle, `call` reads the request body into the sink's buffer, with no limit, and starts the sink's write in the same step as the read's result, with no wait between them; reading and writing stay serial. Dropping the upload's future still loses nothing: the sink keeps a write in progress with its buffer and end, and the driver continues the upload from it. A body that holds its data gives it to the buffer, without a copy.
+- **Imperative writes.** `RequestBodyWriter::write` sends from the caller's buffer, through one boxed write, as [erased bodies](#erased-bodies) describe, since the sink that owns the request writer hides its type. A write dropped before it returns abandons the exchange, so it needs no buffer of the sink's to survive in.
+- **HTTP/1's direct writes.** A request's data is sent from where it is, every segment of the buffer, in one vectored write with a chunk's size line before it and its closing line after it, and, when the write ends the body without trailers, the last chunk and final line too. Nothing is added to the caller's buffer, so a write that fails leaves only its data there.
+- **Responses.** The streaming response body is an erased object that reads the response head and then lets the body read the transport into the caller's buffer. The response body owns the connection's reader through the client's return handle, rather than borrowing it, with the body's framing detached from the reader, as `base-http1`'s `ResponseReader::read_response_detached` and `read_body` provide. Its type is erased, so a read that may wait is boxed, as [erased bodies](#erased-bodies) describe: `read` first takes input the connection has already buffered, as `try_read` does, without one. The erased object lives in a per-connection reused allocation.
 
 ### Erased bodies
 
-A body read through a type that hides its own, such as the client's response body, which hides its transport, or a middleware's body of a type chosen at run time, cannot return its read's future, whose type is the hidden body's, and cannot keep it between calls, since it borrows the caller's frame for one read. Recreating it at each poll and dropping it when pending is not an option: a dropped read loses no data, but the readiness wait it registered goes with it, so nothing wakes the task when input arrives. An erased body therefore boxes each read that may wait, keeping the read alive for the caller's whole `read`. Its `read` first takes what is already in memory with `try_read`, which needs no future: `try_read` performs no I/O, as its contract says, so a try that finds nothing costs little. `base-http` provides the object-safe form of `ReadableBody`, `DynReadableBody`, which every readable body implements, and `BoxedBody`, so that each erasing layer does not do this itself. `DynReadableBody`'s methods are named apart from `ReadableBody`'s, so that both traits can be in scope.
+A body read through a type that hides its own, such as the client's response body, which hides its transport, or a middleware's body of a type chosen at run time, cannot return its read's future, whose type is the hidden body's, and cannot keep it between calls, since it borrows the caller's buffer for one read. Recreating it at each poll and dropping it when pending is not an option: a dropped read loses no data, but the readiness wait it registered goes with it, so nothing wakes the task when input arrives. An erased body therefore boxes each read that may wait, keeping the read alive for the caller's whole `read`. Its `read` first takes what is already in memory with `try_read`, which needs no future: `try_read` performs no I/O, as its contract says, so a try that finds nothing costs little. When `try_read` has an answer, the erased read returns it; otherwise it performs the body's own read, boxed, at any limit, including 0, so erasing a body never changes its answer, even for a body that keeps the default `try_read`. `base-http` provides the object-safe form of `ReadableBody`, `DynReadableBody`, which every readable body implements, and `BoxedBody`, so that each erasing layer does not do this itself. `DynReadableBody`'s methods are named apart from `ReadableBody`'s, so that both traits can be in scope.
 
-A write through a hidden type is boxed for the same reason, rather than copying the caller's frame into a frame of its own: the client's imperative request writes, whose sink hides the request writer, box each write from the caller's frame.
+A write through a hidden type is boxed for the same reason, rather than copying the caller's buffer into a buffer of its own: the client's imperative request writes, whose sink hides the request writer, box each write from the caller's buffer.
 
 ### Contracts relied on
 
@@ -224,49 +183,67 @@ What the layers below guarantee, as this design uses it:
 - **Waits are on readiness.** The io_uring backend waits for readiness and then receives synchronously into the caller's buffer, as the selector backend does, so dropping a pending read cancels no submitted receive.
 - **`try_read_into` reaches the transport without waiting,** unlike polling a read once, and leaves nothing pending. A body's `try_read` does not use it: it takes only what is in memory.
 - **Vectored writes.** `WritableStream::write_vectored`, from `base-endpoint` 0.4.3, accepts a prefix of several slices' bytes in one transfer, without advancing them; a socket takes up to 1024 slices at once, and TLS encrypts the slices as one write.
+- **Buffers.** base-buffer's `StreamBuffer`, `SharedBytes` and `SharedBytesList`, whose unsafe code is checked under Miri there, and base-scheduler's `BufferLease::split_to` and `reclaim`, from 0.6.8, which pooled storage uses to share a slot's data.
 
 ### Other consumers
 
-Content parsing, upload stores and the fixtures' `collect` keep frames of their own, created per body where nothing longer-lived holds one, which costs what a body needs, since HTTP/1 bodies ask `spare_up_to` for their remaining length. A proxy forwards a body by reading it into a frame and writing the frame to the outgoing body.
+Content parsing, upload stores and the fixtures' `collect` keep buffers of their own, created per body where nothing longer-lived holds one, which costs what a body needs, since HTTP/1 bodies ask `spare_up_to` for their remaining length. A proxy forwards a body by reading it into a buffer and writing the buffer, with the end the read returned, to the outgoing body.
 
 ### The WebSocket decoder
 
-- **Input.** The decoder's input is a frame of its own. `push` gives it a buffer, taken without a copy when the decoder has read all its input, as today, since the decoder's frame has a threshold of 0; a session reads its input body into the decoder's frame instead, through `input()`, which lends the frame. In both, a read returning `None` means that the decoder cannot progress without more input. Unmasking in place uses `data_mut`, which copies only when a pushed buffer arrived while input remained unread, gathering both into the own buffer, as today's decoder copies a pushed chunk after unread input.
-- **Growth.** The decoder reads a read size at a time, 16 KiB by default. While a message in one frame, within the message limit, is read with `next_message`, it reserves room past the input already received of at most a bounded step, 256 KiB by default, never the announced length at once, so that a header alone commits no memory, and it leaves the frame unread until it is whole, so that it is returned borrowed from the decoder's storage however large.
-- **Touched memory.** A frame grows as a vector does and initializes what it grows to, up to what it keeps when emptied; with a large `retain`, that is up to about twice the room asked for, touched rather than only reserved. The fourth step measures the decoder's memory per connection with this, and limits growth to the room asked for if it matters.
-- **Text.** While it waits, the decoder checks the frame's text as it arrives, so that invalid text fails at once, as today.
+The fourth step implements this; the decoder still takes pushed vectors until then.
+
+- **Input.** The decoder's input is a base-buffer `StreamBuffer` of its own, so the `wire` module depends on base-buffer, and not on base-http. A session reads its input body into the decoder's buffer, through `input()`, and keeps the end each read returns, so the decoder learns of the input's end from the session; `push` copies a pushed vector into it. Headers are parsed where they are, payloads are unmasked in place with `data_mut`, and a message the application keeps is taken with `take_front`, which shares a large message's storage and copies a small one, so a kept small message never holds the decoder's storage alive.
+- **Growth.** The decoder reads a read size at a time, 16 KiB by default. While a message in one WebSocket frame, within the message limit, is read with `next_message`, it reserves room past the input already received of at most a bounded step, 256 KiB by default, never the announced length at once, so that a header alone commits no memory, and it leaves the frame unread until it is whole, so that it is returned borrowed from the decoder's storage however large.
+- **Text.** While it waits, the decoder checks a frame's text as it arrives, so that invalid text fails at once.
 - **Compression.** With permessage-deflate, compressed frames never grow the input; they are read in read-size pieces and inflated into the assembly buffer, as the [WebSocket design](websocket.md#permessage-deflate) requires.
-- **Cost.** The first large message on a connection pays for growing the decoder's own buffer, which moves what has arrived. The decoder retains what it grew up to a cap, 1 MiB by default and configurable, so later messages up to the cap reuse it, and a larger message regrows the buffer and frees it once read, bounding the memory each connection keeps.
+- **Cost.** The first large message on a connection pays for growing the decoder's buffer, which moves what has arrived. Later messages reuse the storage, which returns to the read size, or the room reserved, once it empties, bounding the memory each connection keeps.
 
 ### Efficiency
 
 - A read through an HTTP/1 body allocates nothing, and copies at most once beyond the system call, only for input already buffered with a head or a previous read.
 - A WebSocket message in one frame, read with `next_message` over HTTP/1, is copied once in all when it arrives after its header's read, once the decoder's buffer has grown.
-- Data a body holds, owned, shared or static, given to a writer's frame, is written from where it is when large, and batched when small, as chunks are today.
-- A proxy forwarding a body over HTTP/1 copies each byte only in the two connections' system calls, when the incoming body reads the transport straight into the frame the outgoing writer sends from.
-- A body read as a `ReadableStream` copies nothing beyond what the body itself copies.
+- Data a body holds, owned, shared or static, given to a writer's body buffer, is written from where it is, at any size.
+- A proxy forwarding a body over HTTP/1 copies each byte only in the two connections' system calls, when the incoming body reads the transport straight into the buffer the outgoing writer sends from.
+- A body read as a `ReadableStream` is copied once, from the adapter's buffer into the caller's slice.
 
 ## Rationale
 
-### One way to read, into a frame the caller owns
+### One way to read, into a buffer the caller owns
 
-A body read into a frame its caller owns serves every kind of data with one method: data from a transport is read straight into the frame, and data a body already holds is given to it. A read still consumes at once, as today, so cancellation safety, the client's drop-safe hand-off and wrappers work as they do now. An earlier version offered a body's own storage to borrow, `lend` and `consume`, beside reading into a caller's buffer; it needed two contracts, a peek that a separate call committed, rules for wrappers that forward one but not the other, and an adapter to keep the client's hand-off safe, all of which the frame removes.
+A body read into a buffer its caller owns serves every kind of data with one method: data from a transport is read straight into the buffer, and data a body already holds is given to it. A read still consumes at once, so cancellation safety, the client's drop-safe hand-off and wrappers work as they did with owned chunks. An earlier version offered a body's own storage to borrow, `lend` and `consume`, beside reading into a caller's buffer; it needed two contracts, a peek that a separate call committed, rules for wrappers that forward one but not the other, and an adapter to keep the client's hand-off safe, all of which one caller-owned buffer removes.
 
-### Storage hidden in the frame
+### Given data apart from the own storage
 
-Whether a frame copies or takes a body's data, holds it by a shared handle, compacts or grows, keeps room in front for framing, or reads into a caller's slice, are decisions about memory that bodies and consumers need not make. Keeping them in the frame means each copy is made once, where the data is used, and the frame can later hold pooled or kernel-provided buffers without changing any body. The life cycle of the data stays with the frame's owner, as it does with an owned chunk.
+A `StreamBuffer` is one contiguous region, so a parser never meets data split across segments; given data cannot join it without a copy. The body buffer keeps the two apart, given data first and own data after it, which is the order every body produces: a body that gives data holds all of its data, and a body that reads a source reads into the own storage. Moving own data into the given list before giving more keeps the order for the rare producer that mixes them, at the cost of `take_front` on its own data, which shares a large piece. A writer sends the given segments and the own data in one vectored write, and a parser that needs the data contiguous asks for it with `data_mut`, which gathers only when given data is present.
+
+### base-buffer's buffers
+
+A body's storage is not HTTP's: the WebSocket codec, an HTTP/2 framer and completion-based I/O need the same buffer, and base-buffer serves any sequential byte source above base-scheduler, whose read primitives and pool stay unopinionated. Bodies use base-buffer's types as they are, so base-http has no `unsafe` code, and the own storage can lend its room to an owned read. A buffer owns its storage and has no lifetime, and HTTP/1's writer sends a chunk's framing as slices beside its data, as its direct writes do, so buffers need neither borrowed storage nor room in front.
+
+### A limit for each read
+
+The limit belongs to the read, as a length belongs to a `read` system call, rather than to the buffer: a flow-controlled writer's credit changes with every read, a stream adapter's slice with every call, and a buffer that carried a limit had to be reset between bodies and by every wrapper that lowered it. As a parameter, it is checked where it is given, `size` is reported against it, and a limit of 0 asks only whether the end is known. Memory bodies honour it by giving the front of a chunk, a view of the same bytes, so a limit never costs a copy.
 
 ### Bodies pulled
 
-Bodies stay pulled, as the [implementation notes](implementation.md#body-interfaces) decided when they removed earlier streaming body types in favour of one pull abstraction, and as HTTP/2's [connection driver](duplex.md#protocol-specific-progress-owners) needs, choosing among streams under flow control and priority. A version of this design had bodies that hold their data push it through `Streamable` on every message; review showed that it reversed both decisions, and giving data to a writer's frame achieves the same single copy while pulled.
+Bodies stay pulled, as the [implementation notes](implementation.md#body-interfaces) decided when they removed earlier streaming body types in favour of one pull abstraction, and as HTTP/2's [connection driver](duplex.md#protocol-specific-progress-owners) needs, choosing among streams under flow control and priority. A version of this design had bodies that hold their data push it through `Streamable` on every message; review showed that it reversed both decisions, and giving data to a writer's buffer achieves the same single copy while pulled.
 
-### Writing from a frame
+### Writing from a buffer
 
-Writing from a frame, as reading fills one, makes forwarding one loop, keeps unsent data with its owner across a cancelled write, and lets a channel take data a body gave without copying. A writable body that accepted slices, as `WritableStream` does, would need a second way for a channel to take owned data, and a slice producer pays one copy through `write_all`, which it would pay into a channel's queue anyway.
+Writing from a buffer, as reading fills one, makes forwarding one loop, keeps unsent data with its owner across a cancelled write, and lets a channel take data a body gave without copying. A writable body that accepted slices, as `WritableStream` does, would need a second way for a channel to take owned data, and a slice producer pays one copy through `write_all`, which it would pay into a channel's queue anyway.
 
-### The end and trailers in the frame
+### The end and trailers returned with the read
 
-The last data's end lets a writer finish without another read. Trailers in the frame reach every consumer through every wrapper that passes the frame on, where a separate call can be forgotten by a wrapper and silently dropped.
+The last data's end lets a writer finish without another read. Returning the end and the trailers from the read, rather than storing them in the buffer, keeps the buffer a byte container that any source can use, and makes the end impossible to leave behind: a buffer reused for another body carries no end to clear, and the trailers move to the caller once, by value. A wrapper that passes a read's result on forwards them, and a writer takes them alongside the data, so the last data and the end still travel together. `Read` reports the size beside the end, so a consumer knows what a read added without measuring the buffer, which holds what earlier reads left.
+
+### The writer's head apart from the body
+
+HTTP/1's writer once read the body into its batch after the head, in one buffer, so a large given segment after the head shared the head into a segment of its own first, which cost 8–11% for 64 KiB cached and static responses. With the head and framing in a buffer of their own and the body in a body buffer, the head is never shared or moved, the body's segments are sent as they are, and a trailer section written after the body's data is placed after it by recording where the head's bytes before the body end.
+
+### Copying small pieces taken from the buffer
+
+A piece of the buffer's own storage that is shared keeps the whole storage alive while it is held. For a large piece that costs nothing, and avoids a copy; for a small one, a channel holding sixteen 64-byte writes kept sixteen 16 KiB blocks alive, 263,600 bytes for a 1,024-byte limit. Copying a piece under a floor and a fraction of the storage bounds what a kept piece holds to about twice its own size, and costs a small copy where copying was cheap.
 
 ## Measurements
 
@@ -313,6 +290,35 @@ The third step, the client reading responses into the caller's frame, measured o
   - Before vectored writes, chunked uploads through `WritableRequest::write` cost 31–46% less client CPU than on `main` over cleartext, and 13–17% less over TLS. Fixed-length uploads cost about the same.
   - Vectored writes, with imperative writes sent from the caller's frame, cut a further 2–10% for `base-open`. `base-call`'s uploads stay level, once a write with only one slice of data uses a plain `write`: a vectored send of one slice had cost 1–5% more over TCP.
 - **Proxying**, between the client benchmark's client and its origin over cleartext, measured on hana with [a proxy on these crates](../benchmarks/client/proxy-20261213.md): the proxy's CPU per forwarded request is 7–17% lower than before the third step, in every case apart, for requests without bodies, 1 MiB responses, 1 MiB uploads with and without a declared length, and 64 KiB each way.
+
+Frames on base-scheduler's buffer, with HTTP/1's writer framing each batch's chunk with slices beside it, measured on hana against `main` with [the bodies benchmark](../benchmarks/bodies/readme.md#results-frames-on-base-schedulers-buffer-hana-2026-12-13) and [the client benchmark's proxy role](../benchmarks/client/proxy-buffers-20261213.md), five runs of each:
+
+- **Reading, forwarding, small requests and responses** cost the same as before, every case's runs overlapping but two, 64 KiB frames reading a `Content-Length` body, 3.8% less, and static 64 KiB responses, 1.7% more, with 1–7% fewer instructions in the cases counted.
+- **Chunked forwarding of 8 KiB chunks** costs 6.4% less, consistent with one chunk per batch.
+- **The channel** costs 5.1% less for 64-byte writes and 6.2% more for 16 KiB writes, where each shared storage is replaced by a new allocation and `Arc` rather than a copy into one new vector.
+- **Room in front** of the writer's batch has no measurable effect on hana, 0.7–1.0% with overlapping runs.
+- **The proxy's** CPU per forwarded request is the same as before in every case, within −3.0% to +2.3%, with overlapping runs.
+
+Bodies read into base-scheduler's `StreamBuffer` and returning `Next`, with `take_front` copying small pieces, measured on hana against `main` with [the bodies benchmark](../benchmarks/bodies/readme.md#results-stream-buffers-hana-2026-12-13) and [the client benchmark's proxy role](../benchmarks/client/proxy-stream-buffers-20261213.md), five runs of each, with heap storage and with buffers the harness keeps pooled:
+
+- **Reading, small requests and forwarding** cost the same as `main`, every case's runs overlapping, except 64 KiB reads of a `Content-Length` body, 3.7% less, and forwarding 8 KiB chunks, 4.6% less.
+- **Responses** of 64 KiB given to the writer, cached or static, cost 8–11% more, with runs apart: a given segment after the head shares the batch's own data into a segment of its own first. Built 1 KiB responses cost 4.0% more, with 1% fewer instructions; the cause is not isolated.
+- **The channel** costs the same as `main` with heap storage, −5.3% to +0.3%, with overlapping runs: copying small pieces leaves 64-byte writes level, where sharing them had cost 5.1% less, and 16 KiB writes, which had cost 6.2% more, cost 5.3% less. With pooled storage, 8 KiB and 16 KiB writes cost 11–12% less, with runs apart. Sixteen 64-byte writes keep 1,936 bytes alive in a channel limited to 1,024 bytes, where sharing kept 263,600.
+- **The proxy's** CPU per forwarded request is the same as `main`'s in every case, within −1.4% to +2.9% with heap storage and −0.8% to +1.8% pooled, with overlapping runs.
+
+After base-scheduler's `StreamBuffer` came to keep data given after its own data behind it without sharing the own data, and HTTP/1's writer to send a chunked body's last chunk with its batch, measured the same way against `main` at `0d1ec075` with [the bodies benchmark](../benchmarks/bodies/readme.md#results-given-data-after-own-data-hana-2026-12-14) and [the proxy role](../benchmarks/client/proxy-stream-buffers-20261214.md):
+
+- **Responses** of 64 KiB given to the writer, cached or static, cost +3.0% and +0.7%, with overlapping runs, where they had cost 8–11% more with runs apart.
+- **Built and static 1 KiB responses** measure the same as `main` in the timed runs, with overlapping runs, but take 5–7% more cycles per response in the counted runs, for the same instructions, with about twice `main`'s instruction-cache misses in the default build; with fat link-time optimization the misses are close and about 7% more cycles remain. The cause is not isolated, and this case remains open.
+- **Everything else** in the bodies benchmark measures the same as `main`, with overlapping runs, except 64 KiB `Content-Length` reads, 6.0% less, and pooled 8 KiB channel writes, 14.1% less, both with runs apart.
+- **The proxy's** CPU per forwarded request is the same as `main`'s, within −3.6% to +1.8% with overlapping runs, except 1 MiB chunked uploads, 2.2–4.5% more, with runs apart with pooled storage, and a 1 MiB upload at concurrency 32, 2.7% more, with runs apart. Chunked uploads cost the same as with the previous build, within ±1.4%, so they are the stream buffers' cost on that path, not this step's, and remain open.
+
+After the final review round, which wrote the head with one branch per field, sent a chunked ending without trailers as a slice of its own and cut `write_response`'s future from 1,568 to 1,288 bytes, against `main`'s 1,352, measured the same way with [the bodies benchmark](../benchmarks/bodies/readme.md#results-the-final-review-round-hana-2026-12-14) and [the proxy role](../benchmarks/client/proxy-stream-buffers-final-20261214.md), in a noisier session:
+
+- **1 KiB responses** cost +0.7% to +4.6%, with overlapping runs; static ones take the same cycles per response as `main`, built ones about 4% more for the same instructions, and the instruction-cache misses are `main`'s.
+- **Responses of 64 KiB**, cached or static, cost +1.3% to +9.2%, with overlapping runs, the same cycles per response within ±5%.
+- **Built 64 KiB responses** measured +5.9% with overlapping runs, then +13.3% with runs apart in ten more runs, and +1.7% with overlapping runs, the previous build +2.9%, when run again in the same way; the cause of the +13.3% is not isolated, and this case is open.
+- **The proxy's** CPU per forwarded request is the same as `main`'s, within −3.9% to +2.6%, except 1 MiB chunked uploads at concurrency 32, +2.5% with heap storage and +1.3% pooled, with runs apart, which remain open; the 1 MiB upload at concurrency 32 is now the same as `main`'s.
 
 Each step of the implementation measures, as its exit evidence, the first step including a Miri job in CI and frames created per request for `Content-Length` and chunked bodies, since between chunks a body does not know what it needs and a new frame allocates its read size: reads over a loopback socket and over TLS; small requests read into a reused frame, which the prototype brought to chunks' cost with `try_read`; a channel producer feeding HTTP/1's writer; small requests per second, with the hello benchmark; tiny framing units, 1 KiB chunks; the decoder through its frame, its memory per connection under adversarial headers, and its first large message on a fresh connection; allocation counts; the client's `call`, uploads and responses; and a proxy forwarding between two HTTP/1 connections, with `Content-Length` and chunked output, counting system calls.
 
@@ -361,28 +367,72 @@ Each step of the implementation measures, as its exit evidence, the first step i
 - **One rule for erased types.** Decided by the user on 2026-12-13, after a review of the exceptions the third step had gathered: a write through a hidden type is boxed as a read is, so the client's imperative request writes send from the caller's frame rather than copying it into the sink's, and `try_read` takes only what is in memory, performing no I/O, so that every erased read tries it before boxing.
 - **Vectored writes.** Decided by the user on 2026-12-13, replacing closing lines deferred across writes, decided earlier that day: `base-endpoint`'s `WritableStream` gains `write_vectored`, which base-scheduler's sockets already provide, and HTTP/1's direct writes send a chunk's size line, its data wherever it lives and its closing line in one transfer, as the writer's batch sends its own buffer and given segment. Every chunk is then sent whole, so no peer waits for a closing line; data given to a frame needs no copy to join its framing; and `Frame::for_writing` with its room in front, `prepend_contiguous` and the deferral, which had worked around the lack of a vectored write, are gone. HTTP/1's batch keeps its own room in front for a chunk read into it.
 
+### Bodies on base-scheduler's `StreamBuffer`
+
+Decided by the user on 2026-12-13, settling the proposed frame on base-scheduler's buffer: bodies are read into and written from base-scheduler's `StreamBuffer`, re-exported from `body` with `SharedBytes`, rather than a frame or storage of base-http's own, and base-http forbids `unsafe` code. It supersedes the decisions on own data and one given segment, the segment representation and `unsafe` code in base-http, the opaque segment, whose role `SharedBytes` takes, and the public shared handle, which is base-scheduler's.
+
+### No borrowed storage
+
+Decided by the user on 2026-12-13, settling the proposed removal of borrowed frames: a buffer always owns its storage, with no lifetime, no borrowed slice and no `is_full`, so a stream adapter copies once from its buffer into the caller's slice. It supersedes the decisions on borrowed frames and full frames.
+
+### One chunk per batch, framed by slices
+
+Decided by the user on 2026-12-13, settling the proposed removal of room in front and slots: HTTP/1's writer sends the data read into a batch as one chunk, whose size line and closing CRLF are slices beside its data in one vectored write, and a buffer has no room in front or slots. Ready reads batched together are one chunk. It supersedes the decisions on room in front, the slot for the first chunk's size line and slots tracked by the frame.
+
+### The channel queues with `take_front`
+
+Decided by the user on 2026-12-13, settling the proposed sharing of a producer's storage: `BodyWriter` queues a buffer's data with `take_front`, so given data moves without a copy, large pieces of the producer's own storage are shared, and small ones are copied, as `take_front` decides. The byte limit keeps counting data bytes, and trailer bytes, not the storage they hold; copying small pieces keeps that storage near the limit.
+
+### The decoder's input is a `StreamBuffer`
+
+Decided by the user on 2026-12-13, settling the proposed decoder input and dependency, the paused fourth-step decisions 4 and 5: the WebSocket decoder keeps its input in a `StreamBuffer` of its own, so its `wire` module depends on base-scheduler and not on base-http, a session reads its input body into that buffer, and a message the application keeps is taken with `take_front`, rather than keeping the input in a vector or in a base-http type.
+
+### Reads return the end
+
+Decided by the user on 2026-12-13: `Frame` is removed. `read` takes a `StreamBuffer` and returns `Next`, `More` or `End` with any trailers, `try_read` returns `Option<Next>`, and `WritableBody::write` takes the end alongside the buffer, by value. After the end, reads return `End(None)`, so trailers come once; at a read limit of 0, a read returns at once, `End` if the end is known without input and otherwise `More`, and `try_read` returns `None`; between bodies, the owner clears the buffer and resets its read limit. It supersedes the decision on the end and trailers in the read, in that a read returns them rather than recording them in a frame, the decision naming `body::Frame`, and the proposed dereferencing of frames to buffers, since there is no frame.
+
+### Erased reads at a read limit of 0
+
+Decided by the user on 2026-12-14: `ReadableBody::try_read` reports everything the body knows without waiting, including a known end, so a body that knows its end at a read limit of 0 returns it from `try_read`; and an erased read never changes a body's answer: it returns `try_read`'s answer when there is one and otherwise performs the body's own read, boxed, at any read limit, so it is correct for bodies that keep the default `try_read`. Answering `More` at a limit of 0 without the read, which saved the box, was declined, since a body that knows its end only in `read` would have reported more data.
+
+### Buffers in base-buffer
+
+Decided by the user on 2026-12-14, after reviewing base-scheduler's fused buffer: buffers move into a crate of their own, `base-buffer`, with `StreamBuffer` one contiguous region with a cursor, `SharedBytes` and `SharedBytesList`, and base-scheduler keeps only its read primitives and pool, gaining `BufferLease::split_to`, `is_unique` and `reclaim` so pooled storage can share a slot's data. It supersedes the decision on bodies on base-scheduler's `StreamBuffer`, in where the buffer lives and in its holding given segments, the decision on thresholds per owner, since given data is never copied, and the decision on the decoder's input, in that its `wire` module depends on base-buffer rather than base-scheduler.
+
+### The body buffer
+
+Decided by the user on 2026-12-14: bodies are read into and written from base-http's `BodyBuffer`, given data in a `SharedBytesList` followed by own data in a `StreamBuffer`. Giving moves own data into the given list first, `segments` yields the given data then the own data, `advance` crosses both, and reads from a source fill the own storage.
+
+### A limit for each read, and `Read` and `End`
+
+Decided by the user on 2026-12-14: `ReadableBody::read` takes the buffer and a limit and returns `Read { size, end: Option<End> }`, with `End { trailers: Option<Fields> }`; `try_read` takes the same and returns `Option<Read>`, reporting everything known in memory, including a known end; `WritableBody::write` and `BodyWriter::write` take `Option<End>`. A read adds nothing only when its limit is 0 or the body has ended, after the end reads return `Read { size: 0, end: Some(End { trailers: None }) }`, and a known end is reported even at a limit of 0. Buffers keep no read limit. It supersedes the decision on reads returning the end, in `Next` and in the read limit kept by the buffer, and the decision on a read limit apart from the read size, whose aim, leaving the read size unchanged, the parameter keeps.
+
+### The writer's head and body buffers
+
+Decided by the user on 2026-12-14: HTTP/1's writer keeps a `StreamBuffer` for heads, framing and trailers and a `BodyBuffer` for the body, and sends the head, the chunk's size line, the body's segments, its closing CRLF and the ending in one vectored write; batching ready reads into one chunk stays the writer's. The fixes of the final review round stay: the ending goes in the same write, a flush refuses poisoned output, and `write_response`'s future stays small. It supersedes the decision on the writer's frame as its batch buffer.
+
 ## Scope
 
-`ReadableBody`, `WritableBody`, `Frame` and every body in `base-http`; `IncomingBody`, `LentBody`, raw input and the writers in `base-http1`; the server and client in `base-http-server` and `base-http-client`; `base-http-content`; the fixtures; the `wire` decoder in `base-http-websocket`; and the benchmarks above. Other design notes describe the body interfaces this replaces, and change with it: the [proposal](proposal.md#5-streaming-body-contract)'s streaming body contract and the [implementation notes](implementation.md#body-interfaces), which have owned frames and `Data: Chunk`; [HTTP/2](http2.md) and [HTTP/3](http3.md), which name `BodyFrame`; [duplex](duplex.md)'s direct writable client, which writes owned frames; and the [WebSocket design](websocket.md#frame-codec)'s decoder, which takes ownership of received chunks.
+`ReadableBody`, `WritableBody`, `BodyBuffer`, `Read`, `End` and every body in `base-http`; `IncomingBody`, `LentBody`, raw input and the writers in `base-http1`; the server and client in `base-http-server` and `base-http-client`; `base-http-content`; the fixtures; the `wire` decoder in `base-http-websocket`; and the benchmarks above. `StreamBuffer`, `SharedBytes`, `SharedBytesList` and `StreamBufferLoan` are base-buffer's. Other design notes describe the body interfaces this replaces, and change with it: the [proposal](proposal.md#5-streaming-body-contract)'s streaming body contract and the [implementation notes](implementation.md#body-interfaces); [HTTP/2](http2.md) and [HTTP/3](http3.md), which name `BodyFrame`; [duplex](duplex.md)'s direct writable client; and the [WebSocket design](websocket.md#frame-codec)'s decoder, which takes ownership of received chunks until the fourth step.
 
 ## Validation
 
-- **Frames.** Tests of each kind of storage; data in two segments, read a segment at a time and gathered by `data_mut`; the cached segments under Miri in CI, with both aliasing models, across moves, threads and owners returning other bytes; the read limit, retained room and shrinking with its slack; slots through compaction and `prepend`; `spare` always offering the read size, compacting and growing only by `reserve`; returning to the own buffer once given data is drained; `give` above and below the threshold, into an empty frame and one holding data; `data_mut` copying shared and static data; room in front preserved through emptying, compacting and resetting, and `prepend`; a borrowed frame; `end`, trailers and `reset`; and a read into an ended frame reported.
-- **Interface.** Tests that reads stop at the body's end and never wait once they have data; that `try_read` returns false unless it added data or marked the end, including for a full frame, and that wrappers forward it; that the end comes with the last data when known; that trailers come once; that a dropped read loses nothing and leaves the frame's data unchanged; that the stream adapter reads into the caller's slice and maps every case; and that a channel takes given data without copying and copies the own buffer.
-- **HTTP/1.** Tests over every framing, fixed, chunked with extensions and trailers, close-delimited and raw, at every split of input between buffered and unbuffered, with frames of every read size from one byte, checking that input after the body, a pipelined request or tunnel data, is never read into the frame, and that reads through a scheduler socket and TLS are cancellation safe. Coverage stays at 100%.
-- **Client.** The upload's hand-off to the driver, dropped at every point, with the sink's frame keeping the write in progress; the response body read through the erased reader, and closed early.
-- **Decoder.** The fuzz target gains a decoder fed by reads into its frame in arbitrary lengths, compared with the reference model exactly, including invalid text failing before its frame is whole; unit tests for growth in bounded steps, the limit and moving unread input; a test that a header announcing a large frame commits no more than the step; the allocation test for steady-state reads.
+- **Buffers.** base-buffer's tests cover storage, sharing and copying in `take_front`, growth, shrinking, pooled storage, lending and retention, under Miri with both aliasing models. base-http's tests cover a buffer reused across bodies with `clear`, the order of given and own data, `advance` across them, gathering with `data_mut`, data kept beyond the buffer while it reads on, a body's shared chunks taken without a copy, pooled own storage, and `Read` and `End`.
+- **Interface.** The fixtures' suite checks every body: that each read adds what it reports, within its limit, and adds data or ends; that reads at limits of one and three bytes produce the same data and trailers; that a read at a limit of 0 adds nothing, returns at once, and reports a known end; that trailers come once and later reads return the end again; that `try_read` returns `None` unless it added data or knows the end, and that wrappers forward it; that a dropped read loses nothing and leaves the buffer's data unchanged; and that faulty bodies, among them one reporting the wrong size and one ignoring its limit, fail it. A channel takes a buffer's given data without copying, splits a queued piece at a read's limit without copying, and keeps its memory near its byte limit for small writes, counted by an allocator.
+- **HTTP/1.** Tests over every framing, fixed, chunked with extensions and trailers, close-delimited and raw, at every split of input between buffered and unbuffered, with buffers of every read size and reads of every limit from one byte, checking that input after the body, a pipelined request or tunnel data, is never read into the buffer, and that reads through a scheduler socket and TLS are cancellation safe. The writer's chunks are checked under short writes of 1, 3 and 7 bytes. Coverage stays at 100%.
+- **Client.** The upload's hand-off to the driver, dropped at every point, with the sink keeping the write in progress; the response body read through the erased reader, at limits of one byte and of 0, and closed early.
+- **Decoder.** The fuzz target gains a decoder fed by reads into its buffer in arbitrary lengths, compared with the reference model exactly, including invalid text failing before its frame is whole; unit tests for growth in bounded steps, the limit and moving unread input; a test that a header announcing a large frame commits no more than the step; the allocation test for steady-state reads.
 - **Measurements on hana.** Those [with the implementation](#measurements-with-the-implementation), the WebSocket codec comparison, and the hello and client benchmarks, which must not regress.
 
 ## What exists
 
-The first and second steps are implemented, and the third is in progress, on `base-endpoint` with `write_vectored`:
+The first three steps are implemented, on `base-endpoint` with `write_vectored`, base-buffer's buffers and base-http's `BodyBuffer`:
 
-- `Frame`, `Shared` and `Segment` ([`src/body/frame.rs`](../src/body/frame.rs), [`shared.rs`](../src/body/frame/shared.rs)), the one place `base-http` allows `unsafe` code, checked under Miri in CI. Both traits read into and write from frames, with `try_read` ([`src/body/mod.rs`](../src/body/mod.rs)); `BufferedBody`, `HeadBody`, `EmptyBody` and the channel are rewritten for them.
-- HTTP/1 bodies read into frames, directly from the transport for reads of at least the connection's read size, with `try_read` for buffered input and chunk boundaries ([`crates/http1/src/input.rs`](../crates/http1/src/input.rs), [`lent.rs`](../crates/http1/src/lent.rs)). HTTP/1's writer keeps one frame, which is its batch buffer: the head is written into it and the body read after it, as [Writers](#writers) describes ([`crates/http1/src/output.rs`](../crates/http1/src/output.rs)).
-- `DynReadableBody`, `BoxedBody` and `BoxedRead` ([`src/body/boxed.rs`](../src/body/boxed.rs)); `Frame::segments`.
-- HTTP/1's imperative `write` sends from the caller's frame in one vectored write with its framing, the writer's batch sends its two segments in one, and `ResponseReader::read_response_detached`, `read_body` and `try_read_body` read a response body detached from its reader ([`crates/http1/src/client.rs`](../crates/http1/src/client.rs), [`output.rs`](../crates/http1/src/output.rs)).
-- The client's upload reads into its sink's frame, which the sink sends from ([`crates/client/src/call.rs`](../crates/client/src/call.rs), [`sink.rs`](../crates/client/src/sink.rs)); its imperative writes send from the caller's frame through a boxed write, and its response body reads the transport into the caller's frame through `DynReadableBody`, boxing each read that may wait ([`writable.rs`](../crates/client/src/writable.rs)).
-- Content parsing keeps what the parser has not consumed in its frame, parsing data where it is when the frame holds one segment ([`crates/content/src/read_content.rs`](../crates/content/src/read_content.rs)).
+- `BodyBuffer` ([`src/body/buffer.rs`](../src/body/buffer.rs)), `Read` and `End` ([`src/body/read.rs`](../src/body/read.rs)); `StreamBuffer`, `SharedBytes` and `SharedBytesList` are base-buffer's, re-exported from `body`, and `base-http` forbids `unsafe` code. Both traits read into and write from body buffers, reads with a limit, with `try_read` ([`src/body/mod.rs`](../src/body/mod.rs)); `BufferedBody`, `HeadBody`, `EmptyBody` and the channel are written for them ([`src/body/buffered.rs`](../src/body/buffered.rs), [`src/body/writable.rs`](../src/body/writable.rs)).
+- HTTP/1 bodies read into body buffers, directly from the transport for reads of at least the connection's read size, within each read's limit, with `try_read` for buffered input and chunk boundaries ([`crates/http1/src/input.rs`](../crates/http1/src/input.rs), [`lent.rs`](../crates/http1/src/lent.rs)). HTTP/1's writer keeps a head buffer and a body buffer, each batch's chunk framed by slices beside it, as [Writers](#writers) describes ([`crates/http1/src/output.rs`](../crates/http1/src/output.rs)).
+- `DynReadableBody`, `BoxedBody` and `BoxedRead` ([`src/body/boxed.rs`](../src/body/boxed.rs)).
+- HTTP/1's imperative `write` sends from the caller's buffer in one vectored write with its framing, and `ResponseReader::read_response_detached`, `read_body` and `try_read_body` read a response body detached from its reader ([`crates/http1/src/client.rs`](../crates/http1/src/client.rs), [`output.rs`](../crates/http1/src/output.rs)).
+- The client's upload reads into its sink's buffer, which the sink sends from with the end the read returned ([`crates/client/src/call.rs`](../crates/client/src/call.rs), [`sink.rs`](../crates/client/src/sink.rs)); its imperative writes send from the caller's buffer through a boxed write, and its response body reads the transport into the caller's buffer through `DynReadableBody`, boxing each read that may wait ([`writable.rs`](../crates/client/src/writable.rs)).
+- Content parsing keeps what the parser has not consumed in its buffer, parsing data where it is when the buffer holds one segment ([`crates/content/src/read_content.rs`](../crates/content/src/read_content.rs)).
 - The WebSocket decoder still takes pushed vectors, until the fourth step.
 - The prototypes are on the local branch `read-into-prototype`: `Frame` with its own buffer, read size, room in front, slots, one given segment, owned, shared or static, in two representations, and borrowing, `BufferedBody::read_frame`, `IncomingBody::read_into`, `read_frame` and `try_read_frame`, the decoder's `spare` and `filled`, and `benchmarks/read-into`.
