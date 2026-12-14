@@ -561,13 +561,15 @@ fn an_interim_continue_is_sent_once() {
 // A body whose one read adds `added` bytes and reports `reported`, with the
 // end, or, when it is not `last`, with more to follow. When it `waits`, a
 // ready read of one byte comes first, so the writer sends a batch before the
-// misreporting read, which only `read` performs.
+// misreporting read, which only `read` performs. When it `hides` its data,
+// a ready read adds it and reports that nothing was ready.
 struct Misreporting {
     added: usize,
     reported: usize,
     last: bool,
     length: Option<u64>,
     waits: bool,
+    hides: bool,
     started: bool,
 }
 
@@ -592,6 +594,10 @@ impl ReadableBody for Misreporting {
     }
     fn close(&mut self, _: Option<io::Error>) {}
     fn try_read(&mut self, buffer: &mut BodyBuffer, _: usize) -> Result<Option<Read>, io::Error> {
+        if self.hides {
+            buffer.extend(&vec![b'z'; self.added]);
+            return Ok(None);
+        }
         if !self.waits {
             return Ok(Some(self.misreport(buffer)));
         }
@@ -616,16 +622,20 @@ impl ReadableBody for Misreporting {
 // and the connection is not kept.
 #[test]
 fn a_body_misreporting_its_reads_fails_the_response() {
-    for (added, reported, last, length, waits) in [
-        (10, 5, true, Some(5), false),
-        (10, 5, true, None, false),
-        (5, 10, true, Some(10), false),
-        (5, 10, false, None, false),
-        (0, 0, false, None, false),
-        (0, 0, false, Some(4), false),
-        (10, 5, true, Some(6), true),
-        (5, 10, true, Some(11), true),
-        (0, 0, false, Some(4), true),
+    // A body of a known length of at most 1 KiB is read straight after the
+    // head, and one longer, or of no known length, into the body buffer.
+    for (added, reported, last, length, waits, hides) in [
+        (10, 5, true, Some(5), false, false),
+        (10, 5, true, None, false, false),
+        (5, 10, true, Some(10), false, false),
+        (5, 10, false, None, false, false),
+        (0, 0, false, None, false, false),
+        (0, 0, false, Some(4), false, false),
+        (10, 5, true, Some(6), true, false),
+        (5, 10, true, Some(11), true, false),
+        (0, 0, false, Some(4), true, false),
+        (4, 0, false, Some(4), false, true),
+        (4, 0, false, Some(4096), false, true),
     ] {
         let body = Misreporting {
             added,
@@ -633,6 +643,7 @@ fn a_body_misreporting_its_reads_fails_the_response() {
             last,
             length,
             waits,
+            hides,
             started: false,
         };
         let (mut output, bytes) = output();
@@ -652,4 +663,44 @@ fn a_body_misreporting_its_reads_fails_the_response() {
         let sent = bytes.lock().unwrap().clone();
         assert!(sent.is_empty() || sent.starts_with(b"HTTP/1.1 200 OK\r\n"));
     }
+}
+
+// A body whose ready read fails.
+struct FailingTry;
+
+impl ReadableBody for FailingTry {
+    type Error = io::Error;
+    fn length(&self) -> Option<u64> {
+        Some(4)
+    }
+    fn may_have_trailers(&self) -> bool {
+        false
+    }
+    fn close(&mut self, _: Option<io::Error>) {}
+    fn try_read(&mut self, _: &mut BodyBuffer, _: usize) -> Result<Option<Read>, io::Error> {
+        Err(io::Error::other("ready read failed"))
+    }
+    async fn read(
+        &mut self,
+        _: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, io::Error> {
+        unreachable!("the ready read failed")
+    }
+}
+
+// A short body whose ready read fails, while the head waits in the batch,
+// fails the response with the body's error and sends nothing.
+#[test]
+fn a_short_body_failing_its_ready_read_fails_the_response() {
+    let (mut output, bytes) = output();
+    let result = block_on(output.write_response(
+        &exchange(GET),
+        &mut Response::new(Status::OK, FailingTry),
+        &Cancellation::never(),
+    ));
+    assert!(matches!(result, Err(base_http1::Error::Body(_))));
+    assert!(!output.is_usable());
+    assert!(bytes.lock().unwrap().is_empty());
 }

@@ -43,15 +43,15 @@ async fn read_once(
 fn given_data_moves_without_a_copy() {
     block_on(async {
         let cancel = Cancellation::never();
-        let (mut body, mut writer) = BodyReader::bounded(4096, 4);
-        let data = vec![42u8; 128];
+        let (mut body, mut writer) = BodyReader::bounded(8192, 4);
+        let data = vec![42u8; 2048];
         let address = data.as_ptr();
         writer
             .write(&mut BodyBuffer::from(data), None, &cancel)
             .await
             .unwrap();
         // Shared bytes move by their handle, too.
-        static BYTES: [u8; 64] = [7; 64];
+        static BYTES: [u8; 2048] = [7; 2048];
         writer
             .write(
                 &mut BodyBuffer::from(SharedBytes::from(&BYTES)),
@@ -67,18 +67,18 @@ fn given_data_moves_without_a_copy() {
         let mut buffer = BodyBuffer::new();
         let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
         assert_eq!(buffer.data().as_ptr(), address);
-        assert_eq!(buffer.data(), &[42u8; 128][..]);
+        assert_eq!(buffer.data(), &[42u8; 2048][..]);
         assert!(!next.is_end());
-        buffer.advance(128);
+        buffer.advance(2048);
         let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
         assert_eq!(buffer.data().as_ptr(), BYTES.as_ptr());
-        assert_eq!(buffer.len(), 64);
+        assert_eq!(buffer.len(), 2048);
         assert!(next.is_end());
     });
 }
 
 #[test]
-fn given_data_of_any_size_is_read_without_a_copy() {
+fn given_data_is_read_without_a_copy_unless_small() {
     block_on(async {
         let cancel = Cancellation::never();
         let read_size = base_http::body::StreamBuffer::READ_SIZE;
@@ -97,11 +97,13 @@ fn given_data_of_any_size_is_read_without_a_copy() {
             .unwrap();
         writer.close_write(None);
 
-        // Each piece is given to the reader's buffer as it was queued.
+        // Each piece is given to the reader's buffer as it was queued, and a
+        // small one is copied into its own storage.
         let mut buffer = BodyBuffer::new();
         let read = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
         assert_eq!(read, Read::more(128));
-        assert_eq!(buffer.data().as_ptr(), small_address);
+        assert_ne!(buffer.data().as_ptr(), small_address);
+        assert_eq!(buffer.data(), &[1u8; 128][..]);
         let read = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
         assert_eq!(read, Read::last(read_size, None));
         assert_eq!(buffer.len(), 128 + read_size);
@@ -111,11 +113,43 @@ fn given_data_of_any_size_is_read_without_a_copy() {
 }
 
 #[test]
+fn small_pieces_gather_in_the_readers_own_storage() {
+    block_on(async {
+        let cancel = Cancellation::never();
+        let (mut body, mut writer) = BodyReader::bounded(4096, 8);
+        for piece in [&b"one "[..], b"two ", b"three"] {
+            writer
+                .write(&mut BodyBuffer::from(piece.to_vec()), None, &cancel)
+                .await
+                .unwrap();
+        }
+        writer.close_write(None);
+        let mut buffer = BodyBuffer::new();
+        loop {
+            if body
+                .read(&mut buffer, usize::MAX, &cancel)
+                .await
+                .unwrap()
+                .is_end()
+            {
+                break;
+            }
+        }
+        // Each piece was copied after the last, into one segment.
+        assert_eq!(
+            buffer.segments().collect::<Vec<_>>(),
+            [&b"one two three"[..]]
+        );
+    });
+}
+
+#[test]
 fn a_read_limit_splits_a_queued_piece_without_a_copy() {
     block_on(async {
         let cancel = Cancellation::never();
-        let (mut body, mut writer) = BodyReader::bounded(64, 4);
-        let data = b"hello world".to_vec();
+        let (mut body, mut writer) = BodyReader::bounded(8192, 4);
+        let data: Vec<u8> = (0..4096).map(|i| i as u8).collect();
+        let expected = data.clone();
         let address = data.as_ptr();
         writer
             .write(&mut BodyBuffer::from(data), None, &cancel)
@@ -128,18 +162,21 @@ fn a_read_limit_splits_a_queued_piece_without_a_copy() {
             body.read(&mut buffer, 0, &cancel).await.unwrap(),
             Read::more(0)
         );
-        let read = body.read(&mut buffer, 5, &cancel).await.unwrap();
-        assert_eq!(read, Read::more(5));
+        let read = body.read(&mut buffer, 2048, &cancel).await.unwrap();
+        assert_eq!(read, Read::more(2048));
         assert_eq!(
             (buffer.data(), buffer.data().as_ptr()),
-            (&b"hello"[..], address)
+            (&expected[..2048], address)
         );
         buffer.clear();
         writer.close_write(None);
         // The rest stays queued, and is the last data.
-        let read = body.read(&mut buffer, 100, &cancel).await.unwrap();
-        assert_eq!(read, Read::last(6, None));
-        assert_eq!(buffer.data(), b" world");
+        let read = body.read(&mut buffer, 8192, &cancel).await.unwrap();
+        assert_eq!(read, Read::last(2048, None));
+        assert_eq!(
+            (buffer.data(), buffer.data().as_ptr()),
+            (&expected[2048..], address.wrapping_add(2048))
+        );
         // A finished body's end is known at a limit of 0.
         assert_eq!(body.try_read(&mut buffer, 0).unwrap(), Some(Read::ended()));
     });
@@ -233,8 +270,9 @@ fn given_data_that_fits_the_byte_limit_waits_for_room_and_moves_whole() {
 fn a_given_piece_larger_than_the_byte_limit_is_shared_in_pieces_that_fit() {
     block_on(async {
         let cancel = Cancellation::never();
-        let (mut body, mut writer) = BodyReader::bounded(4, 8);
-        let data: Vec<u8> = (0..10).collect();
+        let (mut body, mut writer) = BodyReader::bounded(2048, 8);
+        let data: Vec<u8> = (0..6000).map(|i| i as u8).collect();
+        let expected = data.clone();
         let address = data.as_ptr();
         let producer = async {
             let mut buffer = BodyBuffer::from(data);
@@ -252,7 +290,7 @@ fn a_given_piece_larger_than_the_byte_limit_is_shared_in_pieces_that_fit() {
                 let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
                 while !buffer.is_empty() {
                     let piece = buffer.data();
-                    assert!(piece.len() <= 4, "{}", piece.len());
+                    assert!(piece.len() <= 2048, "{}", piece.len());
                     offsets.push(piece.as_ptr() as usize - address as usize);
                     received.extend_from_slice(piece);
                     let n = piece.len();
@@ -264,8 +302,8 @@ fn a_given_piece_larger_than_the_byte_limit_is_shared_in_pieces_that_fit() {
             }
         };
         let ((), (offsets, received)) = futures_lite::future::zip(producer, consumer).await;
-        assert_eq!(offsets, [0, 4, 8]);
-        assert_eq!(received, (0..10).collect::<Vec<u8>>());
+        assert_eq!(offsets, [0, 2048, 4096]);
+        assert_eq!(received, expected);
     });
 }
 
@@ -586,7 +624,7 @@ fn forwarding_through_the_writable_trait_moves_data_and_trailers_without_a_copy(
         let cancel = Cancellation::never();
         let (mut input, mut producer) = BodyReader::bounded(4096, 2);
         let (mut output, mut writer) = BodyReader::bounded(4096, 2);
-        let data = vec![42u8; 128];
+        let data = vec![42u8; 2048];
         let data_pointer = data.as_ptr();
         let fields = Fields::try_from_pairs([("x-result", vec![b'a'; 512])]).unwrap();
         let field_pointer = fields.pairs()[0].value().as_ptr();
@@ -633,7 +671,7 @@ fn forwarding_through_the_writable_trait_moves_data_and_trailers_without_a_copy(
         let mut buffer = BodyBuffer::new();
         let next = output.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
         assert_eq!(buffer.data().as_ptr(), data_pointer);
-        assert_eq!(buffer.len(), 128);
+        assert_eq!(buffer.len(), 2048);
         let Some(End {
             trailers: Some(trailers),
         }) = next.end

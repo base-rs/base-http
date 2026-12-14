@@ -5,7 +5,7 @@ use crate::{Error, Exchange, wire};
 use base_endpoint::stream::WritableStream;
 use base_http::{
     InterimHandler, Response, ResponseMetadata, Status, Version,
-    body::{BodyBuffer, End, ReadableBody, StreamBuffer},
+    body::{BodyBuffer, End, Read, ReadableBody, StreamBuffer},
 };
 use base_scheduler::{Cancellation, OperationResult};
 use smallvec::SmallVec;
@@ -35,6 +35,47 @@ async fn wait<F: Future>(future: F, cancellation: &Cancellation) -> Result<F::Ou
 // a batch is sent before the next body read once it holds this much. Reads
 // have no limit, so a body holding its data gives each chunk whole.
 const OUTPUT_BATCH_LIMIT: usize = 16 * 1024;
+
+// A read of at most this much, of a body not sent as chunks, into a body
+// buffer holding nothing earlier, is copied into the head's batch: a small
+// message then goes out in one contiguous write, and small pieces gather in
+// one region rather than a slice each, which costs more than the copy.
+const COPIED_BODY: usize = 2 * 1024;
+
+// A body of a known length of at most this much is read straight after the
+// head when it is ready: the body buffer copies any data it is given of up to
+// this length, so all of it lands there.
+const DIRECT_BODY: u64 = 1024;
+
+// Check a read's report against what it `added`, count its data and finish
+// the body at its end, returning whether it ended. A body that misreports
+// what it added, or adds nothing without ending, which would make a reader's
+// loop spin, breaks its contract, and its data cannot be framed with
+// confidence. The end is taken out of the read here, before anything is
+// awaited, so that its trailers are not kept in a future across the writes.
+#[inline]
+fn checked_read(
+    read: Read,
+    added: Option<usize>,
+    encoding: &mut BodyEncoder,
+) -> Result<bool, Error> {
+    if added != Some(read.size) {
+        return Err(Error::Invalid("body read reported other than it added"));
+    }
+    if read.size == 0 && read.end.is_none() {
+        return Err(Error::Invalid("body read added nothing and did not end"));
+    }
+    if read.size != 0 {
+        encoding.count(read.size)?;
+    }
+    match read.end {
+        None => Ok(false),
+        Some(End { trailers }) => {
+            encoding.finish(trailers)?;
+            Ok(true)
+        }
+    }
+}
 
 // The room a message's head starts with.
 const HEAD_ROOM: usize = 256;
@@ -81,8 +122,14 @@ fn batch_slices<'a>(
         if chunked {
             slices.push(IoSlice::new(chunk_line(body.len(), line)));
         }
-        for segment in body.segments() {
-            slices.push(IoSlice::new(segment));
+        // Usually one segment, pushed without walking the segments.
+        let front = body.data();
+        if front.len() == body.len() {
+            slices.push(IoSlice::new(front));
+        } else {
+            for segment in body.segments() {
+                slices.push(IoSlice::new(segment));
+            }
         }
         if chunked {
             slices.push(IoSlice::new(b"\r\n"));
@@ -260,14 +307,19 @@ impl<W: WritableStream> ResponseWriter<W> {
         // Every segment, with a chunk's framing, in one vectored write where
         // the transport takes it.
         if self.body.is_empty() && self.ending.is_empty() {
-            if self.head.is_empty() {
-                return Ok(());
+            // The head alone, as a small message or a batch of trailers is,
+            // in plain writes, advancing past what each takes so that it is
+            // never sent again; nothing is split from a body.
+            while !self.head.is_empty() {
+                match progressed(self.writer.write(self.head.data(), cancellation).await) {
+                    Ok(n) => self.head.advance(n),
+                    Err(error) => {
+                        self.discard_batch();
+                        return Err(error);
+                    }
+                }
             }
-            // The head alone, as a message without a body or a batch of
-            // trailers is, in plain writes.
-            let sent = send_all(&mut self.writer, self.head.data(), cancellation).await;
-            self.discard_batch();
-            return sent;
+            return Ok(());
         }
         let mut slices = Slices::new();
         batch_slices(
@@ -555,9 +607,11 @@ impl<W: WritableStream> ResponseWriter<W> {
         if result.is_ok() {
             result = self.flush(cancellation).await;
         }
-        // The batch is empty, or holds what a failed message left, which the
-        // poisoned lane never sends.
-        self.discard_batch();
+        // A sent batch is empty; a failed message's is never sent by the
+        // poisoned lane.
+        if result.is_err() {
+            self.discard_batch();
+        }
         result
     }
 
@@ -580,6 +634,34 @@ impl<W: WritableStream> ResponseWriter<W> {
             }
         };
         let chunked = matches!(encoding.framing, Framing::Chunked(_));
+        // A body whose length is short enough that the buffer copies all it
+        // is given, and that is ready, is read straight after the head: it is
+        // copied once, and the message goes out in one contiguous write.
+        if matches!(encoding.framing, Framing::Fixed(length) if length <= DIRECT_BODY)
+            && self.body.is_empty()
+        {
+            let before = self.head.len();
+            std::mem::swap(&mut self.head, self.body.own_mut());
+            let read = body.try_read(&mut self.body, usize::MAX);
+            std::mem::swap(&mut self.head, self.body.own_mut());
+            // Given data the buffer did not copy, which only a body giving
+            // more than its length leaves, and which then fails its count,
+            // is in the body buffer before what the head now holds, so all
+            // of the head's bytes go after it.
+            self.split = 0;
+            let added = (self.head.len() + self.body.len()).checked_sub(before);
+            match read.map_err(failed)? {
+                Some(read) => {
+                    if checked_read(read, added, encoding)? {
+                        return Ok(());
+                    }
+                }
+                None if added != Some(0) => {
+                    return Err(Error::Invalid("body read reported other than it added"));
+                }
+                None => {}
+            }
+        }
         loop {
             // The body's data so far, so that what a read added is measured
             // rather than taken from what it reports.
@@ -587,6 +669,11 @@ impl<W: WritableStream> ResponseWriter<W> {
             // What the body has ready is taken without a read's future.
             let read = match body.try_read(&mut self.body, usize::MAX).map_err(failed)? {
                 Some(read) => read,
+                // Data added by a read reporting nothing ready would be sent
+                // uncounted.
+                None if self.body.len() != before => {
+                    return Err(Error::Invalid("body read reported other than it added"));
+                }
                 None => {
                     // A read may wait, and holds the batch while it does, so
                     // the batch is sent first, with whole chunks, so the peer
@@ -611,35 +698,23 @@ impl<W: WritableStream> ResponseWriter<W> {
                     .map_err(failed)?
                 }
             };
-            // A body that misreports what it added, or adds nothing without
-            // ending, which would make this loop spin, breaks its contract,
-            // and its data cannot be framed with confidence.
-            let added = self.body.len().checked_sub(before);
-            if added != Some(read.size) {
-                return Err(Error::Invalid("body read reported other than it added"));
-            }
-            if read.size == 0 && read.end.is_none() {
-                return Err(Error::Invalid("body read added nothing and did not end"));
-            }
-            if read.size != 0 {
-                encoding.count(read.size)?;
-                // The batch's first body data: the head's bytes so far go
-                // before it.
-                if before == 0 {
+            let size = read.size;
+            let ended = checked_read(read, self.body.len().checked_sub(before), encoding)?;
+            if size != 0 && before == 0 {
+                if !chunked && size <= COPIED_BODY {
+                    // Nothing of the body precedes it, so after the head's
+                    // bytes is its place.
+                    for segment in self.body.segments() {
+                        self.head.extend(segment);
+                    }
+                    self.body.advance(size);
+                } else {
+                    // The batch's first body data: the head's bytes so far go
+                    // before it.
                     self.split = self.head.len();
                     self.chunked = chunked;
                 }
             }
-            // The end is taken out of the read before anything is awaited,
-            // so that its trailers are not kept in the future across the
-            // writes.
-            let ended = match read.end {
-                None => false,
-                Some(End { trailers }) => {
-                    encoding.finish(trailers)?;
-                    true
-                }
-            };
             if ended {
                 if chunked {
                     encoding.write_end(self, false, cancellation).await?;

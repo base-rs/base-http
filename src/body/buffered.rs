@@ -167,11 +167,7 @@ impl BufferedBody {
                 continue;
             }
             size = rest.min(limit);
-            if size == chunk.len() {
-                buffer.give(chunk.clone());
-            } else {
-                buffer.give(chunk.range(self.offset..self.offset + size));
-            }
+            buffer.give_part(chunk, self.offset..self.offset + size);
             self.offset += size;
             if self.offset == chunk.len() {
                 self.index += 1;

@@ -52,22 +52,31 @@ fn given_data_precedes_own_data() {
     assert_eq!(buffer.data(), b"");
     assert_eq!(segments(&buffer), Vec::<Vec<u8>>::new());
     buffer.extend(b"own ");
-    // Giving moves the own data before the given data, to keep the order.
-    buffer.give(SharedBytes::from_static(b"given "));
+    // A small piece is copied after the own data.
+    buffer.give(SharedBytes::from_static(b"copied "));
+    assert_eq!(segments(&buffer), [b"own copied ".to_vec()]);
+    // Giving a larger one moves the own data before it, to keep the order.
+    static GIVEN: [u8; 2048] = [b'g'; 2048];
+    buffer.give(SharedBytes::from_static(&GIVEN));
     buffer.extend(b"read");
     assert_eq!(
         segments(&buffer),
-        [b"own ".to_vec(), b"given ".to_vec(), b"read".to_vec()]
+        [b"own copied ".to_vec(), GIVEN.to_vec(), b"read".to_vec()]
     );
-    assert_eq!(buffer.len(), 14);
-    assert_eq!(buffer.data(), b"own ");
+    assert_eq!(buffer.len(), 11 + 2048 + 4);
+    assert_eq!(buffer.data(), b"own copied ");
     // Advancing crosses the given segments into the own data.
-    buffer.advance(6);
-    assert_eq!(segments(&buffer), [b"ven ".to_vec(), b"read".to_vec()]);
-    buffer.advance(5);
+    buffer.advance(13);
+    assert_eq!(segments(&buffer), [GIVEN[2..].to_vec(), b"read".to_vec()]);
+    buffer.advance(2047);
     assert_eq!(buffer.data(), b"ead");
     buffer.advance(3);
     assert!(buffer.is_empty());
+    // A buffer's read size bounds what is copied.
+    let mut buffer = BodyBuffer::with_read_size(4);
+    buffer.give(SharedBytes::from_static(b"four"));
+    buffer.give(SharedBytes::from_static(b"given"));
+    assert_eq!(segments(&buffer), [b"four".to_vec(), b"given".to_vec()]);
 }
 
 #[test]

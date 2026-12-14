@@ -106,37 +106,56 @@ fn immutable_shared_chunks_do_not_require_copying_payloads() {
 
 #[test]
 fn shared_chunks_are_readable_body_data() {
-    let original: Arc<[u8]> = Arc::from(&b"hello"[..]);
+    let original: Arc<[u8]> = Arc::from(vec![b'h'; 2048]);
     let mut body = BufferedBody::from(SharedBytes::from(Arc::clone(&original)));
     // The buffer holds the shared bytes themselves.
     let mut buffer = BodyBuffer::new();
     let next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
     assert_eq!(buffer.data().as_ptr(), original.as_ptr());
-    assert_eq!(buffer.data(), b"hello");
+    assert_eq!(buffer.data(), &original[..]);
     assert!(next.is_end());
     // A shared buffer may have other owners, so taking it as a vector copies.
     let segment = buffer.take_front(usize::MAX).expect("the given segment");
     let vector = segment.into_vec();
     assert_ne!(vector.as_ptr(), original.as_ptr());
-    assert_eq!(vector, b"hello");
+    assert_eq!(vector, &original[..]);
+}
+
+#[test]
+fn small_chunks_are_copied_into_the_buffer() {
+    let original: Arc<[u8]> = Arc::from(&b"hello"[..]);
+    let mut body = BufferedBody::new([SharedBytes::from(Arc::clone(&original)), b" there".into()]);
+    let never = Cancellation::never();
+    let mut buffer = BodyBuffer::new();
+    assert_eq!(
+        block_on(body.read(&mut buffer, usize::MAX, &never)).unwrap(),
+        Read::more(5)
+    );
+    assert_eq!(
+        block_on(body.read(&mut buffer, usize::MAX, &never)).unwrap(),
+        Read::last(6, None)
+    );
+    // Both chunks were copied, one after the other.
+    assert_ne!(buffer.data().as_ptr(), original.as_ptr());
+    assert_eq!(buffer.segments().collect::<Vec<_>>(), [&b"hello there"[..]]);
 }
 
 #[test]
 fn a_limit_shorter_than_a_chunk_gives_its_front_without_a_copy() {
-    let original: Arc<[u8]> = Arc::from(&b"hello"[..]);
+    let original: Arc<[u8]> = Arc::from((0..4096).map(|i| i as u8).collect::<Vec<u8>>());
     let mut body = BufferedBody::new([SharedBytes::from(Arc::clone(&original)), b"!".into()]);
     let never = Cancellation::never();
     let mut buffer = BodyBuffer::new();
     // A limit of 0 adds nothing and returns at once.
     assert_eq!(body.try_read(&mut buffer, 0).unwrap(), Some(Read::more(0)));
-    let read = block_on(body.read(&mut buffer, 2, &never)).unwrap();
-    assert_eq!(read, Read::more(2));
-    assert_eq!(buffer.data(), b"he");
+    let read = block_on(body.read(&mut buffer, 2048, &never)).unwrap();
+    assert_eq!(read, Read::more(2048));
+    assert_eq!(buffer.data(), &original[..2048]);
     assert_eq!(buffer.data().as_ptr(), original.as_ptr());
     buffer.clear();
     // The rest of the chunk is read next, and taken whole by a later chunk
     // read.
-    assert_eq!(body.read_chunk().as_deref(), Some(&b"llo"[..]));
+    assert_eq!(body.read_chunk().as_deref(), Some(&original[2048..]));
     assert_eq!(
         body.try_read(&mut buffer, 4).unwrap(),
         Some(Read::last(1, None))
@@ -181,7 +200,8 @@ fn a_read_end_is_final_until_the_body_is_rewound() {
     assert_eq!(read, Read::more(2));
     let read = block_on(body.read(&mut buffer, 2, &never)).unwrap();
     assert_eq!(read, Read::last(2, None));
-    assert_eq!(buffer.segments().collect::<Vec<_>>(), [&b"ab"[..], b"cd"]);
+    // Small chunks are copied, into one segment.
+    assert_eq!(buffer.segments().collect::<Vec<_>>(), [&b"abcd"[..]]);
 }
 
 #[test]
