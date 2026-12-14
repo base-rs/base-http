@@ -63,16 +63,26 @@ pub struct Read {
     pub end: Option<End>,
 }
 
-/// A body's end, with any trailers.
+/// A body's end, with any trailers, kept behind a box so that `End` is one
+/// word and `Read` three.
 pub struct End {
-    pub trailers: Option<Fields>,
+    trailers: Option<Box<Fields>>,
+}
+
+impl End {
+    pub const fn new() -> Self;
+    pub fn with_trailers(trailers: Fields) -> Self;
+    pub fn from_trailers(trailers: Option<Fields>) -> Self;
+    pub fn trailers(&self) -> Option<&Fields>;
+    pub fn take_trailers(&mut self) -> Option<Fields>;
+    pub fn into_trailers(self) -> Option<Fields>;
 }
 ```
 
 - **Storage.** A buffer's data is the `SharedBytes` given to it, in order, followed by the data in its own storage, a [base-buffer](https://github.com/base-rs/base-buffer/blob/main/design/buffers.md) `StreamBuffer`. Giving moves any own data into the given list first, taking it with the own storage's `take_front`, which shares a large piece and copies a small one, so the order is always the given data, then the own data, and nothing is gathered to add data after a given segment. Reads from a source fill the own storage after the given data.
 - **Consuming.** Consumers take the data a segment at a time with `data` and `advance`, which crosses from the given segments into the own data, send every segment at once from `segments`, or keep data beyond the buffer with `take_front`, a given segment as it is, split when longer, unless it is a small part of a large storage, or the own data's front, shared or copied as the own storage decides. `data_mut` returns the data contiguous and mutable: the own data in place, after gathering any given data into new own storage before it.
 - **The own storage.** A buffer keeps its own storage through every body it reads. Its read size, 16 KiB by default, is the room a read is offered; a new buffer's first allocation is what `spare_up_to` asks for, up to the read size, so a buffer created for a 1 KiB `Content-Length` body allocates 1 KiB. A buffer given a pool takes its storage from the pool's slots, and falls back to the heap when none is free. base-buffer's design records how the own storage grows, shrinks, shares and lends.
-- **Giving.** Given data is kept without a copy: shared and static data by their handle, so the giving body keeps its data, and owned data once, as `SharedBytes`. The branch copies given data of at most 1 KiB, or of the read size when smaller, after the own data instead, as [proposed](#proposed-copying-small-given-data); the design decided on 2026-12-14 has no threshold below which giving copies.
+- **Giving.** Given data is kept without a copy: shared and static data by their handle, so the giving body keeps its data, and owned data once, as `SharedBytes`. Given data of at most 1 KiB, or of the read size when smaller, is copied after the own data instead, as [decided](#copying-small-given-data) on 2026-12-15; the threshold is internal.
 - **The end is returned, not stored.** A read returns its `Read`; the buffer holds only bytes, so it needs no reset to read another body, only `clear`, and a wrapper that passes a read's result on forwards the trailers by construction.
 
 ### Reading
@@ -106,7 +116,7 @@ pub trait ReadableBody: Send {
 - **Cancellation.** Pre-cancellation prevents consumption. A dropped or cancelled read loses nothing and leaves the buffer's data as it was, though `spare_up_to` may have moved or grown its own storage. A read is implementable this way because it records what it added with `filled` or `give` only in its final synchronous step, after which it does not wait, and because transports transfer bytes only within the poll that returns them, as scheduler socket readers and the TLS stream do.
 - **Progress.** `size` is the number of bytes the read added, at most `limit`. A read adds at least one byte unless its limit is 0 or the body has ended. It never goes past the body's end and never waits once it has data. It may stop at a framing unit, a chunked-encoding chunk or an HTTP/2 or HTTP/3 data frame, and may add several units that are already queued. Empty units are skipped.
 - **The last data.** A body that knows its data has ended returns its `End` from the read that adds the last data, so a writer can finish a message without another read, and an HTTP/2 or HTTP/3 writer set END_STREAM on the last data frame. A body that learns of its end only later reports it from a read that adds nothing.
-- **Past the end.** After the end, a read returns `Read { size: 0, end: Some(End { trailers: None }) }` and adds nothing: trailers are reported once. A `try_read` past the end returns the same, or `None` from a body that never takes data without waiting.
+- **Past the end.** After the end, a read returns `Read::ended()`, an end without trailers, and adds nothing: trailers are reported once. A `try_read` past the end returns the same, or `None` from a body that never takes data without waiting.
 - **A limit of 0.** A read with a limit of 0 adds nothing and returns at once: the end when the body knows it has ended, and otherwise `Read { size: 0, end: None }`, without reading, parsing framing or waiting; `try_read` returns `None` unless the end is known.
 - **A limit shorter than a unit.** A body holding a chunk or queued piece longer than the limit gives the front of it, a view of the same bytes, and gives the rest to later reads; a body reading a source reads at most the limit.
 - **Between bodies.** The buffer is the caller's: it calls `clear` before reading another body into it. The limit is each read's own, so nothing about it is reset.
@@ -425,9 +435,9 @@ Decided by the user on 2026-12-14: HTTP/1's writer keeps a `StreamBuffer` for he
 
 Decided by the user on 2026-12-14: HTTP/1's writer and the client's upload read bodies with no limit, `usize::MAX`, rather than the batch size. A body holding its data then gives each chunk whole, without a copy, so a large cached or static response is one chunk sent from where it is rather than many chunks of 16 KiB each with framing and a write of their own; a body reading a source still reads at most its buffer's read size, and the batch size still decides when a batch is sent. A body that reports other than it added, or adds nothing without ending, fails the message, since the writer measures what each read added rather than trusting the report.
 
-### Proposed: copying small given data
+### Copying small given data
 
-Proposed on 2026-12-15, after profiling the small-message costs ([profiles](../benchmarks/bodies/profiles-body-buffers-20261215.md)): should `BodyBuffer::give` copy data of at most 1 KiB, or of the read size when smaller, after the own data, rather than always keeping it as a segment of its own, moving the own data before it? Recommended: yes. A segment costs its 64-byte handle moved into the list, a slice of the vectored write and a drop after it, more than copying 1 KiB; small pieces given one after another then gather in one region, and the order is kept, since own data comes last. With it, HTTP/1's writer reads a ready body of a known length of at most 1 KiB straight after the head, so it is copied once and the message goes out in one write. Measured on hana, five runs alternating, against the same build without either: 1 KiB responses cost 2.7–4.8% less, apart but the static one, 64-byte channel writes 10.1% less and 1 KiB writes 1.8% less, apart, and both bring those cases level with `main`; 4 KiB writes cost 4.5% more, overlapping, and 8 KiB writes 0.9% more, apart, both still 14–16% less than `main`. `BodyBuffer::from` keeps its one piece as given whatever its length, and a body giving a part of its chunk copies a small part by reference, without a handle. It reverses the line of the body buffer's design that giving never copies, and was committed on the branch, `26b687d5`, before that was noticed; without it, the branch returns to always keeping given data, by setting the threshold and the writer's short body to 0.
+Decided by the user on 2026-12-15, after profiling the small-message costs ([profiles](../benchmarks/bodies/profiles-body-buffers-20261215.md)): `BodyBuffer::give` copies data of at most 1 KiB, or of the read size when smaller, after the own data, rather than always keeping it as a segment of its own, moving the own data before it, and HTTP/1's writer sends a ready body of at most 1 KiB right after its head in one write; both thresholds stay internal. A segment costs its 64-byte handle moved into the list, a slice of the vectored write and a drop after it, more than copying 1 KiB; small pieces given one after another then gather in one region, and the order is kept, since own data comes last. With it, HTTP/1's writer reads a ready body of a known length of at most 1 KiB straight after the head, so it is copied once and the message goes out in one write. Measured on hana, five runs alternating, against the same build without either: 1 KiB responses cost 2.7–4.8% less, apart but the static one, 64-byte channel writes 10.1% less and 1 KiB writes 1.8% less, apart, and both bring those cases level with `main`; 4 KiB writes cost 4.5% more, overlapping, and 8 KiB writes 0.9% more, apart, both still 14–16% less than `main`. `BodyBuffer::from` keeps its one piece as given whatever its length, and a body giving a part of its chunk copies a small part by reference, without a handle. It supersedes the line of the 2026-12-14 body buffer design that there is no threshold below which giving copies.
 
 ### Proposed: the decoder's partial units
 
