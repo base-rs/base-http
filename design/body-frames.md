@@ -159,7 +159,7 @@ pub trait WritableBody: Send {
 ### Writers
 
 - **HTTP/1's response and request writers** keep a head buffer, a `StreamBuffer`, and a body buffer, a `BodyBuffer`. Heads, chunk framing written as bytes, trailers and small writes go into the head buffer; the body is read into the body buffer after them, and the head buffer records where its bytes before the body end, so a trailer section written after the body's data goes after it. A batch is sent in one vectored write: the head's bytes before the body, the body's data as one chunk, its size line and closing CRLF slices beside its segments when chunked, the head's bytes after the body, and the chunked ending, the last chunk and final line without trailers, as a static slice. Successive reads that are ready, taken with `try_read`, collect in the body buffer and are one chunk, costing one size line. The batch is sent once it holds 16 KiB, before a read that may wait, so the peer has whole chunks while the body waits, or at the end. The writer reads with no limit: a body holding its data gives each chunk whole, without a copy, so a large static or cached response is one chunk sent from where it is, and a source reads at most the body buffer's read size. Both buffers keep their own storage across messages; a message's head and small body are sent in one write.
-- **HTTP/2's and HTTP/3's connection drivers**, when they come, read each stream's outgoing body with the stream's flow-control credit as the limit, so that they keep choosing which stream to send and how much. Credit for received data is released by the read that takes it, as the [HTTP/2 design](http2.md) already requires.
+- **HTTP/2's and HTTP/3's connection drivers**, when they come, read each stream's outgoing body with the stream's flow-control credit as the limit, so that they keep choosing which stream to send and how much. Credit for received data is released by the read that takes it, as the [HTTP/2 design](http2.md) already requires. A sketch in [`tests/http2_data.rs`](../tests/http2_data.rs) shows the interface fits: it reads a body with the window as the limit, takes the data with `take_front` into a `SharedBytesList` in pieces of at most the peer's frame size, without a copy, writes each 9-byte DATA header into a `StreamBuffer`, sets END_STREAM on the last DATA frame from the read's `End` when there are no trailers, or on an empty DATA frame when the end comes alone, and sends every frame of a turn in one vectored write.
 
 ### The client
 
@@ -198,6 +198,7 @@ The fourth step implements this; the decoder still takes pushed vectors until th
 - **Text.** While it waits, the decoder checks a frame's text as it arrives, so that invalid text fails at once.
 - **Compression.** With permessage-deflate, compressed frames never grow the input; they are read in read-size pieces and inflated into the assembly buffer, as the [WebSocket design](websocket.md#permessage-deflate) requires.
 - **Cost.** The first large message on a connection pays for growing the decoder's buffer, which moves what has arrived. Later messages reuse the storage, which returns to the read size, or the room reserved, once it empties, bounding the memory each connection keeps.
+- **Prototype.** [`crates/websocket/src/wire/input.rs`](../crates/websocket/src/wire/input.rs), a test module, frames single frames on a `StreamBuffer`: it reads with `read_from` and `try_read_from` through a closure given the spare room, parses each header where it is, reserves room for the rest of the frame in steps of at most 256 KiB, unmasks and checks text in place as the payload arrives with `data_mut`, and takes a whole frame with `take_front`, which shares a 1 MiB frame's storage rather than copying it. Its tests read frames of 0 bytes to 1 MiB a byte, 7 bytes, 4 KiB and all at a time, fail invalid text before half of its frame has arrived, accept text split within a character across reads, and show that a header announcing a 1 TiB frame commits at most two steps. The interface fits as it is; the [proposed decisions](#proposed-the-decoders-partial-units) for the fourth step follow from it.
 
 ### Efficiency
 
@@ -320,6 +321,12 @@ After the final review round, which wrote the head with one branch per field, se
 - **Built 64 KiB responses** measured +5.9% with overlapping runs, then +13.3% with runs apart in ten more runs, and +1.7% with overlapping runs, the previous build +2.9%, when run again in the same way; the cause of the +13.3% is not isolated, and this case is open.
 - **The proxy's** CPU per forwarded request is the same as `main`'s, within −3.9% to +2.6%, except 1 MiB chunked uploads at concurrency 32, +2.5% with heap storage and +1.3% pooled, with runs apart, which remain open; the 1 MiB upload at concurrency 32 is now the same as `main`'s.
 
+Bodies read into base-http's `BodyBuffer` on base-buffer, with a limit for each read, measured on hana against `main` at `0d1ec075` and the reviewed `buffer-frames` branch with [the bodies benchmark](../benchmarks/bodies/readme.md#results-body-buffers-hana-2026-12-14) and [the client benchmark's proxy role](../benchmarks/client/proxy-body-buffers-20261214.md), five runs of each, with heap and pooled storage:
+
+- **Faster:** channel writes of 4 KiB and 8 KiB, 12.5–21.8% less than `main` and 8.7–14.6% less than `buffer-frames`, apart, since a queued piece is given to the reader's buffer as it is; 1 MiB cached and static responses, 2.6–4.3% less than `main`, apart.
+- **Slower, open:** small requests, 4.9–11.1% more than `main` and 4.2–6.6% more than `buffer-frames`; 1 KiB responses, 10.2–12.1% more than `main` and 6.9–7.5% more than `buffer-frames`, with 9% more instructions; 64 KiB responses, 5.3–13.0% more than `main`; 64-byte channel writes, 20.6% more; chunked reads of 8 KiB chunks, 4.3–4.4% more; all apart but the shared 64 KiB response. These are costs per message and per piece, not isolated, since neither host allows a sampling profile.
+- **The proxy:** the same as `main` with heap storage, within −0.1% to +3.0%, apart only without bodies at concurrency 32, +2.9%; with pooled storage +1.0% to +5.1%, apart in four of ten cases. The 1 MiB chunked uploads that were open after the previous round cost the same as `main`, within +0.9% to +1.7%.
+
 Each step of the implementation measures, as its exit evidence, the first step including a Miri job in CI and frames created per request for `Content-Length` and chunked bodies, since between chunks a body does not know what it needs and a new frame allocates its read size: reads over a loopback socket and over TLS; small requests read into a reused frame, which the prototype brought to chunks' cost with `try_read`; a channel producer feeding HTTP/1's writer; small requests per second, with the hello benchmark; tiny framing units, 1 KiB chunks; the decoder through its frame, its memory per connection under adversarial headers, and its first large message on a fresh connection; allocation counts; the client's `call`, uploads and responses; and a proxy forwarding between two HTTP/1 connections, with `Content-Length` and chunked output, counting system calls.
 
 ## Decisions
@@ -414,6 +421,18 @@ Decided by the user on 2026-12-14: HTTP/1's writer keeps a `StreamBuffer` for he
 ### Writers read without a limit
 
 Decided by the user on 2026-12-14: HTTP/1's writer and the client's upload read bodies with no limit, `usize::MAX`, rather than the batch size. A body holding its data then gives each chunk whole, without a copy, so a large cached or static response is one chunk sent from where it is rather than many chunks of 16 KiB each with framing and a write of their own; a body reading a source still reads at most its buffer's read size, and the batch size still decides when a batch is sent. A body that reports other than it added, or adds nothing without ending, fails the message, since the writer measures what each read added rather than trusting the report.
+
+### Proposed: the decoder's partial units
+
+Proposed on 2026-12-14, the fourth step's open decision 2: should the decoder keep partial units, an incomplete frame header, an incomplete character of text, a control frame's payload, in fixed arrays of its own? Recommended: no. With its input contiguous in a `StreamBuffer`, an incomplete header or character stays where it arrived and is parsed again when more arrives, as the prototype does with `Header::parse` and `utf8::split`, and a control frame between fragments is taken from the buffer like any frame, so fixed arrays would only copy what the buffer already holds.
+
+### Proposed: checking text once
+
+Proposed on 2026-12-14, the fourth step's open decision 3: should text be checked as it arrives and again once its message is whole? Recommended: as it arrives only, recording how much is checked, so that invalid text fails at once and each byte is checked once, with the end of the message checking only that no character is left incomplete; checking the whole message again doubles the work for nothing the first pass missed.
+
+### Proposed: the decoder's sizes
+
+Proposed on 2026-12-14, the fourth step's open decision 6: should the decoder offer `with_read_size` and `with_retained`, with the growth step a constant? Recommended: `with_read_size` only, passed to its `StreamBuffer`, and the 256 KiB step a private constant. base-buffer has no retained room: its storage returns to the read size once it empties, and the room reserved for a frame in progress keeps a large frame contiguous, so `with_retained` has nothing to set; an owner wanting larger storage kept sets a larger read size.
 
 ## Scope
 
