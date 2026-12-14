@@ -770,7 +770,7 @@ fn request_output_failures_and_cancellation_retire_the_lane() {
 }
 
 #[test]
-fn failed_request_heads_never_accept_body_frames() {
+fn failed_request_heads_never_accept_body_writes() {
     block_on(async {
         let metadata = request(Method::POST, b"").metadata;
         let cancelled = Cancellation::new();
@@ -834,7 +834,7 @@ fn failed_request_heads_never_accept_body_frames() {
 }
 
 #[test]
-fn imperative_request_frames_require_an_active_flushed_body() {
+fn imperative_request_writes_require_an_active_flushed_body() {
     block_on(async {
         let metadata = request(Method::POST, b"").metadata;
         let (mut writer, output) = request_writer();

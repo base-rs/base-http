@@ -218,9 +218,10 @@ impl Staged {
 }
 
 impl Staged {
-    // The steps before the next wait: up to `limit` bytes of data, trailers
-    // or the end, or the latch of a wait that is first. At a limit of 0 data
-    // waits, and a known end is reported.
+    // The steps before the next wait: up to `limit` bytes of data, with the
+    // end and any trailers when they follow it at once, trailers or the end,
+    // or the latch of a wait that is first. At a limit of 0 data waits, and a
+    // known end is reported.
     fn ready(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Read, Latch> {
         loop {
             return match self.steps.pop_front() {
@@ -240,7 +241,23 @@ impl Staged {
                     }
                     let size = data.len();
                     buffer.give(data);
-                    Ok(Read::more(size))
+                    // The end, when no wait or data follows, comes with the
+                    // last data, as a body that knows it reports it.
+                    while let Some(Step::Data(data)) = self.steps.front()
+                        && data.is_empty()
+                    {
+                        self.steps.pop_front();
+                    }
+                    Ok(match self.steps.front() {
+                        None => Read::last(size, None),
+                        Some(Step::Trailers(_)) => {
+                            let Some(Step::Trailers(fields)) = self.steps.pop_front() else {
+                                unreachable!("the front step is the trailers")
+                            };
+                            Read::last(size, Some(fields))
+                        }
+                        Some(_) => Read::more(size),
+                    })
                 }
                 Some(Step::Trailers(fields)) => Ok(Read::last(0, Some(fields))),
                 None => Ok(Read::ended()),

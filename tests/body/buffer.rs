@@ -155,3 +155,25 @@ fn the_end_carries_trailers() {
     assert_ne!(read.end, Some(End::default()));
     assert_eq!(read.clone(), read);
 }
+
+#[test]
+fn gathering_leaves_no_reservation_and_keeps_the_pool() {
+    // Gathering a large given segment grows the own storage only while the
+    // data is there.
+    let mut buffer = BodyBuffer::with_read_size(1024);
+    buffer.give(vec![1u8; 1 << 20]);
+    buffer.extend(b"!");
+    assert_eq!(buffer.data_mut().len(), (1 << 20) + 1);
+    assert_eq!(&buffer.data()[(1 << 20) - 1..], b"\x01!");
+    buffer.advance(buffer.len());
+    assert_eq!(buffer.spare_up_to(usize::MAX).len(), 1024);
+    // A pooled buffer gathers into its pool's slot.
+    let pool = base_scheduler::HeapBufferPool::new(1, 2048).unwrap();
+    let mut buffer = BodyBuffer::with_read_size(2048).with_pool(pool.clone());
+    buffer.give(SharedBytes::from_static(b"given"));
+    buffer.extend(b" own");
+    buffer.data_mut().make_ascii_uppercase();
+    assert_eq!(segments(&buffer), [b"GIVEN OWN".to_vec()]);
+    assert_eq!(buffer.own_mut().capacity(), 2048);
+    assert!(pool.try_acquire().is_none());
+}

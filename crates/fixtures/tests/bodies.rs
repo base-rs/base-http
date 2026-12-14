@@ -18,6 +18,19 @@ fn staged_bodies_skip_empty_data() {
     let collected = block_on(collect(&mut body, &Cancellation::never())).unwrap();
     assert_eq!(collected.data, b"x");
     assert_eq!(collected.reads, 1);
+    // Empty data after the last data is skipped too, so the end comes with
+    // it.
+    let mut body = Staged::new(
+        [
+            Step::Data(b"y".to_vec()),
+            Step::Data(Vec::new()),
+            Step::Data(Vec::new()),
+        ],
+        None,
+    );
+    let mut buffer = base_http::body::BodyBuffer::new();
+    let read = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
+    assert_eq!(read, base_http::body::Read::last(1, None));
 }
 
 // A body whose reads without waiting fail.

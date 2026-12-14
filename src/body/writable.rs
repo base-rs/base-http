@@ -270,6 +270,15 @@ impl BodyWriter {
             return writable(&self.channel.lock());
         }
         let max_bytes = self.channel.max_bytes;
+        // Trailers larger than the byte limit can never be queued, so they
+        // are refused before any data is, and the write queues nothing.
+        let trailer_length = trailers.as_ref().map_or(0, fields_length);
+        if trailer_length > max_bytes {
+            return Err(BodyError::ChunkTooLarge {
+                length: trailer_length,
+                limit: max_bytes,
+            });
+        }
         loop {
             if buffer.is_empty() && !end {
                 return Ok(());
@@ -279,18 +288,12 @@ impl BodyWriter {
             // buffer is empty, which happens here only at the end, the
             // trailers whole.
             let needed = if buffer.is_empty() {
-                trailers.as_ref().map_or(0, fields_length)
+                trailer_length
             } else {
                 Some(buffer.data().len())
                     .filter(|&length| length <= max_bytes)
                     .unwrap_or(1)
             };
-            if needed > max_bytes {
-                return Err(BodyError::ChunkTooLarge {
-                    length: needed,
-                    limit: max_bytes,
-                });
-            }
             event_listener::listener!(self.channel.writable => listener);
             {
                 let mut state = self.channel.lock();

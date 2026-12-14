@@ -6,6 +6,7 @@ mod input;
 mod output;
 mod reads;
 mod support;
+mod wire;
 
 use base_http::{
     Fields, HttpHeaders, InterimHandler, InterimResponses, Method, Request, RequestMetadata,
@@ -1998,7 +1999,7 @@ fn response_fact_scan_preserves_upgrade_singletons_and_repeated_connection_token
 }
 
 #[test]
-fn request_trailer_frames_remain_owned_across_close_drop_and_reuse() {
+fn request_trailers_remain_owned_across_close_drop_and_reuse() {
     for step in 1..80 {
         for disposition in 0..4 {
             block_on(async {
@@ -2097,7 +2098,7 @@ fn request_trailer_frames_remain_owned_across_close_drop_and_reuse() {
 }
 
 #[test]
-fn response_trailer_frames_remain_owned_across_interims_and_reuse() {
+fn response_trailers_remain_owned_across_interims_and_reuse() {
     for step in 1..120 {
         for disposition in 0..4 {
             block_on(async {
@@ -2612,12 +2613,6 @@ fn a_ready_end_after_batched_output_writes_the_last_chunk_in_place() {
         // Ending after the head alone, and after a chunk still open.
         let cases = [
             (vec![Piece::last(b"", trailers())], &b"0\r\n"[..]),
-            // A ready read that adds nothing, against the progress rule,
-            // still frames the body.
-            (
-                vec![Piece::data(b""), Piece::last(b"", trailers())],
-                &b"0\r\n"[..],
-            ),
             (
                 vec![Piece::data(b"data"), Piece::last(b"", trailers())],
                 &b"4\r\ndata\r\n0\r\n"[..],
@@ -2697,8 +2692,7 @@ fn chunks(mut bytes: &[u8]) -> (Vec<usize>, Vec<u8>, Vec<u8>) {
 // is framed around both, in the vectored write the slices make, however short
 // each transfer is: the head and "ab" share the batch's own storage, so the
 // chunk's size line splits it, and given data fills the batch, so the chunk
-// ends after it. A read that adds nothing, against the progress rule, sends
-// nothing, so "cd" and "ef" make one chunk with the end.
+// ends after it; "cd" and "ef" make one chunk with the end.
 #[test]
 fn short_writes_send_chunks_split_across_own_and_given_segments() {
     let given: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
@@ -2711,7 +2705,6 @@ fn short_writes_send_chunks_split_across_own_and_given_segments() {
             Piece::data(b"ab"),
             Piece::data(&given),
             Piece::data(b"cd"),
-            Piece::data(b""),
             Piece::last(b"ef", trailers()),
         ];
         let (mut output, bytes) = output(step);
@@ -2729,7 +2722,7 @@ fn short_writes_send_chunks_split_across_own_and_given_segments() {
 }
 
 #[test]
-fn final_data_frames_finish_fixed_and_chunked_output_without_an_extra_read() {
+fn final_data_finishes_fixed_and_chunked_output_without_an_extra_read() {
     block_on(async {
         for length in [Some(5), None] {
             let (mut output, bytes) = output(usize::MAX);
@@ -2837,7 +2830,7 @@ fn forbidden_trailers_poison_output() {
 }
 
 #[test]
-fn incoming_final_frames_leave_the_next_request_unread_and_the_head_untouched() {
+fn incoming_final_data_leaves_the_next_request_unread_and_the_head_untouched() {
     for step in 1..80 {
         block_on(async {
             let cancel = Cancellation::never();

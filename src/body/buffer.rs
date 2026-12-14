@@ -96,7 +96,10 @@ impl BodyBuffer {
     }
 
     /// The own storage, for reads that lend its room or read through a
-    /// closure; its data follows the given data.
+    /// closure; its data follows the given data. Only add data through it:
+    /// its `advance`, `take_front`, `data_mut` or `clear` would consume or
+    /// change data from the middle of the buffer while given data precedes
+    /// it, so consume through the buffer's own methods.
     #[inline]
     pub fn own_mut(&mut self) -> &mut StreamBuffer {
         &mut self.own
@@ -125,17 +128,20 @@ impl BodyBuffer {
     }
 
     /// All the data as one contiguous slice, mutable: the own data in place,
-    /// after copying any given data into new own storage before it.
+    /// after copying any given data into the own storage before it. The own
+    /// storage keeps its pool, and grows as reads would, so it returns to its
+    /// read size once emptied.
     pub fn data_mut(&mut self) -> &mut [u8] {
         if !self.given.is_empty() {
-            let mut own = StreamBuffer::with_read_size(self.own.read_size());
-            own.reserve(self.len());
+            // Own data follows given data only when read after it was given,
+            // so it is usually empty, and otherwise copied aside.
+            let rest = self.own.data().to_vec();
+            self.own.advance(rest.len());
             for segment in self.given.iter() {
-                own.extend(segment);
+                self.own.extend(segment);
             }
-            own.extend(self.own.data());
+            self.own.extend(&rest);
             self.given.clear();
-            self.own = own;
         }
         self.own.data_mut()
     }

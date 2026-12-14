@@ -32,8 +32,8 @@ async fn wait<F: Future>(future: F, cancellation: &Cancellation) -> Result<F::Ou
 }
 
 // Bound batched output independently of the number or size of body chunks:
-// a batch is sent once it holds this much, and each body read takes at most
-// this much.
+// a batch is sent before the next body read once it holds this much. Reads
+// have no limit, so a body holding its data gives each chunk whole.
 const OUTPUT_BATCH_LIMIT: usize = 16 * 1024;
 
 // The room a message's head starts with.
@@ -581,6 +581,9 @@ impl<W: WritableStream> ResponseWriter<W> {
         };
         let chunked = matches!(encoding.framing, Framing::Chunked(_));
         loop {
+            // The body's data so far, so that what a read added is measured
+            // rather than taken from what it reports.
+            let mut before = self.body.len();
             // What the body has ready is taken without a read's future.
             let read = match body.try_read(&mut self.body, usize::MAX).map_err(failed)? {
                 Some(read) => read,
@@ -590,6 +593,7 @@ impl<W: WritableStream> ResponseWriter<W> {
                     // has them while the body waits; the read once started is
                     // kept.
                     self.send_pending(cancellation).await?;
+                    before = self.body.len();
                     let mut pending = pin!(wait(
                         body.read(&mut self.body, usize::MAX, cancellation),
                         cancellation
@@ -607,11 +611,21 @@ impl<W: WritableStream> ResponseWriter<W> {
                     .map_err(failed)?
                 }
             };
+            // A body that misreports what it added, or adds nothing without
+            // ending, which would make this loop spin, breaks its contract,
+            // and its data cannot be framed with confidence.
+            let added = self.body.len().checked_sub(before);
+            if added != Some(read.size) {
+                return Err(Error::Invalid("body read reported other than it added"));
+            }
+            if read.size == 0 && read.end.is_none() {
+                return Err(Error::Invalid("body read added nothing and did not end"));
+            }
             if read.size != 0 {
                 encoding.count(read.size)?;
                 // The batch's first body data: the head's bytes so far go
                 // before it.
-                if self.body.len() == read.size {
+                if before == 0 {
                     self.split = self.head.len();
                     self.chunked = chunked;
                 }
@@ -1250,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn body_frames_crossing_the_batch_limit_send_the_batch_first() {
+    fn body_writes_crossing_the_batch_limit_send_the_batch_first() {
         let data = |bytes: &[u8]| (BodyBuffer::from(bytes.to_vec()), None);
         let mut trailers = Fields::new();
         trailers

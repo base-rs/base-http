@@ -15,6 +15,7 @@ use futures_util::future::{Either, select};
 use std::{
     convert::Infallible,
     future::{Future, poll_fn},
+    io,
     pin::pin,
     task::Poll,
 };
@@ -63,6 +64,18 @@ impl<B: ReadableBody> Upload<'_, B> {
                     checked(read, &exchange).await?
                 }
             };
+            // A body that misreports what it added, or adds nothing without
+            // ending, which would make this loop spin, breaks its contract.
+            if read.size != buffer.len() {
+                return Err(Error::body(io::Error::other(
+                    "request body read reported other than it added",
+                )));
+            }
+            if read.size == 0 && read.end.is_none() {
+                return Err(Error::body(io::Error::other(
+                    "request body read added nothing and did not end",
+                )));
+            }
             *end = read.end;
             self.sink.start(&self.cancellation);
         }

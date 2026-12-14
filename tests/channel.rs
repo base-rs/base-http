@@ -285,6 +285,21 @@ fn trailers_larger_than_the_byte_limit_fail_with_chunk_too_large() {
                 limit: 4,
             })
         ));
+        // Refused with data, the write queues none of it, and leaves it in
+        // the buffer.
+        let mut data = BodyBuffer::from(vec![9u8; 2]);
+        let end = Some(End {
+            trailers: Some(trailers("x", "1234")),
+        });
+        assert!(matches!(
+            writer.write(&mut data, end, &cancel).await,
+            Err(BodyError::ChunkTooLarge { .. })
+        ));
+        assert_eq!(data.len(), 2);
+        assert_eq!(
+            body.try_read(&mut BodyBuffer::new(), usize::MAX).unwrap(),
+            None
+        );
         // The channel stays usable: a smaller write succeeds.
         writer
             .write(&mut BodyBuffer::from(vec![1u8; 2]), None, &cancel)

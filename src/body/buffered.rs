@@ -3,7 +3,7 @@
 // Copyright, 2020, by Bryan Powell.
 // Copyright, 2025, by William T. Nelson.
 
-use super::{BodyBuffer, Read, ReadableBody, SharedBytes};
+use super::{BodyBuffer, BodyError, Read, ReadableBody, SharedBytes};
 use base_scheduler::{Cancellation, Cancelled};
 
 /// An in-memory, replayable sequence of chunks.
@@ -13,13 +13,17 @@ use base_scheduler::{Cancellation, Cancelled};
 /// it is, and closing preserves the chunks for rewinding. A read with a limit
 /// shorter than the chunk gives the chunk's front, without a copy, and the
 /// next read the rest. A `Vec<u8>` chunk is
-/// kept behind an `Arc` without a copy when the body is built.
+/// kept behind an `Arc` without a copy when the body is built. Once a read
+/// has reported the end, or the body was closed, reads keep reporting the
+/// end and writes are refused, until the body is rewound or cleared.
 #[derive(Clone, Debug)]
 pub struct BufferedBody {
     chunks: Chunks,
     index: usize,
     // The bytes of the chunk at `index` already given.
     offset: usize,
+    // Whether a read reported the end, or the body was closed.
+    ended: bool,
     length: Option<u64>,
 }
 
@@ -78,6 +82,7 @@ impl BufferedBody {
             chunks,
             index: 0,
             offset: 0,
+            ended: false,
             length,
         }
     }
@@ -102,24 +107,33 @@ impl BufferedBody {
             chunks: self.chunks.clone(),
             index: 0,
             offset: 0,
+            ended: false,
             length: self.length,
         }
     }
 
-    /// Append a chunk, including after earlier chunks have been read or closed.
-    pub fn write(&mut self, chunk: impl Into<SharedBytes>) {
+    /// Append a chunk, including after earlier chunks have been read, until a
+    /// read has reported the end or the body was closed, after which the
+    /// chunk is refused with [`BodyError::Closed`], since a body's end is
+    /// final; rewinding or clearing the body allows writes again.
+    pub fn write(&mut self, chunk: impl Into<SharedBytes>) -> Result<(), BodyError> {
+        if self.ended {
+            return Err(BodyError::Closed);
+        }
         let chunk = chunk.into();
         self.length = self
             .length
             .zip(u64::try_from(chunk.len()).ok())
             .and_then(|(length, added)| length.checked_add(added));
         self.chunks.push(chunk);
+        Ok(())
     }
 
     pub fn clear(&mut self) {
         self.chunks = Chunks::Empty;
         self.index = 0;
         self.offset = 0;
+        self.ended = false;
         self.length = Some(0);
     }
 
@@ -138,6 +152,9 @@ impl BufferedBody {
     // reporting the end with the last, as every read does.
     #[inline]
     fn fill(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Read {
+        if self.ended {
+            return Read::ended();
+        }
         let chunks = self.chunks.as_slice();
         let mut size = 0;
         while limit > 0
@@ -165,6 +182,7 @@ impl BufferedBody {
         if self.exhausted() {
             self.index = chunks.len();
             self.offset = 0;
+            self.ended = true;
             return Read::last(size, None);
         }
         Read::more(size)
@@ -177,6 +195,7 @@ impl Default for BufferedBody {
             chunks: Chunks::Empty,
             index: 0,
             offset: 0,
+            ended: false,
             length: Some(0),
         }
     }
@@ -208,7 +227,7 @@ impl ReadableBody for BufferedBody {
     }
 
     fn is_empty(&self) -> bool {
-        self.exhausted()
+        self.ended || self.exhausted()
     }
 
     fn length(&self) -> Option<u64> {
@@ -222,12 +241,14 @@ impl ReadableBody for BufferedBody {
     fn rewind(&mut self) -> bool {
         self.index = 0;
         self.offset = 0;
+        self.ended = false;
         true
     }
 
     fn close(&mut self, _error: Option<Self::Error>) {
         self.index = self.chunks.as_slice().len();
         self.offset = 0;
+        self.ended = true;
     }
 
     async fn read(

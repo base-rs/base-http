@@ -10,7 +10,7 @@ mod readable;
 mod writable;
 
 use base_http::body::{
-    BodyBuffer, BufferedBody, EmptyBody, HeadBody, Read, ReadableBody, SharedBytes,
+    BodyBuffer, BodyError, BufferedBody, EmptyBody, HeadBody, Read, ReadableBody, SharedBytes,
 };
 use base_scheduler::{Cancellation, Cancelled};
 use futures_lite::future::block_on;
@@ -163,13 +163,41 @@ fn buffered_representation_has_an_independent_cursor() {
 }
 
 #[test]
+fn a_read_end_is_final_until_the_body_is_rewound() {
+    let never = Cancellation::never();
+    let mut body = BufferedBody::from(b"ab".to_vec());
+    let mut buffer = BodyBuffer::new();
+    let read = block_on(body.read(&mut buffer, usize::MAX, &never)).unwrap();
+    assert_eq!(read, Read::last(2, None));
+    assert!(matches!(body.write(b"cd"), Err(BodyError::Closed)));
+    buffer.clear();
+    let read = block_on(body.read(&mut buffer, usize::MAX, &never)).unwrap();
+    assert_eq!((read, buffer.len()), (Read::ended(), 0));
+    assert_eq!(body.try_read(&mut buffer, 0).unwrap(), Some(Read::ended()));
+    // Rewound, the body replays and may grow again.
+    assert!(body.rewind());
+    body.write(b"cd").unwrap();
+    let read = block_on(body.read(&mut buffer, 2, &never)).unwrap();
+    assert_eq!(read, Read::more(2));
+    let read = block_on(body.read(&mut buffer, 2, &never)).unwrap();
+    assert_eq!(read, Read::last(2, None));
+    assert_eq!(buffer.segments().collect::<Vec<_>>(), [&b"ab"[..], b"cd"]);
+}
+
+#[test]
 fn append_and_clear_keep_length_and_cursor_consistent() {
     let mut body = BufferedBody::from(b"one".to_vec());
     assert_eq!(body.length(), Some(3));
     body.close(None);
-    body.write(b"two");
+    // A closed body refuses writes, until it is rewound.
+    assert!(matches!(body.write(b"two"), Err(BodyError::Closed)));
+    assert!(body.is_empty());
+    assert_eq!(body.length(), Some(3));
+    assert!(body.rewind());
+    body.write(b"two").unwrap();
     assert!(!body.is_empty());
     assert_eq!(body.length(), Some(6));
+    assert_eq!(body.read_chunk().as_deref(), Some(&b"one"[..]));
     assert_eq!(body.read_chunk().as_deref(), Some(&b"two"[..]));
     body.clear();
     assert_eq!(body.length(), Some(0));
@@ -244,11 +272,11 @@ fn empty_and_unknown_length_head_remain_distinct() {
 fn buffered_storage_transitions_preserve_slices_replay_and_append_after_eof() {
     let mut body = BufferedBody::default();
     assert!(body.chunks().is_empty());
-    body.write(b"one");
+    body.write(b"one").unwrap();
     assert_eq!(body.chunks(), [SharedBytes::from(b"one")]);
     assert_eq!(body.read_chunk().as_deref(), Some(&b"one"[..]));
-    body.write(b"two");
-    body.write(b"three");
+    body.write(b"two").unwrap();
+    body.write(b"three").unwrap();
     assert_eq!(
         body.chunks(),
         [
@@ -262,7 +290,7 @@ fn buffered_storage_transitions_preserve_slices_replay_and_append_after_eof() {
     let mut replay = body.buffered();
     body.clear();
     assert!(body.chunks().is_empty());
-    body.write(b"");
+    body.write(b"").unwrap();
     assert_eq!(body.read_chunk().as_deref(), Some(&b""[..]));
     assert_eq!(replay.read_chunk().as_deref(), Some(&b"one"[..]));
     assert!(

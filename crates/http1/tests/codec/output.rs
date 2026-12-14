@@ -557,3 +557,99 @@ fn an_interim_continue_is_sent_once() {
         b"HTTP/1.1 103 Early Hints\r\nlink: </style.css>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: upgrade\r\n\r\n"
     );
 }
+
+// A body whose one read adds `added` bytes and reports `reported`, with the
+// end, or, when it is not `last`, with more to follow. When it `waits`, a
+// ready read of one byte comes first, so the writer sends a batch before the
+// misreporting read, which only `read` performs.
+struct Misreporting {
+    added: usize,
+    reported: usize,
+    last: bool,
+    length: Option<u64>,
+    waits: bool,
+    started: bool,
+}
+
+impl Misreporting {
+    fn misreport(&mut self, buffer: &mut BodyBuffer) -> Read {
+        buffer.extend(&vec![b'z'; self.added]);
+        let end = self.last.then(base_http::body::End::default);
+        Read {
+            size: self.reported,
+            end,
+        }
+    }
+}
+
+impl ReadableBody for Misreporting {
+    type Error = io::Error;
+    fn length(&self) -> Option<u64> {
+        self.length
+    }
+    fn may_have_trailers(&self) -> bool {
+        false
+    }
+    fn close(&mut self, _: Option<io::Error>) {}
+    fn try_read(&mut self, buffer: &mut BodyBuffer, _: usize) -> Result<Option<Read>, io::Error> {
+        if !self.waits {
+            return Ok(Some(self.misreport(buffer)));
+        }
+        if !std::mem::replace(&mut self.started, true) {
+            buffer.extend(b"a");
+            return Ok(Some(Read::more(1)));
+        }
+        Ok(None)
+    }
+    async fn read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, io::Error> {
+        Ok(self.misreport(buffer))
+    }
+}
+
+// A body that misreports what it added, or adds nothing without ending,
+// fails the response rather than framing data it cannot place or spinning,
+// and the connection is not kept.
+#[test]
+fn a_body_misreporting_its_reads_fails_the_response() {
+    for (added, reported, last, length, waits) in [
+        (10, 5, true, Some(5), false),
+        (10, 5, true, None, false),
+        (5, 10, true, Some(10), false),
+        (5, 10, false, None, false),
+        (0, 0, false, None, false),
+        (0, 0, false, Some(4), false),
+        (10, 5, true, Some(6), true),
+        (5, 10, true, Some(11), true),
+        (0, 0, false, Some(4), true),
+    ] {
+        let body = Misreporting {
+            added,
+            reported,
+            last,
+            length,
+            waits,
+            started: false,
+        };
+        let (mut output, bytes) = output();
+        let result = block_on(output.write_response(
+            &exchange(GET),
+            &mut Response::new(Status::OK, body),
+            &Cancellation::never(),
+        ));
+        let reason = if added == 0 {
+            "body read added nothing and did not end"
+        } else {
+            "body read reported other than it added"
+        };
+        assert!(is_invalid(result, reason), "{added} {reported}");
+        assert!(!output.is_usable());
+        // Nothing of the body was sent before the head.
+        let sent = bytes.lock().unwrap().clone();
+        assert!(sent.is_empty() || sent.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    }
+}

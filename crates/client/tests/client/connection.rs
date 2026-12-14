@@ -1126,3 +1126,55 @@ fn cancellation_while_disabling_nagle_closes_the_new_socket() {
     assert_eq!(plan.reader_closes.load(Ordering::SeqCst), 0);
     block_on(scheduler.shutdown());
 }
+
+// A request body whose ready read adds `added` bytes and reports `reported`,
+// without the end.
+struct Misreporting {
+    added: usize,
+    reported: usize,
+}
+impl ReadableBody for Misreporting {
+    type Error = io::Error;
+    fn close(&mut self, _: Option<Self::Error>) {}
+    async fn read(
+        &mut self,
+        _: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, Self::Error> {
+        unreachable!("the upload tries each read first")
+    }
+    fn try_read(&mut self, buffer: &mut BodyBuffer, _: usize) -> Result<Option<Read>, Self::Error> {
+        buffer.extend(&vec![b'x'; self.added]);
+        Ok(Some(Read::more(self.reported)))
+    }
+}
+
+#[test]
+fn a_request_body_misreporting_its_reads_fails_the_call() {
+    for (added, reported, reason) in [
+        (5, 2, "request body read reported other than it added"),
+        (0, 0, "request body read added nothing and did not end"),
+    ] {
+        let (address, peer) = peer(|listener| {
+            let mut stream = accept(&listener);
+            assert!(head(&mut stream).contains("chunked"));
+            // The connection is retired with the request unfinished.
+            remainder(&mut stream);
+        });
+        run_endpoint(Endpoint::new(address), Options::default(), async |client| {
+            let error = client
+                .call(
+                    Request::new(Method::POST, "/", Misreporting { added, reported }),
+                    &Cancellation::never(),
+                )
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(error, Error::Body(_)), "{error:?}");
+            assert_eq!(chain(&error), ["body failed", reason]);
+            client.begin_close();
+        });
+        peer.join().unwrap();
+    }
+}
