@@ -195,3 +195,120 @@ Cycles and instructions per unit from one `perf stat` run of each case:
 - **Faster.** Channel writes of 4 KiB and 8 KiB cost 12.5–17.9% less than `main` with heap storage and 7.1–21.8% less pooled, and 8.7–14.6% less than `buffer-frames`, all apart: a queued piece is given to the reader's buffer as it is. 1 MiB cached and static responses cost 2.6–4.3% less, apart, and forwarding 8 KiB chunks 2.4% less, as with `buffer-frames`.
 - **Slower, open.** Small requests cost 4.9–11.1% more than `main` and 4.2–6.6% more than `buffer-frames`, with runs apart but one, a buffer created for each request costing the most; 1 KiB responses 10.2–12.1% more than `main` and 6.9–7.5% more than `buffer-frames`, apart, with 9.3–9.4% more instructions; 64 KiB responses 5.3–13.0% more than `main`, apart but the shared one; 64-byte channel writes 20.6% more than `main` and 18.1% more than `buffer-frames`, apart, with 17.5% more cycles; chunked reads of 8 KiB chunks 4.3–4.4% more, and `Content-Length` reads into 16 KiB buffers 2.7% more, apart; and forwarding a `Content-Length` body 5.2% more than `main`, 1.5% more than `buffer-frames`. These are per-message and per-piece costs, of the two buffers the writer keeps, giving into a list, and the extra branches of a read that takes a limit and reports its size, not isolated: neither hana nor the development machine allows a sampling profile.
 
+
+## Results: body buffers after the small-message fixes, hana, 2026-12-14 and 15
+
+The first body buffers round, above, repeated after the fixes the [profiles](profiles-body-buffers-20261215.md) describe, with `body-buffers` at `3eb0b56b` on base-buffer at `b4bfb01`, and `main` and `buffer-frames` as before, by the same method: hana with its other services stopped, the host's benchmark lock held, pinned to CPU 3, five runs of each build alternating, rustc 1.99.1, sources checked by checksum. The JSON lines, counts and scripts are in [`results/hana-body-buffers-20261215`](results/hana-body-buffers-20261215).
+
+| Case | main ns | buffer-frames ns | vs main | body-buffers ns | vs main | vs buffer-frames |
+|---|---|---|---|---|---|---|
+| read-length 16384 | 3,674,091 (3,636,525–3,741,555) | 3,687,083 (3,664,573–3,747,087) | +0.4% | 3,714,491 (3,696,820–3,789,683) | +1.1% | +0.7% |
+| read-length 65536 | 3,589,322 (3,564,117–3,769,787) | 3,450,227 (3,422,429–3,667,195) | -3.9% | 3,580,438 (3,559,869–3,888,836) | -0.2% | +3.8% |
+| read-chunked-8k 16384 | 4,947,962 (4,910,923–5,133,070) | 4,954,903 (4,938,666–5,023,220) | +0.1% | 5,058,573 (4,999,146–5,143,561) | +2.2% | +2.1% |
+| read-chunked-8k 65536 | 4,974,516 (4,927,345–5,036,313) | 4,997,133 (4,951,084–5,008,991) | +0.5% | 5,022,776 (5,007,097–5,104,185) | +1.0% | +0.5% |
+| read-chunked-64k 16384 | 3,989,273 (3,968,876–4,039,944) | 4,002,275 (3,979,998–4,032,379) | +0.3% | 4,046,361 (4,018,720–4,127,419) | +1.4% | +1.1% |
+| read-chunked-64k 65536 | 3,844,095 (3,808,421–4,012,492) | 3,866,216 (3,829,300–4,029,641) | +0.6% | 3,856,262 (3,844,569–4,016,578) | +0.3% | -0.3% |
+| forward-length 0 | 5,450,461 (5,407,888–5,489,533) | 5,645,141 (5,592,539–5,691,469) | +3.6% apart | 5,483,463 (5,404,529–5,518,581) | +0.6% | -2.9% apart |
+| forward-chunked 0 | 5,938,084 (5,901,757–6,186,275) | 6,121,674 (5,999,243–6,154,771) | +3.1% | 6,157,165 (6,110,451–6,211,502) | +3.7% | +0.6% |
+| forward-chunked-8k 0 | 7,436,009 (7,358,113–7,501,671) | 7,171,259 (7,020,304–7,183,526) | -3.6% apart | 7,173,006 (7,073,758–7,242,236) | -3.5% apart | +0.0% |
+| small-length-kept 1024 | 467.4 (466.7–474.2) | 472.5 (468.0–480.3) | +1.1% | 466.4 (461.9–468.2) | -0.2% | -1.3% |
+| small-length-each 1024 | 511.5 (503.6–519.6) | 532.3 (521.8–548.2) | +4.1% apart | 516.8 (513.4–531.0) | +1.0% | -2.9% |
+| small-chunked-kept 1024 | 586.1 (580.7–595.2) | 593.8 (589.7–610.8) | +1.3% | 585.5 (580.9–603.3) | -0.1% | -1.4% |
+| small-chunked-each 1024 | 632.8 (626.4–647.9) | 656.4 (649.5–692.5) | +3.7% apart | 646.9 (632.3–651.9) | +2.2% | -1.5% |
+| respond-owned 1024 | 453.8 (443.7–458.8) | 461.1 (449.1–466.0) | +1.6% | 459.6 (450.4–463.9) | +1.3% | -0.3% |
+| respond-shared 1024 | 414.2 (400.7–417.7) | 423.1 (407.6–425.3) | +2.1% | 412.3 (409.0–419.8) | -0.5% | -2.6% |
+| respond-static 1024 | 411.1 (398.1–431.7) | 416.4 (405.3–426.3) | +1.3% | 405.4 (401.1–411.9) | -1.4% | -2.6% |
+| respond-owned 65536 | 2,810 (2,774–2,909) | 2,817 (2,798–2,878) | +0.2% | 2,959 (2,947–3,086) | +5.3% apart | +5.1% apart |
+| respond-shared 65536 | 1,686 (1,640–1,844) | 1,775 (1,740–1,872) | +5.2% | 1,759 (1,723–1,775) | +4.3% | -0.9% |
+| respond-static 65536 | 1,676 (1,641–1,686) | 1,734 (1,707–1,858) | +3.5% apart | 1,745 (1,726–1,830) | +4.2% apart | +0.6% |
+| respond-owned 1048576 | 447,473 (446,707–448,013) | 447,751 (446,775–450,750) | +0.1% | 447,680 (447,219–452,715) | +0.0% | -0.0% |
+| respond-shared 1048576 | 32,970 (32,446–33,518) | 33,646 (32,792–35,139) | +2.0% | 33,006 (32,697–33,868) | +0.1% | -1.9% |
+| respond-static 1048576 | 32,737 (32,700–33,223) | 33,057 (32,472–33,282) | +1.0% | 33,042 (32,929–33,477) | +0.9% | -0.0% |
+| respond-owned 16777216 | 8,581,124 (7,855,582–8,656,479) | 8,596,044 (8,558,453–8,712,934) | +0.2% | 8,580,732 (8,143,156–8,682,863) | -0.0% | -0.2% |
+| respond-shared 16777216 | 880,031 (866,369–887,003) | 874,136 (864,178–885,727) | -0.7% | 871,146 (868,774–881,587) | -1.0% | -0.3% |
+| respond-static 16777216 | 870,034 (859,303–884,917) | 864,615 (856,581–879,139) | -0.6% | 864,456 (854,075–869,177) | -0.6% | -0.0% |
+| channel-64 64 | 186,189,315 (182,119,360–188,102,488) | 185,497,422 (184,777,758–189,328,852) | -0.4% | 188,333,914 (187,474,789–191,182,320) | +1.2% | +1.5% |
+| channel-1024 1024 | 16,470,040 (16,273,007–16,529,529) | 16,210,224 (16,139,736–16,312,260) | -1.6% | 16,576,978 (16,160,172–17,247,255) | +0.6% | +2.3% |
+| channel-4096 4096 | 8,290,711 (8,070,174–8,622,502) | 8,429,170 (8,380,368–8,480,693) | +1.7% | 7,135,674 (7,032,590–7,333,222) | -13.9% apart | -15.3% apart |
+| channel-8192 8192 | 6,401,111 (6,239,323–6,769,881) | 6,405,676 (6,290,540–6,434,670) | +0.1% | 5,504,160 (5,299,017–5,822,399) | -14.0% apart | -14.1% apart |
+| channel-16384 16384 | 4,427,719 (4,272,085–4,685,162) | 4,476,538 (4,455,245–4,533,437) | +1.1% | 4,619,761 (4,488,443–4,730,308) | +4.3% | +3.2% |
+
+The pooled runs of each candidate, `read` and `channel` with `BODIES_POOL` set, against `main`'s heap runs:
+
+| Case, pooled | main ns (heap) | buffer-frames ns | vs main | body-buffers ns | vs main | vs buffer-frames |
+|---|---|---|---|---|---|---|
+| read-length 16384 | 3,674,091 (3,636,525–3,741,555) | 3,714,155 (3,701,810–3,835,162) | +1.1% | 3,793,906 (3,768,821–3,853,195) | +3.3% apart | +2.1% |
+| read-length 65536 | 3,589,322 (3,564,117–3,769,787) | 3,584,511 (3,561,913–3,747,212) | -0.1% | 3,607,059 (3,588,158–3,797,515) | +0.5% | +0.6% |
+| read-chunked-8k 16384 | 4,947,962 (4,910,923–5,133,070) | 4,980,583 (4,960,260–5,025,827) | +0.7% | 5,033,508 (4,994,718–5,196,670) | +1.7% | +1.1% |
+| read-chunked-8k 65536 | 4,974,516 (4,927,345–5,036,313) | 4,982,925 (4,966,067–4,988,204) | +0.2% | 5,041,371 (4,991,341–5,103,992) | +1.3% | +1.2% apart |
+| read-chunked-64k 16384 | 3,989,273 (3,968,876–4,039,944) | 4,039,579 (4,022,209–4,063,219) | +1.3% | 4,164,555 (4,066,040–4,199,902) | +4.4% apart | +3.1% apart |
+| read-chunked-64k 65536 | 3,844,095 (3,808,421–4,012,492) | 3,776,663 (3,760,841–3,936,269) | -1.8% | 3,837,959 (3,799,799–3,919,646) | -0.2% | +1.6% |
+| channel-64 64 | 186,189,315 (182,119,360–188,102,488) | 185,973,648 (185,768,623–187,633,253) | -0.1% | 192,150,241 (190,670,601–198,772,900) | +3.2% apart | +3.3% apart |
+| channel-1024 1024 | 16,470,040 (16,273,007–16,529,529) | 16,443,193 (16,249,855–16,782,508) | -0.2% | 16,524,745 (16,479,635–17,351,990) | +0.3% | +0.5% |
+| channel-4096 4096 | 8,290,711 (8,070,174–8,622,502) | 8,437,194 (8,245,470–8,884,221) | +1.8% | 7,581,060 (7,411,773–7,685,333) | -8.6% apart | -10.1% apart |
+| channel-8192 8192 | 6,401,111 (6,239,323–6,769,881) | 5,868,665 (5,808,651–5,952,489) | -8.3% apart | 5,057,286 (4,976,713–5,215,380) | -21.0% apart | -13.8% apart |
+| channel-16384 16384 | 4,427,719 (4,272,085–4,685,162) | 4,150,665 (4,111,479–4,396,689) | -6.3% | 4,237,456 (4,210,507–4,281,279) | -4.3% | +2.1% |
+
+Cycles and instructions per unit from one `perf stat` run of each case:
+
+| Case | main cycles | buffer-frames | body-buffers | main instructions | buffer-frames | body-buffers |
+|---|---|---|---|---|---|---|
+| channel-16384 | 2.384e+07 | 2.353e+07 (-1.3%) | 2.303e+07 (-3.4%) | 1.337e+07 | 1.573e+07 (+17.7%) | 1.533e+07 (+14.7%) |
+| channel-64 | 9.216e+08 | 9.214e+08 (-0.0%) | 9.701e+08 (+5.3%) | 1.607e+09 | 1.472e+09 (-8.4%) | 1.579e+09 (-1.7%) |
+| forward-chunked-8k | 3.804e+07 | 3.671e+07 (-3.5%) | 3.798e+07 (-0.2%) | 2.689e+07 | 2.36e+07 (-12.2%) | 2.392e+07 (-11.0%) |
+| forward-length | 2.839e+07 | 2.716e+07 (-4.3%) | 2.765e+07 (-2.6%) | 7.751e+06 | 7.998e+06 (+3.2%) | 9.124e+06 (+17.7%) |
+| read-length | 1.615e+07 | 1.658e+07 (+2.7%) | 1.64e+07 (+1.5%) | 2.446e+06 | 2.512e+06 (+2.7%) | 2.581e+06 (+5.5%) |
+| respond-owned_1024 | 2,325 | 2,338 (+0.6%) | 2,357 (+1.4%) | 4,671 | 4,688 (+0.4%) | 4,682 (+0.2%) |
+| respond-owned_65536 | 1.333e+04 | 1.516e+04 (+13.7%) | 1.338e+04 (+0.4%) | 6,336 | 6,977 (+10.1%) | 6,551 (+3.4%) |
+| respond-shared_65536 | 8,346 | 8,706 (+4.3%) | 8,508 (+1.9%) | 5,155 | 5,551 (+7.7%) | 5,353 (+3.9%) |
+| respond-static_1024 | 2,085 | 2,128 (+2.0%) | 2,153 (+3.3%) | 4,320 | 4,306 (-0.3%) | 4,310 (-0.2%) |
+| respond-static_65536 | 8,274 | 8,598 (+3.9%) | 8,546 (+3.3%) | 5,163 | 5,543 (+7.4%) | 5,359 (+3.8%) |
+| small-chunked-kept | 3,000 | 3,066 (+2.2%) | 2,999 (-0.0%) | 5,240 | 5,323 (+1.6%) | 5,309 (+1.3%) |
+| small-length-kept | 2,393 | 2,442 (+2.1%) | 2,387 (-0.3%) | 4,154 | 4,180 (+0.6%) | 4,138 (-0.4%) |
+
+Each fix was also checked between builds of `body-buffers`, five runs alternating with `main`, of the respond, channel and small cases ([`builds`](results/hana-body-buffers-20261215/builds)): "old" is the first round's `c24e31ff` on base-buffer `1e31961`, "new" `3eb0b56b`, and "no threshold" the new build with no copy threshold for given data and no short body read after the head, giving as the design recorded before:
+
+| Case | main ns | old vs main | new vs main | no threshold vs main | new vs old | new vs no threshold |
+|---|---|---|---|---|---|---|
+| respond-owned 1024 | 440 | +12.2% apart | +2.0% | +7.1% apart | -9.1% apart | -4.8% apart |
+| respond-shared 1024 | 407 | +11.4% apart | +2.5% | +6.3% | -8.0% apart | -3.7% apart |
+| respond-static 1024 | 408 | +8.9% apart | +0.5% | +3.3% apart | -7.7% apart | -2.7% |
+| respond-owned 65536 | 2,722 | +0.7% | +2.8% | +8.4% | +2.1% | -5.2% |
+| respond-shared 65536 | 1,663 | +9.9% apart | +1.9% | +2.4% | -7.3% apart | -0.5% |
+| respond-static 65536 | 1,646 | +9.6% apart | +3.1% | +3.5% apart | -5.9% apart | -0.4% |
+| respond-owned 1048576 | 449,539 | -0.6% apart | +0.4% | +1.0% | +1.1% | -0.5% |
+| respond-shared 1048576 | 32,844 | -1.4% | +2.7% | +0.0% | +4.1% apart | +2.7% |
+| respond-static 1048576 | 33,245 | -3.9% apart | -0.4% | -1.1% | +3.6% apart | +0.7% |
+| respond-owned 16777216 | 6,652,371 | -16.3% | -5.1% | -5.4% | +13.3% | +0.3% |
+| respond-shared 16777216 | 807,370 | -1.0% | +1.0% | +1.1% | +2.0% | -0.1% |
+| respond-static 16777216 | 811,047 | -1.3% | +2.1% | +0.5% | +3.5% | +1.5% |
+| channel-64 64 | 183,307,928 | +20.1% apart | +3.3% apart | +14.9% apart | -14.0% apart | -10.1% apart |
+| channel-1024 1024 | 16,227,631 | +6.6% apart | +1.8% apart | +3.6% apart | -4.5% apart | -1.8% apart |
+| channel-4096 4096 | 8,584,232 | -9.2% apart | -14.0% apart | -17.7% apart | -5.3% apart | +4.5% |
+| channel-8192 8192 | 6,703,500 | -16.6% apart | -15.5% apart | -16.3% apart | +1.3% | +0.9% apart |
+| channel-16384 16384 | 5,007,006 | -7.5% apart | -8.5% apart | -9.2% apart | -1.1% | +0.7% |
+| small-length-kept 1024 | 471 | +2.6% | +1.1% | -0.9% | -1.4% apart | +2.1% |
+| small-length-each 1024 | 516 | +6.6% apart | +1.7% | +0.7% | -4.6% apart | +1.0% |
+| small-chunked-kept 1024 | 590 | +3.9% | +0.4% | +0.1% | -3.3% apart | +0.4% |
+| small-chunked-each 1024 | 637 | +6.7% apart | +1.2% | +0.7% | -5.1% apart | +0.5% |
+
+And whether the first storage's size explains the 1 MiB responses ([`first-storage`](results/hana-body-buffers-20261215/first-storage)), the new build against the new build with a buffer's first storage at the read size again:
+
+| Case | main ns | old vs main | new vs main | first storage at the read size vs main | new vs old | new vs first storage at the read size |
+|---|---|---|---|---|---|---|
+| respond-owned 1024 | 445 | +10.1% | +2.0% | +1.9% | -7.4% apart | +0.1% |
+| respond-shared 1024 | 406 | +11.2% | +1.2% | +0.8% | -9.0% apart | +0.4% |
+| respond-static 1024 | 407 | +8.7% | +0.6% | -0.1% | -7.4% apart | +0.7% |
+| respond-owned 65536 | 2,716 | +0.2% | +2.2% | +1.0% | +1.9% | +1.2% |
+| respond-shared 65536 | 1,685 | +8.4% apart | +1.7% | +7.5% apart | -6.2% apart | -5.4% apart |
+| respond-static 65536 | 1,655 | +9.7% apart | +2.0% | +10.2% apart | -7.0% apart | -7.5% apart |
+| respond-owned 1048576 | 450,774 | -0.4% apart | -0.3% | -0.2% | +0.0% | -0.1% |
+| respond-shared 1048576 | 32,940 | -1.6% | +2.7% | -1.3% | +4.4% apart | +4.1% apart |
+| respond-static 1048576 | 33,278 | -3.1% apart | -0.4% | -2.6% apart | +2.7% apart | +2.2% apart |
+| respond-owned 16777216 | 8,633,608 | -1.0% | -0.3% | -3.4% apart | +0.7% | +3.2% |
+| respond-shared 16777216 | 879,218 | -4.0% | -2.2% | -4.8% | +1.9% | +2.8% |
+| respond-static 16777216 | 805,097 | -0.7% | +1.3% | -0.2% | +1.9% | +1.5% |
+
+- **Recovered.** Against `main`, with overlapping runs: 1 KiB responses −1.4% to +1.3%, from +10.2–12.1% apart; small requests −0.2% to +2.2%, from +4.9–11.1% apart; 64-byte channel writes +1.2%, from +20.6% apart, and +3.2% apart pooled, from +20.8%; chunked 8 KiB reads +1.0–2.2%, from +4.3%; forwarding a `Content-Length` body +0.6%, from +5.2%. Against `buffer-frames` all of these are −2.9% to +2.3%, overlapping, except forwarding, 2.9% less, and pooled 64-byte writes, 3.3% more, both apart.
+- **Kept.** Channel writes of 4 KiB and 8 KiB cost 13.9–14.0% less than `main` with heap storage and 8.6–21.0% less pooled, apart.
+- **Open.** 64 KiB responses cost 4.2–5.3% more than `main`, apart but the shared one, from +5.3–13.0%; owned ones also 5.1% more than `buffer-frames`, apart, which the builds' comparison puts at +2.2–2.8% overlapping. The 1 MiB responses' margin is lost: the first round's build is 2.7–4.4% faster than the new one, apart, and the new one level with `main`. The first storage's size moves it: at the read size again, 1 MiB responses are 2.2–4.1% faster, apart, and 64 KiB responses 5.4–7.5% slower, apart. `perf stat` counts the same instructions, cycles and cache and TLB misses for 1 MiB responses in all three builds, so this is where the buffers' storage lies relative to the 1 MiB copy in the timed process, not work per message; it is not isolated.

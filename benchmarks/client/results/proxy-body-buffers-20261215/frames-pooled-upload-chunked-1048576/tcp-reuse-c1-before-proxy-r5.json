@@ -1,0 +1,73 @@
+{
+  "client_cpu_seconds": 1.725401,
+  "client_cpu_us_per_request": 364.54701035284177,
+  "client_involuntary_switches_per_request": 0.007606169448552715,
+  "client_system_us_per_request": 251.77223748151278,
+  "client_user_us_per_request": 112.77477287132896,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000587129,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 3192.831,
+    "mean": 1056.2623824212974,
+    "p50": 1055.743,
+    "p90": 1105.919,
+    "p99": 1271.807
+  },
+  "requests": 4733,
+  "requests_per_second": 946.488857788683,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 810,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:33189",
+    "--identity",
+    "/tmp/base-http-client-identity-hmwfc3li",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576",
+    "--chunked"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-hmwfc3li",
+    "--upload",
+    "1048576",
+    "--chunked"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 5543,
+    "system_seconds": 2.733954,
+    "user_seconds": 0.892442
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:39805",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 654.2298394371279,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 5543
+  },
+  "server_cpu_seconds_including_warmup": 6.789750000000026
+}

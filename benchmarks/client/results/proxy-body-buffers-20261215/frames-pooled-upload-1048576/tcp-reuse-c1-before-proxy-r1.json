@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.211267,
+  "client_cpu_us_per_request": 344.2732368052312,
+  "client_involuntary_switches_per_request": 0.019617001401214387,
+  "client_system_us_per_request": 229.7065234314183,
+  "client_user_us_per_request": 114.56671337381286,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000728183,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 10027.007,
+    "mean": 778.3303951424563,
+    "p50": 776.703,
+    "p90": 838.655,
+    "p99": 942.591
+  },
+  "requests": 6423,
+  "requests_per_second": 1284.4129424660634,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1267,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:55315",
+    "--identity",
+    "/tmp/base-http-client-identity-qa9a3vk1",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-qa9a3vk1",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7690,
+    "system_seconds": 2.653634,
+    "user_seconds": 0.758611
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:36071",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 443.7249674902471,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7690
+  },
+  "server_cpu_seconds_including_warmup": 6.041393999999997
+}
