@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 //! Body reading and writing through the HTTP/1 codec, from and to memory, as
-//! [body frames](../../design/body-frames.md) measure each step against the
+//! [body buffers](../../design/body-frames.md) measure each step against the
 //! previous release:
 //!
 //! - `read`: a 64 MiB request body with `Content-Length`, and chunked in 8 KiB
@@ -16,6 +16,13 @@
 //!   request, with a body the application builds for it, a cached body shared
 //!   by every response, and a static body, of 1 KiB, 64 KiB, 1 MiB and
 //!   16 MiB, each body built in the timed region.
+//! - `channel`: a 64 MiB response body written by a producer through a
+//!   `BodyWriter`, 64 bytes, 1 KiB, 4 KiB, 8 KiB or 16 KiB at a time into a
+//!   buffer it keeps, and written by `ResponseWriter` from the `BodyReader`.
+//!
+//! With `BODIES_POOL` set, the buffers the harness keeps, the readers' and the
+//! channel producer's, take their storage from a `HeapBufferPool` of 64 slots
+//! of their read size.
 //!
 //! Every input comes from memory, at most 256 KiB per read, as a socket's
 //! receive buffer would hold, and every output is copied into memory, as a
@@ -29,10 +36,10 @@ mod reads;
 use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
     Response, Status,
-    body::{BufferedBody, ReadableBody},
+    body::{BodyBuffer, BodyReader, BufferedBody, End, ReadableBody, StreamBuffer},
 };
 use base_http1::{LentInput, Options, RequestReader, ResponseWriter};
-use base_scheduler::{Cancellation, OperationResult};
+use base_scheduler::{Cancellation, HeapBufferPool, OperationResult};
 use futures_lite::future::block_on;
 use reads::Reader;
 use std::{
@@ -352,6 +359,57 @@ fn respond_with<B: ReadableBody>(case: &str, size: usize, budget: Duration, make
     );
 }
 
+// A buffer of `read_size` that the harness keeps, from a pool when
+// `BODIES_POOL` is set, which is read once, so that a buffer created for each
+// request costs what it would without the harness.
+pub fn kept_buffer(read_size: usize) -> BodyBuffer {
+    static POOLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let buffer = BodyBuffer::with_read_size(read_size);
+    match *POOLED.get_or_init(|| std::env::var_os("BODIES_POOL").is_some()) {
+        true => buffer.with_pool(HeapBufferPool::new(64, read_size).expect("a pool")),
+        false => buffer,
+    }
+}
+
+fn channel(budget: Duration) {
+    let bytes = 64u64 << 20;
+    for piece in [64, 1024, 4 * 1024, 8 * 1024, 16 * 1024] {
+        let input = GET.to_vec();
+        let mut sink = Sink::new();
+        let mut buffer = kept_buffer(StreamBuffer::READ_SIZE);
+        measure(&format!("channel-{piece}"), piece, budget, || {
+            sink.written = 0;
+            block_on(async {
+                let never = Cancellation::never();
+                let mut requests = RequestReader::new(Memory(&input), Options::default()).unwrap();
+                let (_, exchange) = requests.read_request(&never).await.unwrap().unwrap();
+                let (body, mut writer) = BodyReader::with_length(64 * 1024, 16, bytes);
+                let mut response = Response::new(Status::OK, body);
+                let mut output = ResponseWriter::new(&mut sink);
+                let produce = async {
+                    buffer.clear();
+                    let mut written = 0;
+                    while written < bytes {
+                        // The producer fills its buffer as a read would.
+                        let spare = buffer.spare_up_to(piece);
+                        let n = spare.len().min(piece);
+                        spare[..n].fill(7);
+                        buffer.filled(n);
+                        written += n as u64;
+                        let end = (written == bytes).then(End::default);
+                        writer.write(&mut buffer, end, &never).await.unwrap();
+                    }
+                };
+                let consume = output.write_response(&exchange, &mut response, &never);
+                let ((), written) = futures_lite::future::zip(produce, consume).await;
+                written.unwrap();
+            });
+            assert!(sink.written as u64 >= bytes);
+            (1, bytes)
+        });
+    }
+}
+
 fn main() {
     // Freed buffers would otherwise return memory to the system mid-measurement.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -368,4 +426,5 @@ fn main() {
     forward(budget);
     small(budget);
     respond(budget);
+    channel(budget);
 }
