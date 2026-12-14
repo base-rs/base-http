@@ -5,7 +5,7 @@
 use base_endpoint::tls::{TlsAcceptor, rustls::RustlsAcceptor};
 use base_http::{
     Request, Response, Status,
-    body::{BufferedBody, Frame, ReadableBody},
+    body::{self, BodyBuffer, BufferedBody, ReadableBody},
 };
 use base_http_protocol::{HttpProtocols, NegotiationError};
 use base_http_server::{Error, Handler, Options, ServerContext};
@@ -671,17 +671,21 @@ impl ReadableBody for ThenStall {
         false
     }
     fn close(&mut self, _: Option<io::Error>) {}
-    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), io::Error> {
+    async fn read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<body::Read, io::Error> {
         if !std::mem::replace(&mut self.sent, true) {
-            frame.extend(&vec![0x5a; LARGE]);
-        } else {
-            // Waiting once makes the writer flush the response to the socket
-            // before the end is read.
-            futures_lite::future::yield_now().await;
-            *self.stall.lock().unwrap() = Some(Instant::now());
-            frame.end(None);
+            buffer.extend(&vec![0x5a; LARGE]);
+            return Ok(body::Read::more(LARGE));
         }
-        Ok(())
+        // Waiting once makes the writer flush the response to the socket
+        // before the end is read.
+        futures_lite::future::yield_now().await;
+        *self.stall.lock().unwrap() = Some(Instant::now());
+        Ok(body::Read::ended())
     }
 }
 

@@ -166,8 +166,8 @@ struct Text {
 
 #[test]
 fn reads_a_large_piece_following_an_unfinished_escape() {
-    // The parser keeps the unfinished escape in the frame's own buffer, and
-    // the next piece is large enough to be given to the frame whole, so the
+    // The parser keeps the unfinished escape in the buffer's own storage, and
+    // the next piece is large enough to be given to the buffer whole, so the
     // two are gathered before parsing.
     let mut body = b"text=%C3%A9".to_vec();
     body.extend(std::iter::repeat_n(b'a', 20000));

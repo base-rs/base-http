@@ -7,7 +7,7 @@
 
 use base_http::{
     Fields, Method, Request,
-    body::{BodyError, Frame, ReadableBody},
+    body::{BodyBuffer, BodyError, Read, ReadableBody},
 };
 use base_http_content::UploadStore;
 use base_scheduler::Cancellation;
@@ -81,39 +81,46 @@ impl ReadableBody for TestBody {
 
     async fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        _limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), BodyError> {
+    ) -> Result<Read, BodyError> {
         self.reads += 1;
         cancellation.check()?;
-        match self.steps.pop_front() {
-            None => frame.end(None),
-            Some(Step::Data(data)) => frame.give(data),
-            Some(Step::Last(data)) => {
-                frame.give(data);
-                frame.end(None);
+        Ok(match self.steps.pop_front() {
+            None => Read::ended(),
+            Some(Step::Data(data)) => {
+                let size = data.len();
+                buffer.give(data);
+                Read::more(size)
             }
-            Some(Step::Trailers) => frame.end(Some(Fields::new())),
+            Some(Step::Last(data)) => {
+                let size = data.len();
+                buffer.give(data);
+                Read::last(size, None)
+            }
+            Some(Step::Trailers) => Read::last(0, Some(Fields::new())),
             Some(Step::Fail | Step::FailTry) => return Err(BodyError::Abandoned),
             Some(Step::CancelThen(token, data)) => {
                 token.cancel();
-                frame.give(data);
+                let size = data.len();
+                buffer.give(data);
+                Read::more(size)
             }
             Some(Step::Cancel(token)) => {
                 token.cancel();
                 return Err(BodyError::Cancelled);
             }
-        }
-        Ok(())
+        })
     }
 
-    fn try_read(&mut self, _: &mut Frame<'_>) -> Result<bool, BodyError> {
+    fn try_read(&mut self, _: &mut BodyBuffer, _: usize) -> Result<Option<Read>, BodyError> {
         if let Some(Step::FailTry) = self.steps.front() {
             self.steps.pop_front();
             self.reads += 1;
             return Err(BodyError::Abandoned);
         }
-        Ok(false)
+        Ok(None)
     }
 }
 

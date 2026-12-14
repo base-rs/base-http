@@ -7,7 +7,7 @@
 
 use base_http::{
     Fields,
-    body::{Frame, ReadableBody},
+    body::{BodyBuffer, Read, ReadableBody},
 };
 use base_scheduler::Cancellation;
 
@@ -22,43 +22,63 @@ pub struct Collected {
     pub reads: usize,
 }
 
-/// Read `body` into a frame until it ends, trying each read without waiting
-/// first, as consumers do, and requiring that every read adds data or marks
-/// the end.
+/// Read `body` into a buffer until it ends, trying each read without waiting
+/// first, as consumers do, and requiring that every read adds what it reports,
+/// and adds data or reports the end.
 pub async fn collect<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
 ) -> Result<Collected, B::Error> {
-    collect_into(body, &mut Frame::new(), true, cancellation).await
+    collect_into(body, &mut BodyBuffer::new(), usize::MAX, true, cancellation).await
 }
 
-/// Read `body` into `frame` until it ends, as [`collect`] does, trying each
-/// read without waiting first when `try_first`.
+/// Read `body` into `buffer` until it ends, at most `limit` bytes a read, as
+/// [`collect`] does, trying each read without waiting first when `try_first`,
+/// and requiring that no read adds more than `limit`.
+///
+/// # Panics
+///
+/// When `limit` is 0, at which a body need never end.
 pub async fn collect_into<B: ReadableBody>(
     body: &mut B,
-    frame: &mut Frame<'_>,
+    buffer: &mut BodyBuffer,
+    limit: usize,
     try_first: bool,
     cancellation: &Cancellation,
 ) -> Result<Collected, B::Error> {
+    assert!(limit > 0, "collecting needs a limit above 0");
     let mut collected = Collected::default();
     loop {
-        if !(try_first && body.try_read(frame)?) {
-            body.read(frame, cancellation).await?;
-        }
+        let before = buffer.len();
+        let tried = match try_first {
+            true => body.try_read(buffer, limit)?,
+            false => None,
+        };
+        let read = match tried {
+            Some(read) => read,
+            None => body.read(buffer, limit, cancellation).await?,
+        };
+        assert_eq!(
+            buffer.len() - before,
+            read.size,
+            "a body read added other than it reported"
+        );
+        assert!(read.size <= limit, "a body read added more than its limit");
         assert!(
-            !frame.is_empty() || frame.is_end(),
+            read.size != 0 || read.is_end(),
             "a body read added nothing and did not end"
         );
-        if !frame.is_empty() {
+        if read.size != 0 {
             collected.reads += 1;
         }
-        while !frame.is_empty() {
-            let data = frame.data();
+        while !buffer.is_empty() {
+            let data = buffer.data();
             collected.data.extend_from_slice(data);
-            frame.advance(data.len());
+            let n = data.len();
+            buffer.advance(n);
         }
-        if frame.is_end() {
-            collected.trailers = frame.take_trailers();
+        if let Some(end) = read.end {
+            collected.trailers = end.trailers;
             return Ok(collected);
         }
     }
@@ -79,7 +99,7 @@ pub struct Sample<B> {
     pub body: B,
     /// The concatenated data the body produces.
     pub data: Vec<u8>,
-    /// The trailer fields the body ends with, as `(name, value)` pairs, or `None` for no trailer frame.
+    /// The trailer fields the body ends with, as `(name, value)` pairs, or `None` for no trailers.
     pub trailers: Option<Vec<(String, Vec<u8>)>>,
 }
 
@@ -93,7 +113,7 @@ impl<B> Sample<B> {
         }
     }
 
-    /// Expect the body to end with a trailer frame holding `fields`.
+    /// Expect the body to end with `fields` as its trailers.
     pub fn with_trailers(mut self, fields: &Fields) -> Self {
         self.trailers = Some(pairs(fields));
         self
@@ -108,14 +128,18 @@ fn pairs(fields: &Fields) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-/// After `close(None)`, a read marks the end and adds nothing.
+/// After `close(None)`, a read reports the end, with no trailers, and adds
+/// nothing.
 pub async fn read_after_close<B: ReadableBody>(mut sample: Sample<B>) {
     sample.body.close(None);
-    let mut frame = Frame::new();
-    let read = sample.body.read(&mut frame, &Cancellation::never()).await;
+    let mut buffer = BodyBuffer::new();
+    let read = sample
+        .body
+        .read(&mut buffer, usize::MAX, &Cancellation::never())
+        .await;
     assert!(
-        read.is_ok() && frame.is_empty() && frame.is_end(),
-        "a read after close must mark the end"
+        matches!(read, Ok(read) if read == Read::ended()) && buffer.is_empty(),
+        "a read after close must report the end"
     );
 }
 
@@ -154,20 +178,83 @@ pub async fn read_to_end<B: ReadableBody>(mut sample: Sample<B>) {
     );
 }
 
-/// After a read ends the body, further reads keep marking the end and add nothing.
+/// After a read ends the body, further reads keep reporting the end, without
+/// trailers, which a body reports once, and add nothing; a try reports the
+/// end too, unless the body never takes data without waiting.
 pub async fn end_is_terminal<B: ReadableBody>(mut sample: Sample<B>) {
     let never = Cancellation::never();
     collect(&mut sample.body, &never)
         .await
         .expect("read the body");
-    let mut frame = Frame::new();
+    let mut buffer = BodyBuffer::new();
     for _ in 0..2 {
-        frame.reset();
-        let read = sample.body.read(&mut frame, &never).await;
+        let read = sample.body.read(&mut buffer, usize::MAX, &never).await;
         assert!(
-            read.is_ok() && frame.is_empty() && frame.is_end(),
-            "a read after the end must mark the end"
+            matches!(read, Ok(read) if read == Read::ended()) && buffer.is_empty(),
+            "a read after the end must report the end again"
         );
+        let tried = sample.body.try_read(&mut buffer, usize::MAX);
+        assert!(
+            matches!(tried, Ok(None)) || matches!(tried, Ok(Some(read)) if read == Read::ended()),
+            "a try after the end must report the end again"
+        );
+        assert!(
+            buffer.is_empty(),
+            "a try after the end must report the end again"
+        );
+    }
+}
+
+/// A read with a limit of 0 adds nothing and returns at once, reporting the
+/// end only when the body knows it has ended, and the body then reads on as
+/// usual.
+pub async fn read_limit_zero_returns_at_once<B: ReadableBody>(mut sample: Sample<B>) {
+    let never = Cancellation::never();
+    let mut buffer = BodyBuffer::new();
+    let tried = sample.body.try_read(&mut buffer, 0).expect("try the body");
+    assert!(
+        tried.as_ref().is_none_or(|read| read.size == 0) && buffer.is_empty(),
+        "a try at a limit of 0 added data"
+    );
+    let read = sample
+        .body
+        .read(&mut buffer, 0, &never)
+        .await
+        .expect("read the body");
+    assert!(
+        read.size == 0 && buffer.is_empty(),
+        "a read at a limit of 0 added data"
+    );
+    let ended = tried.is_some_and(|read| read.is_end()) || read.is_end();
+    let data = if ended {
+        Vec::new()
+    } else {
+        collect_into(&mut sample.body, &mut buffer, usize::MAX, true, &never)
+            .await
+            .expect("read the body")
+            .data
+    };
+    assert_eq!(data, sample.data, "body data");
+}
+
+/// Reading at most a byte, then three, at a time produces the same data, and
+/// the same trailers.
+pub async fn read_with_small_limits<B: ReadableBody>(mut sample: Sample<B>) {
+    let never = Cancellation::never();
+    let collected = collect_into(&mut sample.body, &mut BodyBuffer::new(), 1, true, &never)
+        .await
+        .expect("read the body");
+    assert_eq!(collected.data, sample.data, "body data");
+    assert_eq!(
+        collected.trailers.as_ref().map(pairs),
+        sample.trailers,
+        "body trailers"
+    );
+    if sample.body.rewind() {
+        let collected = collect_into(&mut sample.body, &mut BodyBuffer::new(), 3, false, &never)
+            .await
+            .expect("read the rewound body");
+        assert_eq!(collected.data, sample.data, "rewound body data");
     }
 }
 
@@ -175,7 +262,8 @@ pub async fn end_is_terminal<B: ReadableBody>(mut sample: Sample<B>) {
 pub async fn read_without_trying<B: ReadableBody>(mut sample: Sample<B>) {
     let collected = collect_into(
         &mut sample.body,
-        &mut Frame::new(),
+        &mut BodyBuffer::new(),
+        usize::MAX,
         false,
         &Cancellation::never(),
     )
@@ -184,39 +272,68 @@ pub async fn read_without_trying<B: ReadableBody>(mut sample: Sample<B>) {
     assert_eq!(collected.data, sample.data, "body data");
 }
 
-/// Reading into frames of one byte at a time produces the same data.
-pub async fn read_into_small_frames<B: ReadableBody>(mut sample: Sample<B>) {
-    let mut frame = Frame::with_read_size(1);
-    let collected = collect_into(&mut sample.body, &mut frame, true, &Cancellation::never())
-        .await
-        .expect("read the body");
+/// Reading into buffers of one byte at a time produces the same data.
+pub async fn read_into_small_buffers<B: ReadableBody>(mut sample: Sample<B>) {
+    let mut buffer = BodyBuffer::with_read_size(1);
+    let collected = collect_into(
+        &mut sample.body,
+        &mut buffer,
+        usize::MAX,
+        true,
+        &Cancellation::never(),
+    )
+    .await
+    .expect("read the body");
     assert_eq!(collected.data, sample.data, "body data");
 }
 
-/// Reading into a frame over a caller's small slice, as a stream adapter
-/// does, produces the same data.
-pub async fn read_into_borrowed_frames<B: ReadableBody>(mut sample: Sample<B>) {
-    let mut slice = [0u8; 3];
-    let mut frame = Frame::borrowing(&mut slice);
-    let collected = collect_into(&mut sample.body, &mut frame, true, &Cancellation::never())
-        .await
-        .expect("read the body");
-    assert_eq!(collected.data, sample.data, "body data");
+/// Keeping each read's data beyond the buffer, as `take_front` hands it out,
+/// while later reads go on into the same buffer, produces the same data.
+pub async fn read_keeping_taken_data<B: ReadableBody>(mut sample: Sample<B>) {
+    let mut buffer = BodyBuffer::with_read_size(3);
+    let never = Cancellation::never();
+    let mut kept = Vec::new();
+    loop {
+        let read = match sample
+            .body
+            .try_read(&mut buffer, usize::MAX)
+            .expect("read the body")
+        {
+            Some(read) => read,
+            None => sample
+                .body
+                .read(&mut buffer, usize::MAX, &never)
+                .await
+                .expect("read the body"),
+        };
+        while let Some(segment) = buffer.take_front(usize::MAX) {
+            kept.push(segment);
+        }
+        if read.is_end() {
+            break;
+        }
+    }
+    let data: Vec<u8> = kept
+        .iter()
+        .flat_map(|segment| segment.iter().copied())
+        .collect();
+    assert_eq!(data, sample.data, "body data");
 }
 
 /// A read with a cancelled token fails without consuming anything.
 pub async fn cancelled_read_consumes_nothing<B: ReadableBody>(mut sample: Sample<B>) {
     let cancelled = Cancellation::new();
     cancelled.cancel();
-    let mut frame = Frame::new();
+    let mut buffer = BodyBuffer::new();
     assert!(
-        sample.body.read(&mut frame, &cancelled).await.is_err(),
+        sample
+            .body
+            .read(&mut buffer, usize::MAX, &cancelled)
+            .await
+            .is_err(),
         "a cancelled read must fail"
     );
-    assert!(
-        frame.is_empty() && !frame.is_end(),
-        "a cancelled read changed its frame"
-    );
+    assert!(buffer.is_empty(), "a cancelled read changed its buffer");
     let collected = collect(&mut sample.body, &Cancellation::never())
         .await
         .expect("read the body");
@@ -273,8 +390,10 @@ macro_rules! readable_body_tests {
             read_to_end,
             end_is_terminal,
             read_without_trying,
-            read_into_small_frames,
-            read_into_borrowed_frames,
+            read_limit_zero_returns_at_once,
+            read_with_small_limits,
+            read_into_small_buffers,
+            read_keeping_taken_data,
             cancelled_read_consumes_nothing,
             rewind,
         }

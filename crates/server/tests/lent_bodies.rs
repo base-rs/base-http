@@ -8,7 +8,7 @@
 mod support;
 use base_http::{
     Request, Response, Status,
-    body::{BufferedBody, Frame, ReadableBody},
+    body::{BodyBuffer, BufferedBody, ReadableBody},
 };
 use base_http_server::{Error, Handler, HandlerContext, ServerContext};
 use base_scheduler::{Cancellation, Clock, SocketAccept, SocketClose};
@@ -117,17 +117,21 @@ enum Outcome {
 
 async fn read_all<B: ReadableBody>(body: &mut B, received: &AtomicUsize) -> Outcome {
     let mut data = Vec::new();
-    let mut frame = Frame::new();
+    let mut buffer = BodyBuffer::new();
     loop {
-        match body.read(&mut frame, &Cancellation::never()).await {
-            Ok(()) => {
-                while !frame.is_empty() {
-                    let chunk = frame.data();
+        match body
+            .read(&mut buffer, usize::MAX, &Cancellation::never())
+            .await
+        {
+            Ok(next) => {
+                while !buffer.is_empty() {
+                    let chunk = buffer.data();
                     data.extend_from_slice(chunk);
-                    received.fetch_add(chunk.len(), Ordering::Release);
-                    frame.advance(chunk.len());
+                    let n = chunk.len();
+                    received.fetch_add(n, Ordering::Release);
+                    buffer.advance(n);
                 }
-                if frame.is_end() {
+                if next.is_end() {
                     return Outcome::Ended(data);
                 }
             }

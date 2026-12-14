@@ -2,14 +2,16 @@
 // Copyright, 2026, by Samuel Williams.
 
 mod boxed;
+mod buffer;
 mod contract;
 mod coverage;
 mod error;
-mod frame;
 mod readable;
 mod writable;
 
-use base_http::body::{BufferedBody, EmptyBody, Frame, HeadBody, ReadableBody, Shared};
+use base_http::body::{
+    BodyBuffer, BufferedBody, EmptyBody, HeadBody, Read, ReadableBody, SharedBytes,
+};
 use base_scheduler::{Cancellation, Cancelled};
 use futures_lite::future::block_on;
 use std::sync::Arc;
@@ -19,16 +21,17 @@ async fn next_chunk<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
 ) -> Result<(Vec<u8>, bool), B::Error> {
-    let mut frame = Frame::new();
-    body.read(&mut frame, cancellation).await?;
-    assert!(frame.take_trailers().is_none());
+    let mut buffer = BodyBuffer::new();
+    let next = body.read(&mut buffer, usize::MAX, cancellation).await?;
+    assert!(next.end.as_ref().is_none_or(|end| end.trailers.is_none()));
     let mut data = Vec::new();
-    while !frame.is_empty() {
-        let chunk = frame.data();
+    while !buffer.is_empty() {
+        let chunk = buffer.data();
         data.extend_from_slice(chunk);
-        frame.advance(chunk.len());
+        let n = chunk.len();
+        buffer.advance(n);
     }
-    Ok((data, frame.is_end()))
+    Ok((data, next.is_end()))
 }
 
 #[test]
@@ -60,9 +63,9 @@ fn empty_chunks_are_skipped_and_the_end_comes_with_the_last_data() {
     assert!(chunk.is_empty());
     assert_eq!(body.read_chunk(), None);
     // A read marks the end and adds nothing.
-    let mut frame = Frame::new();
-    block_on(body.read(&mut frame, &Cancellation::never())).unwrap();
-    assert!(frame.is_empty() && frame.is_end());
+    let mut buffer = BodyBuffer::new();
+    let next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
+    assert!(buffer.is_empty() && next.is_end());
 
     // Between and after data, empty chunks are skipped, so the last data's
     // read marks the end.
@@ -95,7 +98,7 @@ fn returned_chunks_do_not_mutate_the_replay_source() {
 #[test]
 fn immutable_shared_chunks_do_not_require_copying_payloads() {
     let original: Arc<[u8]> = Arc::from(&b"hello"[..]);
-    let mut body = BufferedBody::from(Shared::from(Arc::clone(&original)));
+    let mut body = BufferedBody::from(SharedBytes::from(Arc::clone(&original)));
     let returned = body.read_chunk().expect("a chunk");
     assert_eq!(returned.as_ptr(), original.as_ptr());
     assert_eq!(returned, b"hello");
@@ -104,18 +107,50 @@ fn immutable_shared_chunks_do_not_require_copying_payloads() {
 #[test]
 fn shared_chunks_are_readable_body_data() {
     let original: Arc<[u8]> = Arc::from(&b"hello"[..]);
-    let mut body = BufferedBody::from(Shared::from(Arc::clone(&original)));
-    // A frame that takes given data whole holds the shared bytes themselves.
-    let mut frame = Frame::new().with_threshold(0);
-    block_on(body.read(&mut frame, &Cancellation::never())).unwrap();
-    assert_eq!(frame.data().as_ptr(), original.as_ptr());
-    assert_eq!(frame.data(), b"hello");
-    assert!(frame.is_end());
+    let mut body = BufferedBody::from(SharedBytes::from(Arc::clone(&original)));
+    // The buffer holds the shared bytes themselves.
+    let mut buffer = BodyBuffer::new();
+    let next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
+    assert_eq!(buffer.data().as_ptr(), original.as_ptr());
+    assert_eq!(buffer.data(), b"hello");
+    assert!(next.is_end());
     // A shared buffer may have other owners, so taking it as a vector copies.
-    let segment = frame.take_segment().expect("the given segment");
+    let segment = buffer.take_front(usize::MAX).expect("the given segment");
     let vector = segment.into_vec();
     assert_ne!(vector.as_ptr(), original.as_ptr());
     assert_eq!(vector, b"hello");
+}
+
+#[test]
+fn a_limit_shorter_than_a_chunk_gives_its_front_without_a_copy() {
+    let original: Arc<[u8]> = Arc::from(&b"hello"[..]);
+    let mut body = BufferedBody::new([SharedBytes::from(Arc::clone(&original)), b"!".into()]);
+    let never = Cancellation::never();
+    let mut buffer = BodyBuffer::new();
+    // A limit of 0 adds nothing and returns at once.
+    assert_eq!(body.try_read(&mut buffer, 0).unwrap(), Some(Read::more(0)));
+    let read = block_on(body.read(&mut buffer, 2, &never)).unwrap();
+    assert_eq!(read, Read::more(2));
+    assert_eq!(buffer.data(), b"he");
+    assert_eq!(buffer.data().as_ptr(), original.as_ptr());
+    buffer.clear();
+    // The rest of the chunk is read next, and taken whole by a later chunk
+    // read.
+    assert_eq!(body.read_chunk().as_deref(), Some(&b"llo"[..]));
+    assert_eq!(
+        body.try_read(&mut buffer, 4).unwrap(),
+        Some(Read::last(1, None))
+    );
+    assert_eq!(buffer.data(), b"!");
+    // The end is known at a limit of 0.
+    assert_eq!(body.try_read(&mut buffer, 0).unwrap(), Some(Read::ended()));
+    // A rewind starts from the first chunk's front.
+    assert!(body.rewind());
+    buffer.clear();
+    assert_eq!(body.try_read(&mut buffer, 3).unwrap(), Some(Read::more(3)));
+    assert!(!body.is_empty());
+    body.close(None);
+    assert!(body.is_empty());
 }
 
 #[test]
@@ -210,16 +245,16 @@ fn buffered_storage_transitions_preserve_slices_replay_and_append_after_eof() {
     let mut body = BufferedBody::default();
     assert!(body.chunks().is_empty());
     body.write(b"one");
-    assert_eq!(body.chunks(), [Shared::from(b"one")]);
+    assert_eq!(body.chunks(), [SharedBytes::from(b"one")]);
     assert_eq!(body.read_chunk().as_deref(), Some(&b"one"[..]));
     body.write(b"two");
     body.write(b"three");
     assert_eq!(
         body.chunks(),
         [
-            Shared::from(b"one"),
-            Shared::from(b"two"),
-            Shared::from(b"three")
+            SharedBytes::from(b"one"),
+            SharedBytes::from(b"two"),
+            SharedBytes::from(b"three")
         ]
     );
     assert_eq!(body.length(), Some(11));

@@ -5,7 +5,7 @@ use crate::{Error, Options, wire};
 use base_endpoint::stream::ReadableStream;
 use base_http::{
     Fields, Method, Request, RequestMetadata, Version,
-    body::{Frame, ReadableBody},
+    body::{BodyBuffer, Read, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use std::{
@@ -724,15 +724,16 @@ impl BodyState {
         self.closed || (self.complete && (self.raw || !self.exchange.is_tunnel()))
     }
 
-    /// Add the body's next data to `frame`, or mark its end, with any
-    /// trailers. The frame records what was read only once the read returns,
-    /// so a dropped read leaves its data as it was.
+    /// Add the body's next data to `buffer`, at most `limit` bytes,
+    /// returning what it read. The buffer records what was read only once the read returns, so a dropped
+    /// read leaves its data as it was.
     pub(crate) async fn read<R: ReadableStream>(
         &mut self,
         input: &mut RequestReader<R>,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), Error> {
+    ) -> Result<Read, Error> {
         if input.poisoned {
             return Err(Error::Invalid("previous body read failed"));
         }
@@ -740,10 +741,10 @@ impl BodyState {
         // dropped read or a cancelled wait loses nothing and a later read
         // resumes. Any other failure leaves the input position unknown.
         let result = self
-            .read_inner(input, frame, cancellation)
+            .read_inner(input, buffer, limit, cancellation)
             .await
             .and_then(|read| {
-                if self.forbid_content && matches!(read, Read::Data(n, _) if n != 0) {
+                if self.forbid_content && matches!(read, Progress::Data(n, _) if n != 0) {
                     Err(Error::Invalid("content on 205"))
                 } else {
                     Ok(read)
@@ -752,8 +753,7 @@ impl BodyState {
         match result {
             Ok(read) => {
                 self.exchange.set_complete(self.complete);
-                read.apply(frame);
-                Ok(())
+                Ok(read.apply(buffer))
             }
             Err(Error::Cancelled) => Err(Error::Cancelled),
             Err(error) => {
@@ -763,26 +763,28 @@ impl BodyState {
         }
     }
 
-    /// Add input already buffered to `frame` without waiting, within fixed
-    /// framing, a chunk or raw input, reporting whether it added data or
-    /// marked the end.
+    /// Add input already buffered to `buffer` without waiting, at most
+    /// `limit` bytes, within fixed framing, a chunk or raw input, returning
+    /// what it read, or `None` when it added nothing and the end is not
+    /// known, as with a limit of 0.
     pub(crate) fn try_read<R: ReadableStream>(
         &mut self,
         input: &mut RequestReader<R>,
-        frame: &mut Frame<'_>,
-    ) -> Result<bool, Error> {
+        buffer: &mut BodyBuffer,
+        limit: usize,
+    ) -> Result<Option<Read>, Error> {
         if input.poisoned {
             return Err(Error::Invalid("previous body read failed"));
         }
         if self.exchange.is_tunnel() && !self.raw {
-            return Ok(false);
+            return Ok(None);
         }
         if self.complete || self.closed {
-            frame.end(None);
-            return Ok(true);
+            return Ok(Some(Read::ended()));
         }
-        if frame.is_full() {
-            return Ok(false);
+        // A limit of 0 takes no input, parsing no framing.
+        if limit == 0 {
+            return Ok(None);
         }
         let fixed = matches!(self.framing, Framing::Fixed(_));
         let remaining = match &mut self.framing {
@@ -801,14 +803,13 @@ impl BodyState {
                             input.poisoned = true;
                             return Err(error);
                         }
-                        Ok(Boundary::Pending) => return Ok(false),
+                        Ok(Boundary::Pending) => return Ok(None),
                         Ok(Boundary::Chunk(size)) => *remaining = size,
                         Ok(Boundary::End(mut fields)) => {
                             self.exchange.filter_trailers(&mut fields);
                             self.complete = true;
                             self.exchange.set_complete(true);
-                            frame.end(Some(fields));
-                            return Ok(true);
+                            return Ok(Some(Read::last(0, Some(fields))));
                         }
                     }
                 }
@@ -816,15 +817,15 @@ impl BodyState {
             }
         };
         if input.available().is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
-        let wanted = remaining.as_ref().map_or(usize::MAX, |remaining| {
-            usize::try_from(**remaining).unwrap_or(usize::MAX)
-        });
-        let spare = frame.spare_up_to(wanted.min(input.available().len()));
-        if spare.is_empty() {
-            return Ok(false);
-        }
+        let wanted = remaining
+            .as_ref()
+            .map_or(usize::MAX, |remaining| {
+                usize::try_from(**remaining).unwrap_or(usize::MAX)
+            })
+            .min(limit);
+        let spare = buffer.spare_up_to(wanted.min(input.available().len()));
         if self.forbid_content {
             input.poisoned = true;
             return Err(Error::Invalid("content on 205"));
@@ -839,43 +840,42 @@ impl BodyState {
             }
         }
         self.exchange.set_complete(self.complete);
-        Read::Data(n, end).apply(frame);
-        Ok(true)
+        Ok(Some(Progress::Data(n, end).apply(buffer)))
     }
 
     async fn read_inner<R: ReadableStream>(
         &mut self,
         input: &mut RequestReader<R>,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<Read, Error> {
+    ) -> Result<Progress, Error> {
         if self.exchange.is_tunnel() && !self.raw {
             self.raw = true;
             self.complete = false;
         }
         if self.complete || self.closed {
-            return Ok(Read::End(None));
+            return Ok(Progress::End(None));
+        }
+        // A limit of 0 takes no input, parsing no framing and waiting for
+        // nothing.
+        if limit == 0 {
+            return Ok(Progress::Data(0, false));
         }
         loop {
             if self.raw {
-                let spare = frame.spare();
-                if spare.is_empty() {
-                    return Ok(Read::Data(0, false));
-                }
+                let spare = buffer.spare_up_to(limit);
                 let n = input.copy_or_read(spare, u64::MAX, cancellation).await?;
                 if n == 0 {
                     self.complete = true;
-                    return Ok(Read::End(None));
+                    return Ok(Progress::End(None));
                 }
-                return Ok(Read::Data(n, false));
+                return Ok(Progress::Data(n, false));
             }
             match &mut self.framing {
                 Framing::Fixed(remaining) => {
-                    let spare =
-                        frame.spare_up_to(usize::try_from(*remaining).unwrap_or(usize::MAX));
-                    if spare.is_empty() {
-                        return Ok(Read::Data(0, false));
-                    }
+                    let spare = buffer
+                        .spare_up_to(usize::try_from(*remaining).unwrap_or(usize::MAX).min(limit));
                     let n = input.copy_or_read(spare, *remaining, cancellation).await?;
                     if n == 0 {
                         return Err(Error::Truncated);
@@ -884,7 +884,7 @@ impl BodyState {
                     if *remaining == 0 {
                         self.complete = true;
                     }
-                    return Ok(Read::Data(n, self.complete));
+                    return Ok(Progress::Data(n, self.complete));
                 }
                 Framing::Chunked {
                     remaining,
@@ -892,17 +892,15 @@ impl BodyState {
                     trailers,
                 } => {
                     if *remaining != 0 {
-                        let spare =
-                            frame.spare_up_to(usize::try_from(*remaining).unwrap_or(usize::MAX));
-                        if spare.is_empty() {
-                            return Ok(Read::Data(0, false));
-                        }
+                        let spare = buffer.spare_up_to(
+                            usize::try_from(*remaining).unwrap_or(usize::MAX).min(limit),
+                        );
                         let n = input.copy_or_read(spare, *remaining, cancellation).await?;
                         if n == 0 {
                             return Err(Error::Truncated);
                         }
                         *remaining -= n as u64;
-                        return Ok(Read::Data(n, false));
+                        return Ok(Progress::Data(n, false));
                     }
                     // Each wait below consumes no input, and consumption is
                     // recorded before the next wait, so a dropped read resumes
@@ -934,7 +932,7 @@ impl BodyState {
                     let mut fields = input.trailers(cancellation).await?;
                     self.exchange.filter_trailers(&mut fields);
                     self.complete = true;
-                    return Ok(Read::End(Some(fields)));
+                    return Ok(Progress::End(Some(fields)));
                 }
             }
         }
@@ -999,25 +997,28 @@ fn try_boundary<R: ReadableStream>(
     Ok(Boundary::End(fields))
 }
 
-/// What a body read added to its frame's spare room, recorded in the frame
-/// only once the read returns.
-pub(crate) enum Read {
+/// What a body read added to its buffer's spare room, recorded in the
+/// buffer only once the read returns.
+pub(crate) enum Progress {
     /// Bytes written at the start of the spare room, and whether they end
     /// the body.
     Data(usize, bool),
     End(Option<Fields>),
 }
 
-impl Read {
-    pub(crate) fn apply(self, frame: &mut Frame<'_>) {
+impl Progress {
+    /// Record the read in `buffer`, returning what it read.
+    pub(crate) fn apply(self, buffer: &mut BodyBuffer) -> Read {
         match self {
             Self::Data(n, end) => {
-                frame.filled(n);
+                buffer.filled(n);
                 if end {
-                    frame.end(None);
+                    Read::last(n, None)
+                } else {
+                    Read::more(n)
                 }
             }
-            Self::End(trailers) => frame.end(trailers),
+            Self::End(trailers) => Read::last(0, trailers),
         }
     }
 }
@@ -1038,14 +1039,17 @@ impl<R: ReadableStream + Send> ReadableBody for IncomingBody<'_, R> {
     }
     async fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), Error> {
+    ) -> Result<Read, Error> {
         cancellation.check()?;
-        self.state.read(self.input, frame, cancellation).await
+        self.state
+            .read(self.input, buffer, limit, cancellation)
+            .await
     }
-    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Error> {
-        self.state.try_read(self.input, frame)
+    fn try_read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, Error> {
+        self.state.try_read(self.input, buffer, limit)
     }
 }
 

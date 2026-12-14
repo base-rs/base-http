@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{Frame, ReadableBody};
+use super::{BodyBuffer, Read, ReadableBody};
 use base_scheduler::{Cancellation, Cancelled};
 
 /// A ready body with no data and a representation length of zero.
@@ -27,16 +27,19 @@ impl ReadableBody for EmptyBody {
 
     async fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        _buffer: &mut BodyBuffer,
+        _limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<Read, Self::Error> {
         cancellation.check()?;
-        frame.end(None);
-        Ok(())
+        Ok(Read::ended())
     }
 
-    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Self::Error> {
-        frame.end(None);
-        Ok(true)
+    fn try_read(
+        &mut self,
+        _buffer: &mut BodyBuffer,
+        _limit: usize,
+    ) -> Result<Option<Read>, Self::Error> {
+        Ok(Some(Read::ended()))
     }
 }

@@ -4,7 +4,7 @@
 use super::{Tracked, accept, chain, head, payload, peer, remainder, run_endpoint, unconnected};
 use base_http::{
     Method, Protocol, Request, Scheme,
-    body::{EmptyBody, Frame, ReadableBody},
+    body::{BodyBuffer, EmptyBody, ReadableBody},
 };
 use base_http_client::{Endpoint, Error, Options};
 use base_scheduler::Cancellation;
@@ -110,7 +110,7 @@ fn calls_skip_interim_responses_and_report_response_framing() {
 }
 
 /// The ways a reader may read a response body: trying first or not, into
-/// frames of the default size, of one byte, or over a small borrowed slice.
+/// buffers of the default size or of one byte, or a byte at a time.
 const READERS: usize = 4;
 
 async fn collect_response(
@@ -119,13 +119,12 @@ async fn collect_response(
 ) -> base_http_fixtures::body::Collected {
     use base_http_fixtures::body::collect_into;
     let never = Cancellation::never();
-    let mut slice = [0; 3];
-    let mut frame = match reader {
-        0 | 1 => Frame::new(),
-        2 => Frame::with_read_size(1),
-        _ => Frame::borrowing(&mut slice),
+    let mut buffer = match reader {
+        2 => BodyBuffer::with_read_size(1),
+        _ => BodyBuffer::new(),
     };
-    collect_into(body, &mut frame, reader != 1, &never)
+    let limit = if reader == 3 { 1 } else { usize::MAX };
+    collect_into(body, &mut buffer, limit, reader != 1, &never)
         .await
         .unwrap()
 }
@@ -171,9 +170,13 @@ fn streaming_response_bodies_read_into_any_frame() {
             let trailers = collected.trailers.expect("the response has trailers");
             assert!(trailers.contains("x-digest"));
             // After its end, the body keeps marking the end.
-            let mut frame = Frame::new();
-            response.body.read(&mut frame, &never).await.unwrap();
-            assert!(frame.is_empty() && frame.is_end());
+            let mut buffer = BodyBuffer::new();
+            let next = response
+                .body
+                .read(&mut buffer, usize::MAX, &never)
+                .await
+                .unwrap();
+            assert!(buffer.is_empty() && next.is_end());
         }
         // Every response was read to its end, so the one connection was reused.
         assert_eq!(client.pool_stats().live, 1);
@@ -208,8 +211,14 @@ fn closing_a_response_body_abandons_its_connection() {
             .await
             .unwrap();
         response.body.close(Some(Error::Abandoned));
-        let mut frame = Frame::new();
-        assert!(response.body.read(&mut frame, &never).await.is_err());
+        let mut buffer = BodyBuffer::new();
+        assert!(
+            response
+                .body
+                .read(&mut buffer, usize::MAX, &never)
+                .await
+                .is_err()
+        );
         let mut response = client
             .call(Request::new(Method::GET, "/next", EmptyBody), &never)
             .await
@@ -237,10 +246,10 @@ fn truncated_response_bodies_report_the_protocol_failure() {
             .await
             .unwrap();
         // A failure discards queued data, so the prefix may not be observed.
-        let mut frame = Frame::new();
+        let mut buffer = BodyBuffer::new();
         let error = loop {
-            match response.body.read(&mut frame, &never).await {
-                Ok(()) => assert!(!frame.is_end()),
+            match response.body.read(&mut buffer, usize::MAX, &never).await {
+                Ok(next) => assert!(!next.is_end()),
                 Err(error) => break error,
             }
         };

@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_http::body::{BodyError, BodyReader, Frame, ReadableBody};
+use base_http::body::{BodyBuffer, BodyError, BodyReader, ReadableBody};
 use base_scheduler::Cancellation;
 use futures_lite::future::block_on;
 use std::{
@@ -32,21 +32,21 @@ fn require_send<T: Send>(value: T) -> T {
     value
 }
 
-// Read the body's next data into a fresh frame, returning it as a vector and
+// Read the body's next data into a fresh buffer, returning it as a vector and
 // whether the read marked the end.
 async fn next_chunk<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
 ) -> Result<(Vec<u8>, bool), B::Error> {
-    let mut frame = Frame::new();
-    body.read(&mut frame, cancellation).await?;
+    let mut buffer = BodyBuffer::new();
+    let next = body.read(&mut buffer, usize::MAX, cancellation).await?;
     let mut data = Vec::new();
-    while !frame.is_empty() {
-        let chunk = frame.data();
+    while !buffer.is_empty() {
+        let chunk = buffer.data();
         data.extend_from_slice(chunk);
-        frame.advance(chunk.len());
+        buffer.advance(chunk.len());
     }
-    Ok((data, frame.is_end()))
+    Ok((data, next.is_end()))
 }
 
 #[test]

@@ -14,6 +14,7 @@ base-endpoint = "0.4.4"
 base-http = { version = "0.4.0", path = "../.." }
 base-http1 = { version = "0.4.0", path = "../http1" }
 base-pool = "0.6.0"
+base-buffer = "0.1"
 base-scheduler = "0.6.7"
 event-listener = "5.4.2"
 pin-project-lite = "0.2.17"

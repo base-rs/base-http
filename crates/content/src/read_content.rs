@@ -4,7 +4,7 @@
 use crate::{ReadError, ReadErrorKind, UploadStore};
 use base_http::{
     Fields, Request,
-    body::{Frame, ReadableBody},
+    body::{BodyBuffer, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use base_web_content::{
@@ -149,13 +149,13 @@ fn content<B, S>(_: ContentError) -> Stop<B, S> {
     Stop::Content
 }
 
-/// The frame's data in one piece: where it is when it is one segment, as data
-/// given to the frame is, and otherwise gathered into the frame's own buffer.
-fn contiguous<'a>(frame: &'a mut Frame<'_>) -> &'a [u8] {
-    if frame.data().len() == frame.len() {
-        return frame.data();
+/// The buffer's data in one piece: where it is when it is one segment, and
+/// otherwise gathered into the buffer's own storage.
+fn contiguous(buffer: &mut BodyBuffer) -> &[u8] {
+    if buffer.data().len() == buffer.len() {
+        return buffer.data();
     }
-    frame.data_mut()
+    buffer.data_mut()
 }
 
 /// What one parser event leaves the reader to do.
@@ -173,26 +173,28 @@ struct Reader<'s, T, S: UploadStore> {
 }
 
 impl<T, S: UploadStore> Reader<'_, T, S> {
-    /// Read the body to its end, giving its data to the parser as it arrives, and keeping in the frame only what the parser has not consumed.
+    /// Read the body to its end, giving its data to the parser as it arrives, and keeping in the buffer only what the parser has not consumed.
     async fn read_body<B: ReadableBody>(
         &mut self,
         body: &mut B,
         cancellation: &Cancellation,
     ) -> Result<(), Stop<B::Error, S::Error>> {
-        let mut frame = Frame::new();
+        let mut buffer = BodyBuffer::new();
         loop {
-            if !body.try_read(&mut frame).map_err(Stop::Body)? {
-                body.read(&mut frame, cancellation)
+            let next = match body.try_read(&mut buffer, usize::MAX).map_err(Stop::Body)? {
+                Some(next) => next,
+                None => body
+                    .read(&mut buffer, usize::MAX, cancellation)
                     .await
-                    .map_err(Stop::Body)?;
-            }
+                    .map_err(Stop::Body)?,
+            };
             let consumed = self
-                .parse(contiguous(&mut frame), false, cancellation)
+                .parse(contiguous(&mut buffer), false, cancellation)
                 .await?;
-            frame.advance(consumed);
-            if frame.is_end() {
+            buffer.advance(consumed);
+            if next.is_end() {
                 return self
-                    .parse(contiguous(&mut frame), true, cancellation)
+                    .parse(contiguous(&mut buffer), true, cancellation)
                     .await
                     .map(drop);
             }

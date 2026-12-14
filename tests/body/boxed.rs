@@ -1,7 +1,9 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_http::body::{BoxedBody, BufferedBody, DynReadableBody, Frame, ReadableBody};
+use base_http::body::{
+    BodyBuffer, BoxedBody, BufferedBody, DynReadableBody, End, Read, ReadableBody,
+};
 use base_scheduler::{Cancellation, Cancelled};
 use futures_lite::future::block_on;
 
@@ -13,21 +15,26 @@ fn exercise<B: ReadableBody<Error = Cancelled> + ?Sized>(body: &mut B) {
     assert!(!body.may_have_trailers());
     assert!(body.is_rewindable());
 
-    let mut frame = Frame::new();
-    assert!(body.try_read(&mut frame).unwrap());
-    assert_eq!(frame.data(), b"hello");
-    frame.advance(5);
-    block_on(body.read(&mut frame, &Cancellation::never())).unwrap();
-    assert_eq!((frame.data(), frame.is_end()), (&b"world"[..], true));
+    let mut buffer = BodyBuffer::new();
+    assert_eq!(
+        body.try_read(&mut buffer, usize::MAX).unwrap(),
+        Some(Read::more(5))
+    );
+    assert_eq!(buffer.data(), b"hello");
+    buffer.advance(5);
+    let read = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
+    assert_eq!((buffer.data(), read), (&b"world"[..], Read::last(5, None)));
+    // A read with a limit of 0 after the end reports the end again.
+    assert_eq!(body.try_read(&mut buffer, 0).unwrap(), Some(Read::ended()));
     assert!(body.is_empty());
 
     // A cancelled read consumes nothing.
     assert!(body.rewind());
     let cancelled = Cancellation::never().child();
     cancelled.cancel();
-    let mut frame = Frame::new();
-    assert!(block_on(body.read(&mut frame, &cancelled)).is_err());
-    assert!(frame.is_empty());
+    let mut buffer = BodyBuffer::new();
+    assert!(block_on(body.read(&mut buffer, usize::MAX, &cancelled)).is_err());
+    assert!(buffer.is_empty());
 
     body.close(None);
     assert!(body.is_empty());
@@ -62,11 +69,11 @@ fn an_erased_read_is_boxed_and_sendable() {
     }
     let mut body = hello();
     let body: &mut dyn DynReadableBody<Error = Cancelled> = &mut body;
-    let mut frame = Frame::new();
+    let mut buffer = BodyBuffer::new();
     let never = Cancellation::never();
-    let read = require_send(body.dyn_read(&mut frame, &never));
+    let read = require_send(body.dyn_read(&mut buffer, usize::MAX, &never));
     block_on(read).unwrap();
-    assert_eq!(frame.data(), b"hello");
+    assert_eq!(buffer.data(), b"hello");
 }
 
 // A body whose buffered input is invalid.
@@ -74,10 +81,15 @@ struct Invalid;
 impl ReadableBody for Invalid {
     type Error = Cancelled;
     fn close(&mut self, _: Option<Cancelled>) {}
-    async fn read(&mut self, _: &mut Frame<'_>, _: &Cancellation) -> Result<(), Cancelled> {
+    async fn read(
+        &mut self,
+        _: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, Cancelled> {
         unreachable!("the buffered input fails first")
     }
-    fn try_read(&mut self, _: &mut Frame<'_>) -> Result<bool, Cancelled> {
+    fn try_read(&mut self, _: &mut BodyBuffer, _: usize) -> Result<Option<Read>, Cancelled> {
         Err(Cancelled)
     }
 }
@@ -85,6 +97,37 @@ impl ReadableBody for Invalid {
 #[test]
 fn an_erased_read_reports_what_its_buffered_input_fails_with() {
     let mut body = BoxedBody::new(Invalid);
-    let mut frame = Frame::new();
-    assert!(block_on(body.read(&mut frame, &Cancellation::never())).is_err());
+    let mut buffer = BodyBuffer::new();
+    assert!(block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).is_err());
+}
+
+// Knows its end without waiting, but reports it only from `read`, keeping the
+// default `try_read`.
+struct Ended;
+
+impl ReadableBody for Ended {
+    type Error = Cancelled;
+
+    fn close(&mut self, _: Option<Cancelled>) {}
+
+    async fn read(
+        &mut self,
+        _: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, Cancelled> {
+        Ok(Read::ended())
+    }
+}
+
+// Erasing a body does not change its answer: at a limit of 0, a body whose
+// `try_read` finds nothing is read, boxed, and reports its end.
+#[test]
+fn an_erased_read_at_a_limit_of_0_keeps_the_body_s_answer() {
+    let mut buffer = BodyBuffer::new();
+    let mut body = BoxedBody::new(Ended);
+    assert_eq!(body.try_read(&mut buffer, 0).unwrap(), None);
+    let read = block_on(body.read(&mut buffer, 0, &Cancellation::never())).unwrap();
+    assert_eq!(read.end, Some(End::default()));
+    assert!(buffer.is_empty());
 }

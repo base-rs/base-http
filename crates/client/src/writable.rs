@@ -12,7 +12,7 @@ use crate::{
 use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
     InterimHandler, InterimResponses, Method, Path, RequestMetadata, Response, ResponseMetadata,
-    body::{DynReadableBody, Frame, ReadableBody, WritableBody},
+    body::{BodyBuffer, DynReadableBody, End, Read, ReadableBody, WritableBody},
 };
 use base_http1::{DetachedBody, RequestWriter, ResponseReader};
 use base_scheduler::Cancellation;
@@ -32,68 +32,77 @@ use std::{
 trait Push: Sink<Cancellation, Error = Error> + IdleOwner + Recycle {}
 impl<T: Sink<Cancellation, Error = Error> + IdleOwner + Recycle> Push for T {}
 
-/// The request writer a sink owns, with the frame `call`'s upload writes from:
-/// filled while the sink is idle, and moved into the write, so that a write in
-/// progress keeps its data however its caller's future is dropped. An
-/// imperative write instead sends from its caller's frame, through
-/// [`Owner::write_from`].
+/// The request writer a sink owns, with the buffer `call`'s upload writes from
+/// and the end, when its data is the body's last: filled while the sink is idle, and moved into
+/// the write, so that a write in progress keeps its data and the end however
+/// its caller's future is dropped. An imperative write instead sends from its
+/// caller's buffer, through [`Owner::write_from`].
 struct Writer<'scope, W> {
     output: Return<'scope, RequestWriter<W>>,
-    frame: Frame<'static>,
+    buffer: BodyBuffer,
+    end: Option<End>,
     /// The client's lifetime, checked around each write.
     lifetime: Cancellation,
 }
 
 impl<W: WritableStream> Writer<'_, W> {
-    // Write the caller's `frame`.
+    // Write the caller's `buffer`, then `end`.
     async fn write(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        send(&mut self.output, &self.lifetime, frame, cancellation).await
+        send(&mut self.output, &self.lifetime, buffer, end, cancellation).await
     }
 }
 
-// Write `frame`, checking the client's lifetime and the write's cancellation
-// around it, and return the request writer to its connection after the final
-// frame.
+// Write `buffer`, then `end`, checking the client's lifetime and the write's
+// cancellation around it, and return the request writer to its connection
+// after the end.
 async fn send<W: WritableStream>(
     output: &mut Return<'_, RequestWriter<W>>,
     lifetime: &Cancellation,
-    frame: &mut Frame<'_>,
+    buffer: &mut BodyBuffer,
+    end: Option<End>,
     cancellation: &Cancellation,
 ) -> Result<(), Error> {
-    let end = frame.is_end();
+    let ends = end.is_some();
     let exchange = &output.completion.cancellation;
     let writer = output
         .value
         .as_mut()
-        .expect("request output drops its sink after the final frame");
+        .expect("request output drops its sink after the end");
     checked(
         checked(
-            async { writer.write(frame, exchange).await.map_err(Error::from) },
+            async {
+                writer
+                    .write(buffer, end, exchange)
+                    .await
+                    .map_err(Error::from)
+            },
             cancellation,
         ),
         lifetime,
     )
     .await?;
-    if end {
+    if ends {
         output.complete();
     }
     Ok(())
 }
 
 impl<W: WritableStream> Owner for Writer<'_, W> {
-    fn frame(&mut self) -> &mut Frame<'static> {
-        &mut self.frame
+    fn upload(&mut self) -> (&mut BodyBuffer, &mut Option<End>) {
+        (&mut self.buffer, &mut self.end)
     }
     fn write_from<'a>(
         &'a mut self,
-        frame: &'a mut Frame<'_>,
+        buffer: &'a mut BodyBuffer,
+        end: Option<End>,
         cancellation: &'a Cancellation,
     ) -> BoxedWrite<'a> {
-        Box::pin(self.write(frame, cancellation))
+        Box::pin(self.write(buffer, end, cancellation))
     }
 }
 /// A response's input: its head read first, then its body, whose reads are
@@ -143,8 +152,12 @@ struct ResponseInput<'scope, R> {
 
 impl<R> ResponseInput<'_, R> {
     // After a read: an ended body returns its reader.
-    fn settle<T>(&mut self, result: Result<T, Error>, frame: &Frame<'_>) -> Result<T, Error> {
-        if result.is_ok() && frame.is_end() {
+    fn settle<T>(
+        &mut self,
+        result: Result<T, Error>,
+        end: impl Fn(&T) -> bool,
+    ) -> Result<T, Error> {
+        if result.as_ref().is_ok_and(end) {
             self.input.complete();
         }
         result
@@ -163,9 +176,10 @@ impl<R: ReadableStream + Send> ReadableBody for ResponseInput<'_, R> {
     /// client's are checked around them.
     async fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), Error> {
+    ) -> Result<Read, Error> {
         let result = {
             let ResponseInput {
                 input,
@@ -181,7 +195,7 @@ impl<R: ReadableStream + Send> ReadableBody for ResponseInput<'_, R> {
                 checked(
                     async {
                         reader
-                            .read_body(body, frame, exchange)
+                            .read_body(body, buffer, limit, exchange)
                             .await
                             .map_err(Error::from)
                     },
@@ -191,19 +205,19 @@ impl<R: ReadableStream + Send> ReadableBody for ResponseInput<'_, R> {
             )
             .await
         };
-        self.settle(result, frame)
+        self.settle(result, Read::is_end)
     }
 
-    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Error> {
+    fn try_read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, Error> {
         let reader = self
             .input
             .value
             .as_mut()
             .expect("a reading body holds its input");
         let result = reader
-            .try_read_body(&mut self.body, frame)
+            .try_read_body(&mut self.body, buffer, limit)
             .map_err(Error::from);
-        self.settle(result, frame)
+        self.settle(result, |read| read.as_ref().is_some_and(Read::is_end))
     }
 }
 
@@ -405,13 +419,15 @@ pub struct WritableRequest<'scope> {
     response: PendingResponse<'scope>,
 }
 impl<'scope> WritableRequest<'scope> {
-    /// Write all of the frame's data, as [`RequestBodyWriter::write`] does.
+    /// Write all of the buffer's data, then `end`, if given, as
+    /// [`RequestBodyWriter::write`] does.
     pub async fn write(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        self.output.write(frame, cancellation).await
+        self.output.write(buffer, end, cancellation).await
     }
     /// Write a copy of `bytes`.
     pub async fn write_all(
@@ -439,7 +455,7 @@ impl<'scope> WritableRequest<'scope> {
     }
 }
 
-/// Direct request output. Each write sends from the caller's frame, without a
+/// Direct request output. Each write sends from the caller's buffer, without a
 /// copy, through one boxed write, since the sink that owns the request writer
 /// hides its type; no producer queue is crossed.
 #[must_use = "finish request output or explicitly abort it"]
@@ -463,14 +479,15 @@ impl Drop for Writing<'_, '_> {
     }
 }
 impl RequestBodyWriter<'_> {
-    /// Write all of the frame's data, advancing the frame, and finish the
-    /// request when the frame is ended, with its trailers. The data is sent
-    /// from the caller's frame, with its chunk's framing in one vectored
+    /// Write all of the buffer's data, advancing the buffer, and finish the
+    /// request when `end` is given, with its trailers. The data is sent
+    /// from the caller's buffer, with its chunk's framing in one vectored
     /// write. A write that fails, is cancelled or is dropped abandons the
     /// exchange.
     pub async fn write(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
         if cancellation.is_cancelled() || self.exchange.cancellation.is_cancelled() {
@@ -479,10 +496,10 @@ impl RequestBodyWriter<'_> {
         if self.ended {
             return Err(Error::Closed);
         }
-        if frame.is_empty() && !frame.is_end() {
+        if buffer.is_empty() && end.is_none() {
             return Ok(());
         }
-        let end = frame.is_end();
+        let ends = end.is_some();
         let mut guard = Writing {
             sink: &mut self.sink,
             cancellation: self.exchange.cancellation.clone(),
@@ -494,12 +511,14 @@ impl RequestBodyWriter<'_> {
             .expect("unended output retains its sink until the exchange is cancelled");
         // Each write returns once it is sent, and one that fails or is
         // dropped takes the sink, so the sink is idle. The data is sent from
-        // the caller's frame, through one boxed write, as an erased body's
+        // the caller's buffer, through one boxed write, as an erased body's
         // reads are.
-        sink.idle_owner().write_from(frame, cancellation).await?;
+        sink.idle_owner()
+            .write_from(buffer, end, cancellation)
+            .await?;
         guard.armed = false;
         drop(guard);
-        if end {
+        if ends {
             self.ended = true;
             self.sink.take();
             self.completion = Some(Ok(()));
@@ -512,10 +531,11 @@ impl RequestBodyWriter<'_> {
         bytes: &[u8],
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        self.write(&mut Frame::from(bytes.to_vec()), cancellation)
-            .await
+        let mut buffer = BodyBuffer::new();
+        buffer.extend(bytes);
+        self.write(&mut buffer, None, cancellation).await
     }
-    /// Every accepted frame is already flushed to the transport. After normal
+    /// Every accepted write is already flushed to the transport. After normal
     /// `close_write`, also wait for final framing. This does not promise that
     /// the peer has received or processed the bytes.
     pub async fn flush(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
@@ -549,9 +569,8 @@ impl RequestBodyWriter<'_> {
     }
     pub async fn finish(mut self, cancellation: &Cancellation) -> Result<(), Error> {
         if !self.ended {
-            let mut end = Frame::new();
-            end.end(None);
-            self.write(&mut end, cancellation).await?;
+            self.write(&mut BodyBuffer::new(), Some(End::default()), cancellation)
+                .await?;
         }
         self.wait_finished(cancellation).await
     }
@@ -574,10 +593,10 @@ impl RequestBodyWriter<'_> {
         self.sink.take();
         self.ended = true;
     }
-    /// Poll until the previous frame is written, for callers that interleave
+    /// Poll until the previous write is done, for callers that interleave
     /// output with other work. The write in progress stays in the sink, so a
-    /// dropped poll loses nothing. After the final frame, the sink is released
-    /// once it is written.
+    /// dropped poll loses nothing. After the end, the sink is released once
+    /// it is written.
     pub(crate) fn poll_writable(
         &mut self,
         cx: &mut Context<'_>,
@@ -589,7 +608,7 @@ impl RequestBodyWriter<'_> {
         let sink = self
             .sink
             .as_mut()
-            .expect("output retains its sink until its final frame is written");
+            .expect("output retains its sink until its end is written");
         if let Err(error) = std::task::ready!(sink.poll_ready_unpin(cx)) {
             self.abort();
             return Poll::Ready(Err(error));
@@ -605,27 +624,27 @@ impl RequestBodyWriter<'_> {
     pub(crate) fn exchange_cancellation(&self) -> &Cancellation {
         &self.exchange.cancellation
     }
-    /// Whether the final frame has been started.
+    /// Whether the end has been started.
     pub(crate) fn is_ended(&self) -> bool {
         self.ended
     }
-    /// The frame the next write sends, to fill once
-    /// [`poll_writable`](Self::poll_writable) is ready.
-    pub(crate) fn frame(&mut self) -> &mut Frame<'static> {
+    /// The buffer the next write sends, and what follows its data, to fill
+    /// once [`poll_writable`](Self::poll_writable) is ready.
+    pub(crate) fn upload(&mut self) -> (&mut BodyBuffer, &mut Option<End>) {
         self.sink
             .as_mut()
-            .expect("output retains its sink until its final frame is written")
+            .expect("output retains its sink until its end is written")
             .idle_owner()
-            .frame()
+            .upload()
     }
-    /// Start writing the frame once [`poll_writable`](Self::poll_writable) is
-    /// ready, before the final frame.
+    /// Start writing the upload once [`poll_writable`](Self::poll_writable)
+    /// is ready, before the end.
     pub(crate) fn start(&mut self, cancellation: &Cancellation) {
         let sink = self
             .sink
             .as_mut()
-            .expect("output retains its sink until its final frame is written");
-        self.ended = sink.idle_owner().frame().is_end();
+            .expect("output retains its sink until its end is written");
+        self.ended = sink.idle_owner().upload().1.is_some();
         sink.start_send_unpin(cancellation.clone())
             .expect("a ready sink accepts a write");
     }
@@ -634,10 +653,11 @@ impl WritableBody for RequestBodyWriter<'_> {
     type Error = Error;
     async fn write(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        Self::write(self, frame, cancellation).await
+        Self::write(self, buffer, end, cancellation).await
     }
     async fn write_all(&mut self, bytes: &[u8], cancellation: &Cancellation) -> Result<(), Error> {
         Self::write_all(self, bytes, cancellation).await
@@ -710,8 +730,8 @@ impl Drop for PendingResponse<'_> {
     }
 }
 
-/// Pull input backed by the connection's HTTP reader, with no response frame
-/// queue: each read reads the transport into the caller's frame. Dropping a
+/// Pull input backed by the connection's HTTP reader, with no response
+/// queue: each read reads the transport into the caller's buffer. Dropping a
 /// pending read loses nothing; cancelling an active read retires the
 /// exchange. Return/drop active handles before joining cancelled cleanup.
 pub struct StreamingResponseBody<'scope> {
@@ -746,28 +766,25 @@ impl ReadableBody for StreamingResponseBody<'_> {
     }
     /// Input the connection has already buffered, or the end of a body read
     /// to its end.
-    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Error> {
+    fn try_read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, Error> {
         if let Some(failure) = &self.failure {
             return Err(failure.clone());
         }
         if self.empty {
-            frame.end(None);
-            return Ok(true);
-        }
-        if frame.is_full() {
-            return Ok(false);
+            return Ok(Some(Read::ended()));
         }
         let Some(body) = self.stream.as_mut().map(|stream| stream.pinned().body()) else {
             return Err(Error::Closed);
         };
-        let result = body.try_read(frame);
-        self.settle(result, frame)
+        let result = body.try_read(buffer, limit);
+        self.settle(result, |read| read.as_ref().is_some_and(Read::is_end))
     }
     async fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), Error> {
+    ) -> Result<Read, Error> {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -775,12 +792,7 @@ impl ReadableBody for StreamingResponseBody<'_> {
             return Err(failure.clone());
         }
         if self.empty {
-            frame.end(None);
-            return Ok(());
-        }
-        // A full frame takes nothing, so no event is taken from the stream.
-        if frame.is_full() {
-            return Ok(());
+            return Ok(Read::ended());
         }
         let Some(body) = self.stream.as_mut().map(|stream| stream.pinned().body()) else {
             return Err(Error::Closed);
@@ -788,18 +800,22 @@ impl ReadableBody for StreamingResponseBody<'_> {
         // Input already buffered needs no future; otherwise one box keeps the
         // read's readiness wait, and with it the task's wakeup, until it
         // returns.
-        let result = body.read(frame, cancellation).await;
-        self.settle(result, frame)
+        let result = body.read(buffer, limit, cancellation).await;
+        self.settle(result, Read::is_end)
     }
 }
 
 impl StreamingResponseBody<'_> {
     // After a read: an ended body releases its input's storage, and a failed
     // or cancelled one retires the exchange.
-    fn settle<T>(&mut self, result: Result<T, Error>, frame: &Frame<'_>) -> Result<T, Error> {
+    fn settle<T>(
+        &mut self,
+        result: Result<T, Error>,
+        end: impl Fn(&T) -> bool,
+    ) -> Result<T, Error> {
         match result {
             Ok(value) => {
-                if frame.is_end() {
+                if end(&value) {
                     self.empty = true;
                     self.stream.take();
                 }
@@ -1003,17 +1019,19 @@ where
             owned_sink(
                 Writer {
                     output,
-                    // Given data is taken whole, without a copy.
-                    frame: Frame::new().with_threshold(0),
+                    buffer: BodyBuffer::new(),
+                    end: None,
                     lifetime: lifetime.clone(),
                 },
                 move |mut owner: Writer<'scope, W>, cancellation: Cancellation| async move {
                     let Writer {
                         output,
-                        frame,
+                        buffer,
+                        end,
                         lifetime,
                     } = &mut owner;
-                    send(output, lifetime, frame, &cancellation).await?;
+                    let end = end.take();
+                    send(output, lifetime, buffer, end, &cancellation).await?;
                     Ok(owner)
                 },
             )

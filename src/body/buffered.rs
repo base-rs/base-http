@@ -3,19 +3,23 @@
 // Copyright, 2020, by Bryan Powell.
 // Copyright, 2025, by William T. Nelson.
 
-use super::{Frame, ReadableBody, Shared};
+use super::{BodyBuffer, Read, ReadableBody, SharedBytes};
 use base_scheduler::{Cancellation, Cancelled};
 
 /// An in-memory, replayable sequence of chunks.
 ///
-/// Reads give each chunk to the reader's frame as [`Shared`] bytes, following
+/// Reads give each chunk to the reader's buffer as [`SharedBytes`], following
 /// Socketry's buffered body, so a cached or static body is written from where
-/// it is, and closing preserves the chunks for rewinding. A `Vec<u8>` chunk is
+/// it is, and closing preserves the chunks for rewinding. A read with a limit
+/// shorter than the chunk gives the chunk's front, without a copy, and the
+/// next read the rest. A `Vec<u8>` chunk is
 /// kept behind an `Arc` without a copy when the body is built.
 #[derive(Clone, Debug)]
 pub struct BufferedBody {
     chunks: Chunks,
     index: usize,
+    // The bytes of the chunk at `index` already given.
+    offset: usize,
     length: Option<u64>,
 }
 
@@ -24,12 +28,12 @@ pub struct BufferedBody {
 #[derive(Clone, Debug)]
 enum Chunks {
     Empty,
-    One(Shared),
-    Many(Vec<Shared>),
+    One(SharedBytes),
+    Many(Vec<SharedBytes>),
 }
 
 impl Chunks {
-    fn as_slice(&self) -> &[Shared] {
+    fn as_slice(&self) -> &[SharedBytes] {
         match self {
             Self::Empty => &[],
             Self::One(chunk) => std::slice::from_ref(chunk),
@@ -37,7 +41,7 @@ impl Chunks {
         }
     }
 
-    fn push(&mut self, chunk: Shared) {
+    fn push(&mut self, chunk: SharedBytes) {
         match self {
             Self::Empty => *self = Self::One(chunk),
             Self::Many(chunks) => chunks.push(chunk),
@@ -52,7 +56,7 @@ impl Chunks {
 }
 
 impl BufferedBody {
-    pub fn new<C: Into<Shared>>(chunks: impl IntoIterator<Item = C>) -> Self {
+    pub fn new<C: Into<SharedBytes>>(chunks: impl IntoIterator<Item = C>) -> Self {
         let mut iter = chunks.into_iter().map(Into::into);
         let chunks = match iter.next() {
             None => Chunks::Empty,
@@ -73,19 +77,22 @@ impl BufferedBody {
         Self {
             chunks,
             index: 0,
+            offset: 0,
             length,
         }
     }
 
     /// All original chunks, including data already read.
-    pub fn chunks(&self) -> &[Shared] {
+    pub fn chunks(&self) -> &[SharedBytes] {
         self.chunks.as_slice()
     }
 
-    /// Read immediately available memory without scheduling an operation.
-    pub fn read_chunk(&mut self) -> Option<Shared> {
-        let chunk = self.chunks.as_slice().get(self.index)?.clone();
+    /// Read immediately available memory without scheduling an operation:
+    /// the rest of the next chunk.
+    pub fn read_chunk(&mut self) -> Option<SharedBytes> {
+        let chunk = self.chunks.as_slice().get(self.index)?.range(self.offset..);
         self.index += 1;
+        self.offset = 0;
         Some(chunk)
     }
 
@@ -94,12 +101,13 @@ impl BufferedBody {
         Self {
             chunks: self.chunks.clone(),
             index: 0,
+            offset: 0,
             length: self.length,
         }
     }
 
     /// Append a chunk, including after earlier chunks have been read or closed.
-    pub fn write(&mut self, chunk: impl Into<Shared>) {
+    pub fn write(&mut self, chunk: impl Into<SharedBytes>) {
         let chunk = chunk.into();
         self.length = self
             .length
@@ -111,28 +119,55 @@ impl BufferedBody {
     pub fn clear(&mut self) {
         self.chunks = Chunks::Empty;
         self.index = 0;
+        self.offset = 0;
         self.length = Some(0);
     }
 
-    // Give the next nonempty chunk to the frame, marking the end with the
-    // last, as every read does.
-    #[inline]
-    fn fill(&mut self, frame: &mut Frame<'_>) {
+    // Whether no unread byte remains.
+    fn exhausted(&self) -> bool {
         let chunks = self.chunks.as_slice();
-        while let Some(chunk) = chunks.get(self.index) {
-            if frame.is_full() {
-                return;
+        chunks
+            .get(self.index)
+            .is_none_or(|chunk| chunk.len() == self.offset)
+            && chunks[(self.index + 1).min(chunks.len())..]
+                .iter()
+                .all(|chunk| chunk.is_empty())
+    }
+
+    // Give up to `limit` bytes of the next nonempty chunk to the buffer,
+    // reporting the end with the last, as every read does.
+    #[inline]
+    fn fill(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Read {
+        let chunks = self.chunks.as_slice();
+        let mut size = 0;
+        while limit > 0
+            && let Some(chunk) = chunks.get(self.index)
+        {
+            let rest = chunk.len() - self.offset;
+            if rest == 0 {
+                self.index += 1;
+                self.offset = 0;
+                continue;
             }
-            self.index += 1;
-            if !chunk.is_empty() {
-                frame.give_shared_ref(chunk);
-                break;
+            size = rest.min(limit);
+            if size == chunk.len() {
+                buffer.give(chunk.clone());
+            } else {
+                buffer.give(chunk.range(self.offset..self.offset + size));
             }
+            self.offset += size;
+            if self.offset == chunk.len() {
+                self.index += 1;
+                self.offset = 0;
+            }
+            break;
         }
-        if chunks[self.index..].iter().all(|chunk| chunk.is_empty()) {
+        if self.exhausted() {
             self.index = chunks.len();
-            frame.end(None);
+            self.offset = 0;
+            return Read::last(size, None);
         }
+        Read::more(size)
     }
 }
 
@@ -141,6 +176,7 @@ impl Default for BufferedBody {
         Self {
             chunks: Chunks::Empty,
             index: 0,
+            offset: 0,
             length: Some(0),
         }
     }
@@ -156,7 +192,7 @@ macro_rules! from_chunk {
     };
 }
 
-from_chunk!(Shared, Vec<u8>, String, &'static [u8], &'static str);
+from_chunk!(SharedBytes, Vec<u8>, String, &'static [u8], &'static str);
 
 impl<const N: usize> From<&'static [u8; N]> for BufferedBody {
     fn from(chunk: &'static [u8; N]) -> Self {
@@ -172,9 +208,7 @@ impl ReadableBody for BufferedBody {
     }
 
     fn is_empty(&self) -> bool {
-        self.chunks.as_slice()[self.index.min(self.chunks.as_slice().len())..]
-            .iter()
-            .all(|chunk| chunk.is_empty())
+        self.exhausted()
     }
 
     fn length(&self) -> Option<u64> {
@@ -187,28 +221,30 @@ impl ReadableBody for BufferedBody {
 
     fn rewind(&mut self) -> bool {
         self.index = 0;
+        self.offset = 0;
         true
     }
 
     fn close(&mut self, _error: Option<Self::Error>) {
         self.index = self.chunks.as_slice().len();
+        self.offset = 0;
     }
 
     async fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), Cancelled> {
+    ) -> Result<Read, Cancelled> {
         cancellation.check()?;
-        self.fill(frame);
-        Ok(())
+        Ok(self.fill(buffer, limit))
     }
 
-    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Cancelled> {
-        if frame.is_full() {
-            return Ok(false);
-        }
-        self.fill(frame);
-        Ok(true)
+    fn try_read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        limit: usize,
+    ) -> Result<Option<Read>, Cancelled> {
+        Ok(Some(self.fill(buffer, limit)))
     }
 }

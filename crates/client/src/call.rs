@@ -27,11 +27,11 @@ struct Upload<'scope, B> {
 }
 
 impl<B: ReadableBody> Upload<'_, B> {
-    /// Write the rest of the body, reading it into the sink's frame while the
-    /// sink is idle and starting the write in the same step as the read's
-    /// result. Dropping this future loses nothing: a read's data stays in the
-    /// sink's frame until it is written, the sink retains a write in
-    /// progress, and a pending read consumes nothing.
+    /// Write the rest of the body, reading it into the sink's buffer while
+    /// the sink is idle and starting the write in the same step as the
+    /// read's result. Dropping this future loses nothing: a read's data and
+    /// any end it returned stay in the sink until they are written, the sink
+    /// retains a write in progress, and a pending read consumes nothing.
     async fn run(&mut self) -> Result<(), Error> {
         loop {
             poll_fn(|cx| self.sink.poll_writable(cx, &self.cancellation)).await?;
@@ -41,19 +41,29 @@ impl<B: ReadableBody> Upload<'_, B> {
             // A read waiting for the source stops when the exchange ends
             // early, such as when its response is dropped unfinished.
             let exchange = self.sink.exchange_cancellation().clone();
-            let frame = self.sink.frame();
-            if frame.is_empty()
-                && !frame.is_end()
-                && !self.source.try_read(frame).map_err(Error::body)?
+            // The sink is idle, so its last write sent all of its buffer, and
+            // was not the end, after which the sink is ended.
+            let (buffer, end) = self.sink.upload();
+            debug_assert!(buffer.is_empty() && end.is_none());
+            // Each read takes what the body gives: memory whole, without a
+            // copy, and a source a buffer's read size at a time.
+            let read = match self
+                .source
+                .try_read(buffer, usize::MAX)
+                .map_err(Error::body)?
             {
-                let read = async {
-                    self.source
-                        .read(frame, &self.cancellation)
-                        .await
-                        .map_err(Error::body)
-                };
-                checked(read, &exchange).await?;
-            }
+                Some(read) => read,
+                None => {
+                    let read = async {
+                        self.source
+                            .read(buffer, usize::MAX, &self.cancellation)
+                            .await
+                            .map_err(Error::body)
+                    };
+                    checked(read, &exchange).await?
+                }
+            };
+            *end = read.end;
             self.sink.start(&self.cancellation);
         }
     }

@@ -1,13 +1,13 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{Frame, ReadableBody};
+use super::{BodyBuffer, Read, ReadableBody};
 use base_scheduler::Cancellation;
 use std::{future::Future, pin::Pin};
 
 /// A read a [`DynReadableBody`] returns, boxed so that its type, which is the
 /// hidden body's, need not be named.
-pub type BoxedRead<'a, E> = Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'a>>;
+pub type BoxedRead<'a, E> = Pin<Box<dyn Future<Output = Result<Read, E>> + Send + 'a>>;
 
 /// A body whose type is hidden, such as a middleware's body of a type chosen
 /// at run time, boxed as a [`DynReadableBody`]. A `BoxedBody` is already
@@ -32,7 +32,7 @@ impl<'a, E> From<Box<dyn DynReadableBody<Error = E> + 'a>> for BoxedBody<'a, E> 
 /// The object-safe form of [`ReadableBody`], which every readable body
 /// implements, so that a body's type can be hidden behind `dyn`.
 ///
-/// A read's future has the hidden body's type, and borrows the caller's frame
+/// A read's future has the hidden body's type, and borrows the caller's buffer
 /// for that one read, so it is boxed: a read cannot be made afresh at each
 /// poll and dropped when pending, since the readiness wait it registered, and
 /// with it the task's wakeup, is dropped too. Each read is therefore one small
@@ -62,11 +62,16 @@ pub trait DynReadableBody: Send {
     /// [`ReadableBody::read`], boxed.
     fn dyn_read<'a>(
         &'a mut self,
-        frame: &'a mut Frame<'_>,
+        buffer: &'a mut BodyBuffer,
+        limit: usize,
         cancellation: &'a Cancellation,
     ) -> BoxedRead<'a, Self::Error>;
     /// As [`ReadableBody::try_read`].
-    fn dyn_try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Self::Error>;
+    fn dyn_try_read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        limit: usize,
+    ) -> Result<Option<Read>, Self::Error>;
 }
 
 impl<B: ReadableBody> DynReadableBody for B {
@@ -92,13 +97,18 @@ impl<B: ReadableBody> DynReadableBody for B {
     }
     fn dyn_read<'a>(
         &'a mut self,
-        frame: &'a mut Frame<'_>,
+        buffer: &'a mut BodyBuffer,
+        limit: usize,
         cancellation: &'a Cancellation,
     ) -> BoxedRead<'a, Self::Error> {
-        Box::pin(ReadableBody::read(self, frame, cancellation))
+        Box::pin(ReadableBody::read(self, buffer, limit, cancellation))
     }
-    fn dyn_try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Self::Error> {
-        ReadableBody::try_read(self, frame)
+    fn dyn_try_read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        limit: usize,
+    ) -> Result<Option<Read>, Self::Error> {
+        ReadableBody::try_read(self, buffer, limit)
     }
 }
 
@@ -125,17 +135,25 @@ impl<'b, E: std::error::Error + Send + Sync + 'static> ReadableBody
     fn close(&mut self, error: Option<E>) {
         self.dyn_close(error)
     }
-    /// What is in memory without a box, and otherwise one boxed read.
-    async fn read(&mut self, frame: &mut Frame<'_>, cancellation: &Cancellation) -> Result<(), E> {
+    /// What is ready without a box, and otherwise one boxed read, so that
+    /// erasing a body never changes its answer, at any limit.
+    async fn read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        limit: usize,
+        cancellation: &Cancellation,
+    ) -> Result<Read, E> {
         // A read already cancelled consumes nothing, and reports the body's
         // own error.
-        if !cancellation.is_cancelled() && self.dyn_try_read(frame)? {
-            return Ok(());
+        if !cancellation.is_cancelled()
+            && let Some(read) = self.dyn_try_read(buffer, limit)?
+        {
+            return Ok(read);
         }
-        self.dyn_read(frame, cancellation).await
+        self.dyn_read(buffer, limit, cancellation).await
     }
-    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, E> {
-        self.dyn_try_read(frame)
+    fn try_read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, E> {
+        self.dyn_try_read(buffer, limit)
     }
 }
 
@@ -160,10 +178,15 @@ impl<E: std::error::Error + Send + Sync + 'static> ReadableBody for BoxedBody<'_
     fn close(&mut self, error: Option<E>) {
         self.0.dyn_close(error)
     }
-    async fn read(&mut self, frame: &mut Frame<'_>, cancellation: &Cancellation) -> Result<(), E> {
-        ReadableBody::read(&mut *self.0, frame, cancellation).await
+    async fn read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        limit: usize,
+        cancellation: &Cancellation,
+    ) -> Result<Read, E> {
+        ReadableBody::read(&mut *self.0, buffer, limit, cancellation).await
     }
-    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, E> {
-        self.0.dyn_try_read(frame)
+    fn try_read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, E> {
+        self.0.dyn_try_read(buffer, limit)
     }
 }

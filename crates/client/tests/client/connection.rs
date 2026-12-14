@@ -5,7 +5,7 @@
 use super::{Stalled, accept, chain, drive_until, head, peer, remainder, run_endpoint};
 use base_http::{
     Method, Request,
-    body::{BufferedBody, EmptyBody, Frame, ReadableBody},
+    body::{BodyBuffer, BufferedBody, EmptyBody, Read, ReadableBody},
 };
 use base_http_client::{Client, Endpoint, Error, Options};
 use base_scheduler::{
@@ -720,12 +720,17 @@ struct Failing(bool);
 impl ReadableBody for Failing {
     type Error = io::Error;
     fn close(&mut self, _: Option<Self::Error>) {}
-    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
+    async fn read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, Self::Error> {
         if std::mem::replace(&mut self.0, true) {
             return Err(io::Error::other("upload failed"));
         }
-        frame.extend(b"hello");
-        Ok(())
+        buffer.extend(b"hello");
+        Ok(Read::more(5))
     }
 }
 
@@ -759,15 +764,20 @@ struct FailingAtOnce(bool);
 impl ReadableBody for FailingAtOnce {
     type Error = io::Error;
     fn close(&mut self, _: Option<Self::Error>) {}
-    async fn read(&mut self, _: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
+    async fn read(
+        &mut self,
+        _: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, Self::Error> {
         unreachable!("the upload tries each read first")
     }
-    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Self::Error> {
+    fn try_read(&mut self, buffer: &mut BodyBuffer, _: usize) -> Result<Option<Read>, Self::Error> {
         if std::mem::replace(&mut self.0, true) {
             return Err(io::Error::other("upload failed"));
         }
-        frame.extend(b"hello");
-        Ok(true)
+        buffer.extend(b"hello");
+        Ok(Some(Read::more(5)))
     }
 }
 
@@ -892,10 +902,14 @@ fn truncated_response_body_reports_an_error_to_its_reader() {
             )
             .await
             .unwrap();
-        let mut frame = Frame::new();
+        let mut buffer = BodyBuffer::new();
         let error = loop {
-            match response.body.read(&mut frame, &Cancellation::never()).await {
-                Ok(()) => assert!(!frame.is_end(), "a truncated body never ends"),
+            match response
+                .body
+                .read(&mut buffer, usize::MAX, &Cancellation::never())
+                .await
+            {
+                Ok(next) => assert!(!next.is_end(), "a truncated body never ends"),
                 Err(error) => break error,
             }
         };

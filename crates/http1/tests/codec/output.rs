@@ -4,7 +4,7 @@
 use crate::support::{exchange, failing_output, is_invalid, is_io, output, unflushable_output};
 use base_http::{
     Fields, InterimHandler, Protocol, Response, ResponseMetadata, Status, Version,
-    body::{BufferedBody, Frame, ReadableBody},
+    body::{BodyBuffer, BufferedBody, Read, ReadableBody},
 };
 use base_http1::Error;
 use base_scheduler::Cancellation;
@@ -53,19 +53,29 @@ impl ReadableBody for Script {
         self.length
     }
     fn close(&mut self, _: Option<io::Error>) {}
-    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), io::Error> {
+    async fn read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, io::Error> {
         if std::mem::take(&mut self.suspend) {
             yield_now().await;
         }
-        // Cancellation can arrive while the body is producing a frame.
+        // Cancellation can arrive while the body is producing data.
         if let Some(cancellation) = &self.cancel {
             cancellation.cancel();
         }
-        match self.steps.pop_front().unwrap_or(Ok(Step::End(None)))? {
-            Step::Data(data) => frame.give(data),
-            Step::End(trailers) => frame.end(trailers),
-        }
-        Ok(())
+        Ok(
+            match self.steps.pop_front().unwrap_or(Ok(Step::End(None)))? {
+                Step::Data(data) => {
+                    let size = data.len();
+                    buffer.give(data);
+                    Read::more(size)
+                }
+                Step::End(trailers) => Read::last(0, trailers),
+            },
+        )
     }
 }
 
@@ -347,9 +357,9 @@ fn output_failures_at_each_flush_point_are_reported() {
 
 #[test]
 fn cancellation_during_a_body_read_is_reported_as_cancellation() {
-    for frame in [data(b"late"), Err(io::Error::other("stopped"))] {
+    for step in [data(b"late"), Err(io::Error::other("stopped"))] {
         let cancellation = Cancellation::new();
-        let mut body = Script::new([frame]);
+        let mut body = Script::new([step]);
         body.cancel = Some(cancellation.clone());
         let mut response = Response::new(Status::OK, body);
         let (mut output, _) = output();
@@ -462,7 +472,7 @@ fn bodyless_responses_skip_the_trailer_rule() {
     }
 }
 
-// Tunnel output after a successful CONNECT is raw bytes, not an HTTP/1.0 body, so a trailer frame is refused rather than dropped.
+// Tunnel output after a successful CONNECT is raw bytes, not an HTTP/1.0 body, so trailers are refused rather than dropped.
 #[test]
 fn http_10_tunnels_refuse_trailers() {
     let mut response = Response::new(

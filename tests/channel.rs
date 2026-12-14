@@ -1,12 +1,14 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! The channel (`BodyReader`/`BodyWriter`) under the body-frame interface:
-//! given data moves without a copy, own-buffer data is copied in pieces that
-//! fit the byte limit, trailers travel with the end, and a cancelled write
-//! leaves unqueued data in its frame.
+//! The channel (`BodyReader`/`BodyWriter`): given data moves without a copy,
+//! a buffer's own data is queued in pieces that fit the byte limit, trailers
+//! travel with the end, and a cancelled write leaves unqueued data in its
+//! buffer.
 
-use base_http::body::{BodyError, BodyReader, Frame, ReadableBody, Shared, WritableBody};
+use base_http::body::{
+    BodyBuffer, BodyError, BodyReader, End, Read, ReadableBody, SharedBytes, WritableBody,
+};
 use base_http::{Fields, Method, Request, Response, Status};
 use base_http_fixtures::body::collect;
 use base_scheduler::Cancellation;
@@ -17,16 +19,24 @@ fn trailers(name: &str, value: &str) -> Fields {
     Fields::try_from_pairs([(name, value)]).expect("valid trailers")
 }
 
-// Read once into `frame`, returning the data it added.
-async fn read_once(body: &mut BodyReader, frame: &mut Frame<'_>, cancel: &Cancellation) -> Vec<u8> {
-    body.read(frame, cancel).await.expect("read the body");
+// Read once into `buffer`, returning the data it added and the read.
+async fn read_once(
+    body: &mut BodyReader,
+    buffer: &mut BodyBuffer,
+    cancel: &Cancellation,
+) -> (Vec<u8>, Read) {
+    let next = body
+        .read(buffer, usize::MAX, cancel)
+        .await
+        .expect("read the body");
     let mut data = Vec::new();
-    while !frame.is_empty() {
-        let chunk = frame.data();
+    while !buffer.is_empty() {
+        let chunk = buffer.data();
         data.extend_from_slice(chunk);
-        frame.advance(chunk.len());
+        let n = chunk.len();
+        buffer.advance(n);
     }
-    data
+    (data, next)
 }
 
 #[test]
@@ -36,60 +46,102 @@ fn given_data_moves_without_a_copy() {
         let (mut body, mut writer) = BodyReader::bounded(4096, 4);
         let data = vec![42u8; 128];
         let address = data.as_ptr();
-        writer.write(&mut Frame::from(data), &cancel).await.unwrap();
-        // Shared data moves by its handle, too.
+        writer
+            .write(&mut BodyBuffer::from(data), None, &cancel)
+            .await
+            .unwrap();
+        // Shared bytes move by their handle, too.
         static BYTES: [u8; 64] = [7; 64];
         writer
-            .write(&mut Frame::from(Shared::from(&BYTES)), &cancel)
+            .write(
+                &mut BodyBuffer::from(SharedBytes::from(&BYTES)),
+                None,
+                &cancel,
+            )
             .await
             .unwrap();
         writer.close_write(None);
 
-        // A frame with no threshold takes each queued piece as its given
-        // segment, so it holds the same bytes the producer built.
-        let mut frame = Frame::new().with_threshold(0);
-        body.read(&mut frame, &cancel).await.unwrap();
-        assert_eq!(frame.data().as_ptr(), address);
-        assert_eq!(frame.data(), &[42u8; 128][..]);
-        assert!(!frame.is_end());
-        frame.advance(128);
-        body.read(&mut frame, &cancel).await.unwrap();
-        assert_eq!(frame.data().as_ptr(), BYTES.as_ptr());
-        assert_eq!(frame.len(), 64);
-        assert!(frame.is_end());
+        // A read gives each queued piece to the buffer as a given segment,
+        // so it holds the same bytes the producer built.
+        let mut buffer = BodyBuffer::new();
+        let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
+        assert_eq!(buffer.data().as_ptr(), address);
+        assert_eq!(buffer.data(), &[42u8; 128][..]);
+        assert!(!next.is_end());
+        buffer.advance(128);
+        let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
+        assert_eq!(buffer.data().as_ptr(), BYTES.as_ptr());
+        assert_eq!(buffer.len(), 64);
+        assert!(next.is_end());
     });
 }
 
 #[test]
-fn a_default_frame_copies_small_given_data_and_takes_large_data_without_a_copy() {
+fn given_data_of_any_size_is_read_without_a_copy() {
     block_on(async {
         let cancel = Cancellation::never();
-        let (mut body, mut writer) = BodyReader::bounded(4 * Frame::READ_SIZE, 4);
+        let read_size = base_http::body::StreamBuffer::READ_SIZE;
+        let (mut body, mut writer) = BodyReader::bounded(4 * read_size, 4);
         let small = vec![1u8; 128];
         let small_address = small.as_ptr();
-        let large = vec![2u8; Frame::READ_SIZE];
+        let large = vec![2u8; read_size];
         let large_address = large.as_ptr();
         writer
-            .write(&mut Frame::from(small), &cancel)
+            .write(&mut BodyBuffer::from(small), None, &cancel)
             .await
             .unwrap();
         writer
-            .write(&mut Frame::from(large), &cancel)
+            .write(&mut BodyBuffer::from(large), None, &cancel)
             .await
             .unwrap();
         writer.close_write(None);
 
-        // Below the threshold, the frame copies the piece into its own buffer.
-        let mut frame = Frame::new();
-        body.read(&mut frame, &cancel).await.unwrap();
-        assert_ne!(frame.data().as_ptr(), small_address);
-        assert_eq!(frame.data(), &[1u8; 128][..]);
-        frame.advance(128);
-        // At the threshold, it takes the piece without a copy.
-        body.read(&mut frame, &cancel).await.unwrap();
-        assert_eq!(frame.data().as_ptr(), large_address);
-        assert_eq!(frame.len(), Frame::READ_SIZE);
-        assert!(frame.is_end());
+        // Each piece is given to the reader's buffer as it was queued.
+        let mut buffer = BodyBuffer::new();
+        let read = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
+        assert_eq!(read, Read::more(128));
+        assert_eq!(buffer.data().as_ptr(), small_address);
+        let read = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
+        assert_eq!(read, Read::last(read_size, None));
+        assert_eq!(buffer.len(), 128 + read_size);
+        buffer.advance(128);
+        assert_eq!(buffer.data().as_ptr(), large_address);
+    });
+}
+
+#[test]
+fn a_read_limit_splits_a_queued_piece_without_a_copy() {
+    block_on(async {
+        let cancel = Cancellation::never();
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        let data = b"hello world".to_vec();
+        let address = data.as_ptr();
+        writer
+            .write(&mut BodyBuffer::from(data), None, &cancel)
+            .await
+            .unwrap();
+        let mut buffer = BodyBuffer::new();
+        // A limit of 0 returns at once, with nothing.
+        assert_eq!(body.try_read(&mut buffer, 0).unwrap(), None);
+        assert_eq!(
+            body.read(&mut buffer, 0, &cancel).await.unwrap(),
+            Read::more(0)
+        );
+        let read = body.read(&mut buffer, 5, &cancel).await.unwrap();
+        assert_eq!(read, Read::more(5));
+        assert_eq!(
+            (buffer.data(), buffer.data().as_ptr()),
+            (&b"hello"[..], address)
+        );
+        buffer.clear();
+        writer.close_write(None);
+        // The rest stays queued, and is the last data.
+        let read = body.read(&mut buffer, 100, &cancel).await.unwrap();
+        assert_eq!(read, Read::last(6, None));
+        assert_eq!(buffer.data(), b" world");
+        // A finished body's end is known at a limit of 0.
+        assert_eq!(body.try_read(&mut buffer, 0).unwrap(), Some(Read::ended()));
     });
 }
 
@@ -97,29 +149,31 @@ fn a_default_frame_copies_small_given_data_and_takes_large_data_without_a_copy()
 fn own_buffer_data_is_copied_in_pieces_that_fit_the_byte_limit() {
     block_on(async {
         let cancel = Cancellation::never();
-        // A byte limit of 8 makes the writer split 20 bytes of its frame's own
-        // buffer into pieces of at most 8 bytes, waiting for the reader to
+        // A byte limit of 8 makes the writer split 20 bytes of its buffer's own
+        // storage into pieces of at most 8 bytes, waiting for the reader to
         // take each.
         let (mut body, mut writer) = BodyReader::bounded(8, 8);
         let expected: Vec<u8> = (0..20).collect();
         let write = async {
-            let mut frame = Frame::new();
-            frame.extend(&expected);
-            frame.end(None);
-            writer.write(&mut frame, &cancel).await.unwrap();
-            assert!(frame.is_empty());
+            let mut buffer = BodyBuffer::new();
+            buffer.extend(&expected);
+            writer
+                .write(&mut buffer, Some(End::default()), &cancel)
+                .await
+                .unwrap();
+            assert!(buffer.is_empty());
         };
         let read = async {
-            let mut frame = Frame::new();
+            let mut buffer = BodyBuffer::new();
             let mut sizes = Vec::new();
             let mut data = Vec::new();
             loop {
-                let piece = read_once(&mut body, &mut frame, &cancel).await;
+                let (piece, next) = read_once(&mut body, &mut buffer, &cancel).await;
                 if !piece.is_empty() {
                     sizes.push(piece.len());
                 }
                 data.extend(piece);
-                if frame.is_end() {
+                if next.is_end() {
                     return (sizes, data);
                 }
             }
@@ -142,23 +196,24 @@ fn given_data_that_fits_the_byte_limit_waits_for_room_and_moves_whole() {
         let producer = async {
             for piece in pieces {
                 writer
-                    .write(&mut Frame::from(piece), &cancel)
+                    .write(&mut BodyBuffer::from(piece), None, &cancel)
                     .await
                     .unwrap();
             }
             writer.close_write(None);
         };
         let consumer = async {
-            let mut frame = Frame::new().with_threshold(0);
+            let mut buffer = BodyBuffer::new();
             let mut received = Vec::new();
             loop {
-                body.read(&mut frame, &cancel).await.unwrap();
-                while !frame.is_empty() {
-                    let piece = frame.data();
+                let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
+                while !buffer.is_empty() {
+                    let piece = buffer.data();
                     received.push((piece.as_ptr() as usize, piece.len()));
-                    frame.advance(piece.len());
+                    let n = piece.len();
+                    buffer.advance(n);
                 }
-                if frame.is_end() {
+                if next.is_end() {
                     return received;
                 }
             }
@@ -182,25 +237,28 @@ fn a_given_piece_larger_than_the_byte_limit_is_shared_in_pieces_that_fit() {
         let data: Vec<u8> = (0..10).collect();
         let address = data.as_ptr();
         let producer = async {
-            let mut frame = Frame::from(data);
-            frame.end(None);
-            writer.write(&mut frame, &cancel).await.unwrap();
+            let mut buffer = BodyBuffer::from(data);
+            writer
+                .write(&mut buffer, Some(End::default()), &cancel)
+                .await
+                .unwrap();
         };
         let consumer = async {
             // Each piece is a view of the producer's bytes, never a copy.
-            let mut frame = Frame::new().with_threshold(0);
+            let mut buffer = BodyBuffer::new();
             let mut offsets = Vec::new();
             let mut received = Vec::new();
             loop {
-                body.read(&mut frame, &cancel).await.unwrap();
-                while !frame.is_empty() {
-                    let piece = frame.data();
+                let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
+                while !buffer.is_empty() {
+                    let piece = buffer.data();
                     assert!(piece.len() <= 4, "{}", piece.len());
                     offsets.push(piece.as_ptr() as usize - address as usize);
                     received.extend_from_slice(piece);
-                    frame.advance(piece.len());
+                    let n = piece.len();
+                    buffer.advance(n);
                 }
-                if frame.is_end() {
+                if next.is_end() {
                     return (offsets, received);
                 }
             }
@@ -217,10 +275,11 @@ fn trailers_larger_than_the_byte_limit_fail_with_chunk_too_large() {
         let cancel = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(4, 8);
         // Trailers count their names and values against the byte limit.
-        let mut frame = Frame::new();
-        frame.end(Some(trailers("x", "1234")));
+        let end = Some(End {
+            trailers: Some(trailers("x", "1234")),
+        });
         assert!(matches!(
-            writer.write(&mut frame, &cancel).await,
+            writer.write(&mut BodyBuffer::new(), end, &cancel).await,
             Err(BodyError::ChunkTooLarge {
                 length: 5,
                 limit: 4,
@@ -228,7 +287,7 @@ fn trailers_larger_than_the_byte_limit_fail_with_chunk_too_large() {
         ));
         // The channel stays usable: a smaller write succeeds.
         writer
-            .write(&mut Frame::from(vec![1u8; 2]), &cancel)
+            .write(&mut BodyBuffer::from(vec![1u8; 2]), None, &cancel)
             .await
             .unwrap();
         writer.close_write(None);
@@ -258,52 +317,77 @@ fn trailers_are_delivered_with_the_end() {
         let cancel = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(128, 4);
         writer.write_all(b"hello", &cancel).await.unwrap();
-        let mut frame = Frame::new();
-        frame.end(Some(trailers("x-check", "1")));
-        writer.write(&mut frame, &cancel).await.unwrap();
+        writer
+            .write(
+                &mut BodyBuffer::new(),
+                Some(End {
+                    trailers: Some(trailers("x-check", "1")),
+                }),
+                &cancel,
+            )
+            .await
+            .unwrap();
         // The writer finished before the read, so the last data, the end and
         // the trailers come in one read.
-        let mut frame = Frame::new();
-        assert_eq!(read_once(&mut body, &mut frame, &cancel).await, b"hello");
-        assert!(frame.is_end());
-        let trailers = frame.take_trailers().expect("trailers with the end");
+        let mut buffer = BodyBuffer::new();
+        let (data, next) = read_once(&mut body, &mut buffer, &cancel).await;
+        assert_eq!(data, b"hello");
+        let Some(End {
+            trailers: Some(trailers),
+        }) = next.end
+        else {
+            panic!("trailers with the end: {next:?}");
+        };
         assert_eq!(trailers.values("x-check").next(), Some(&b"1"[..]));
-        // Trailers come once; a later read marks the end without them.
-        frame.reset();
-        body.read(&mut frame, &cancel).await.unwrap();
-        assert!(frame.is_end() && frame.is_empty());
-        assert!(frame.take_trailers().is_none());
+        // Trailers come once; a later read reports the end without them.
+        let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
+        assert!(next == Read::ended() && buffer.is_empty());
     });
 }
 
 #[test]
-fn an_ended_frame_with_trailers_waits_for_room() {
+fn an_end_with_trailers_waits_for_room() {
     block_on(async {
         let never = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(4, 2);
         writer.write_all(&[1; 4], &never).await.unwrap();
         {
-            let mut frame = Frame::new();
-            frame.end(Some(trailers("x", "1")));
-            let mut pending = pin!(writer.write(&mut frame, &never));
+            let mut buffer = BodyBuffer::new();
+            let end = Some(End {
+                trailers: Some(trailers("x", "1")),
+            });
+            let mut pending = pin!(writer.write(&mut buffer, end, &never));
             assert!(poll_once(pending.as_mut()).await.is_none());
         }
-        let mut frame = Frame::new();
-        assert_eq!(read_once(&mut body, &mut frame, &never).await, [1; 4]);
+        let mut buffer = BodyBuffer::new();
+        let (data, next) = read_once(&mut body, &mut buffer, &never).await;
+        assert_eq!(data, [1; 4]);
         // The dropped write did not end the body.
-        assert!(!frame.is_end());
-        let mut ended = Frame::new();
-        ended.end(Some(trailers("x", "1")));
-        writer.write(&mut ended, &never).await.unwrap();
+        assert_eq!(next.end, None);
+        writer
+            .write(
+                &mut BodyBuffer::new(),
+                Some(End {
+                    trailers: Some(trailers("x", "1")),
+                }),
+                &never,
+            )
+            .await
+            .unwrap();
         let cancelled = Cancellation::new();
         cancelled.cancel();
         assert!(matches!(
-            body.read(&mut frame, &cancelled).await,
+            body.read(&mut buffer, usize::MAX, &cancelled).await,
             Err(BodyError::Cancelled)
         ));
-        body.read(&mut frame, &never).await.unwrap();
-        assert!(frame.is_empty() && frame.is_end());
-        let trailers = frame.take_trailers().expect("trailers with the end");
+        let next = body.read(&mut buffer, usize::MAX, &never).await.unwrap();
+        assert!(buffer.is_empty());
+        let Some(End {
+            trailers: Some(trailers),
+        }) = next.end
+        else {
+            panic!("trailers with the end: {next:?}");
+        };
         assert_eq!(trailers.values("x").next(), Some(&b"1"[..]));
     });
 }
@@ -312,12 +396,14 @@ fn an_ended_frame_with_trailers_waits_for_room() {
 fn the_end_is_marked_with_the_last_data_when_the_writer_has_finished() {
     block_on(async {
         let cancel = Cancellation::never();
-        // Data and the end written in one frame.
+        // Data and the end written in one write.
         let (mut body, mut writer) = BodyReader::bounded(128, 2);
-        let mut frame = Frame::from(vec![1u8, 2, 3]);
-        frame.end(None);
-        writer.write(&mut frame, &cancel).await.unwrap();
-        assert!(frame.is_empty());
+        let mut buffer = BodyBuffer::from(vec![1u8, 2, 3]);
+        writer
+            .write(&mut buffer, Some(End::default()), &cancel)
+            .await
+            .unwrap();
+        assert!(buffer.is_empty());
         // The body is finished, so further writes fail.
         assert!(matches!(
             writer.write_all(&[4], &cancel).await,
@@ -325,31 +411,31 @@ fn the_end_is_marked_with_the_last_data_when_the_writer_has_finished() {
         ));
         // Dropping the finished writer does not abandon the body.
         drop(writer);
-        let mut frame = Frame::new();
-        assert_eq!(read_once(&mut body, &mut frame, &cancel).await, [1, 2, 3]);
-        assert!(frame.is_end());
-        // A later read marks the end again and adds nothing.
-        let mut next = Frame::new();
-        body.read(&mut next, &cancel).await.unwrap();
-        assert!(next.is_empty() && next.is_end());
+        let mut buffer = BodyBuffer::new();
+        let (data, next) = read_once(&mut body, &mut buffer, &cancel).await;
+        assert_eq!((data, next), (vec![1, 2, 3], Read::last(3, None)));
+        // A later read reports the end again and adds nothing.
+        let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
+        assert!(buffer.is_empty() && next == Read::ended());
 
         // Data written before the writer finished is read without the end,
         // which a later read marks alone.
         let (mut body, mut writer) = BodyReader::bounded(128, 2);
         writer.write_all(&[5], &cancel).await.unwrap();
-        let mut frame = Frame::new();
-        assert_eq!(read_once(&mut body, &mut frame, &cancel).await, [5]);
-        assert!(!frame.is_end());
+        let mut buffer = BodyBuffer::new();
+        let (data, next) = read_once(&mut body, &mut buffer, &cancel).await;
+        assert_eq!((data, next), (vec![5], Read::more(1)));
         writer.close_write(None);
-        body.read(&mut frame, &cancel).await.unwrap();
-        assert!(frame.is_empty() && frame.is_end());
+        let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
+        assert!(buffer.is_empty() && next.is_end());
 
         // The end alone needs no data, nor room for any.
         let (mut body, mut writer) = BodyReader::bounded(1, 1);
         writer.write_all(&[6], &cancel).await.unwrap();
-        let mut frame = Frame::new();
-        frame.end(None);
-        writer.write(&mut frame, &cancel).await.unwrap();
+        writer
+            .write(&mut BodyBuffer::new(), Some(End::default()), &cancel)
+            .await
+            .unwrap();
         let collected = collect(&mut body, &cancel).await.unwrap();
         assert_eq!((collected.data, collected.reads), (vec![6], 1));
     });
@@ -370,7 +456,7 @@ fn close_preserves_queued_data_and_abort_discards_it() {
         writer.write_all(b"abc", &cancel).await.unwrap();
         writer.abort();
         assert!(matches!(
-            body.read(&mut Frame::new(), &cancel).await,
+            body.read(&mut BodyBuffer::new(), usize::MAX, &cancel).await,
             Err(BodyError::Abandoned)
         ));
 
@@ -379,7 +465,7 @@ fn close_preserves_queued_data_and_abort_discards_it() {
         writer.write_all(b"abc", &cancel).await.unwrap();
         drop(writer);
         assert!(matches!(
-            body.read(&mut Frame::new(), &cancel).await,
+            body.read(&mut BodyBuffer::new(), usize::MAX, &cancel).await,
             Err(BodyError::Abandoned)
         ));
 
@@ -394,16 +480,16 @@ fn close_preserves_queued_data_and_abort_discards_it() {
 }
 
 #[test]
-fn a_cancelled_write_leaves_unqueued_data_in_the_frame() {
+fn a_cancelled_write_leaves_unqueued_data_in_the_buffer() {
     block_on(async {
         let never = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(8, 1);
         // One piece fills the chunk limit, so the next write must wait.
         writer.write_all(b"abc", &never).await.unwrap();
         let cancel = Cancellation::new();
-        let mut frame = Frame::from(vec![0u8; 2]);
+        let mut buffer = BodyBuffer::from(vec![0u8; 2]);
         {
-            let mut pending = pin!(writer.write(&mut frame, &cancel));
+            let mut pending = pin!(writer.write(&mut buffer, None, &cancel));
             assert!(poll_once(pending.as_mut()).await.is_none());
             cancel.cancel();
             assert!(matches!(
@@ -411,33 +497,34 @@ fn a_cancelled_write_leaves_unqueued_data_in_the_frame() {
                 Some(Err(BodyError::Cancelled))
             ));
         }
-        // Nothing was queued, so the frame keeps both bytes.
-        assert_eq!(frame.len(), 2);
+        // Nothing was queued, so the buffer keeps both bytes.
+        assert_eq!(buffer.len(), 2);
 
         // Own-buffer data queues what fits before waiting, and keeps the rest.
         let (mut other, mut partial) = BodyReader::bounded(8, 4);
         let cancel = Cancellation::new();
-        let mut frame = Frame::new();
-        frame.extend(&[9; 20]);
+        let mut buffer = BodyBuffer::new();
+        buffer.extend(&[9; 20]);
         {
-            let mut pending = pin!(partial.write(&mut frame, &cancel));
+            let mut pending = pin!(partial.write(&mut buffer, None, &cancel));
             assert!(poll_once(pending.as_mut()).await.is_none());
             cancel.cancel();
             assert!(matches!(pending.await, Err(BodyError::Cancelled)));
         }
-        assert_eq!(frame.len(), 12);
-        let mut read = Frame::new();
-        assert_eq!(read_once(&mut other, &mut read, &never).await, [9; 8]);
+        assert_eq!(buffer.len(), 12);
+        let mut read = BodyBuffer::new();
+        let (data, _) = read_once(&mut other, &mut read, &never).await;
+        assert_eq!(data, [9; 8]);
 
         // The cancelled write closed nothing: the queued data remains, and the
-        // frame's data can still be written after it.
-        assert_eq!(
-            read_once(&mut body, &mut Frame::new(), &never).await,
-            b"abc"
-        );
-        let mut frame = Frame::from(vec![0u8; 2]);
-        frame.end(None);
-        writer.write(&mut frame, &never).await.unwrap();
+        // buffer's data can still be written after it.
+        let (data, _) = read_once(&mut body, &mut BodyBuffer::new(), &never).await;
+        assert_eq!(data, b"abc");
+        let mut buffer = BodyBuffer::from(vec![0u8; 2]);
+        writer
+            .write(&mut buffer, Some(End::default()), &never)
+            .await
+            .unwrap();
         let collected = collect(&mut body, &never).await.unwrap();
         assert_eq!(collected.data, [0, 0]);
     });
@@ -449,25 +536,30 @@ fn try_read_takes_queued_data_without_waiting() {
         let cancel = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(128, 4);
         // Nothing is queued, so there is nothing to take.
-        let mut frame = Frame::new();
-        assert!(!body.try_read(&mut frame).unwrap());
-        assert!(frame.is_empty() && !frame.is_end());
+        let mut buffer = BodyBuffer::new();
+        assert_eq!(body.try_read(&mut buffer, usize::MAX).unwrap(), None);
+        assert!(buffer.is_empty());
         writer.write_all(b"hello", &cancel).await.unwrap();
-        assert!(body.try_read(&mut frame).unwrap());
-        assert_eq!(frame.data(), b"hello");
-        assert!(!frame.is_end());
-        frame.advance(frame.len());
-        assert!(!body.try_read(&mut frame).unwrap());
-        // Once the writer has finished, a try marks the end.
+        assert_eq!(
+            body.try_read(&mut buffer, usize::MAX).unwrap(),
+            Some(Read::more(5))
+        );
+        assert_eq!(buffer.data(), b"hello");
+        buffer.advance(5);
+        assert_eq!(body.try_read(&mut buffer, usize::MAX).unwrap(), None);
+        // Once the writer has finished, a try reports the end.
         writer.close_write(None);
-        assert!(body.try_read(&mut frame).unwrap());
-        assert!(frame.is_empty() && frame.is_end());
+        assert_eq!(
+            body.try_read(&mut buffer, usize::MAX).unwrap(),
+            Some(Read::ended())
+        );
+        assert!(buffer.is_empty());
 
         // An aborted body's try reports the error.
         let (mut body, mut writer) = BodyReader::bounded(128, 4);
         writer.abort();
         assert!(matches!(
-            body.try_read(&mut Frame::new()),
+            body.try_read(&mut BodyBuffer::new(), usize::MAX),
             Err(BodyError::Abandoned)
         ));
     });
@@ -484,41 +576,55 @@ fn forwarding_through_the_writable_trait_moves_data_and_trailers_without_a_copy(
         let fields = Fields::try_from_pairs([("x-result", vec![b'a'; 512])]).unwrap();
         let field_pointer = fields.pairs()[0].value().as_ptr();
         producer
-            .write(&mut Frame::from(data), &cancel)
+            .write(&mut BodyBuffer::from(data), None, &cancel)
             .await
             .unwrap();
-        let mut frame = Frame::new();
-        frame.end(Some(fields));
-        producer.write(&mut frame, &cancel).await.unwrap();
+        producer
+            .write(
+                &mut BodyBuffer::new(),
+                Some(End {
+                    trailers: Some(fields),
+                }),
+                &cancel,
+            )
+            .await
+            .unwrap();
         drop(producer);
 
         // Exercise the generic writable trait, rather than relying on an
         // inherent method.
         async fn forward<W: WritableBody>(
             writer: &mut W,
-            frame: &mut Frame<'_>,
+            buffer: &mut BodyBuffer,
+            end: Option<End>,
             cancel: &Cancellation,
         ) -> Result<(), W::Error> {
-            writer.write(frame, cancel).await
+            writer.write(buffer, end, cancel).await
         }
-        let mut frame = Frame::new().with_threshold(0);
+        let mut buffer = BodyBuffer::new();
         loop {
-            input.read(&mut frame, &cancel).await.unwrap();
-            let end = frame.is_end();
-            forward(&mut writer, &mut frame, &cancel).await.unwrap();
-            // The write accepts all of the frame's data.
-            assert!(frame.is_empty());
+            let next = input.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
+            let end = next.is_end();
+            forward(&mut writer, &mut buffer, next.end, &cancel)
+                .await
+                .unwrap();
+            // The write accepts all of the buffer's data.
+            assert!(buffer.is_empty());
             if end {
                 break;
             }
         }
         drop(writer);
-        let mut frame = Frame::new().with_threshold(0);
-        output.read(&mut frame, &cancel).await.unwrap();
-        assert_eq!(frame.data().as_ptr(), data_pointer);
-        assert_eq!(frame.len(), 128);
-        assert!(frame.is_end());
-        let trailers = frame.take_trailers().expect("trailers with the end");
+        let mut buffer = BodyBuffer::new();
+        let next = output.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
+        assert_eq!(buffer.data().as_ptr(), data_pointer);
+        assert_eq!(buffer.len(), 128);
+        let Some(End {
+            trailers: Some(trailers),
+        }) = next.end
+        else {
+            panic!("trailers with the end: {next:?}");
+        };
         assert_eq!(trailers.pairs()[0].value().as_ptr(), field_pointer);
     });
 }
@@ -530,13 +636,28 @@ fn messages_deliver_trailers_without_mutating_the_initial_head() {
         let (body, mut writer) = BodyReader::bounded(128, 1);
         let mut request = Request::new(Method::POST, "/", body);
         request.fields.add("x-initial", "initial").unwrap();
-        let mut frame = Frame::new();
-        frame.end(Some(trailers("x-tail", "tail")));
-        writer.write(&mut frame, &cancel).await.unwrap();
-        let mut frame = Frame::new();
-        request.read(&mut frame, &cancel).await.unwrap();
-        assert!(frame.is_empty() && frame.is_end());
-        let fields = frame.take_trailers().expect("owned trailers");
+        writer
+            .write(
+                &mut BodyBuffer::new(),
+                Some(End {
+                    trailers: Some(trailers("x-tail", "tail")),
+                }),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let mut buffer = BodyBuffer::new();
+        let next = request
+            .read(&mut buffer, usize::MAX, &cancel)
+            .await
+            .unwrap();
+        assert!(buffer.is_empty());
+        let Some(End {
+            trailers: Some(fields),
+        }) = next.end
+        else {
+            panic!("owned trailers: {next:?}");
+        };
         assert!(!request.fields.contains("x-tail"));
         assert_eq!(request.fields.len(), 1);
         let mut headers = base_http::HttpHeaders::new(request.fields.clone());
@@ -544,9 +665,11 @@ fn messages_deliver_trailers_without_mutating_the_initial_head() {
         assert_eq!(headers.trailers()[0].value(), b"tail");
         assert_eq!(request.fields.len(), 1);
         let mut response = Response::new(Status::OK, request.body);
-        let mut frame = Frame::new();
-        response.read(&mut frame, &cancel).await.unwrap();
-        assert!(frame.is_empty() && frame.is_end());
-        assert!(frame.take_trailers().is_none());
+        let mut buffer = BodyBuffer::new();
+        let next = response
+            .read(&mut buffer, usize::MAX, &cancel)
+            .await
+            .unwrap();
+        assert!(buffer.is_empty() && next == Read::ended());
     });
 }

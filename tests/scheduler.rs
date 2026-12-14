@@ -3,7 +3,7 @@
 
 //! A borrowed bound reader exercises bodies against the released scheduler API.
 //! The caller owns reader retirement and exclusive file closure.
-use base_http::body::{Frame, ReadableBody};
+use base_http::body::{BodyBuffer, Read, ReadableBody};
 use base_scheduler::{
     Cancellation, FileClose, FileOpen, FileOptions, FileReader, FileReading, OperationError,
 };
@@ -29,29 +29,31 @@ impl<R: FileReader> ReadableBody for FileBody<'_, R> {
     }
     async fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<Read, Self::Error> {
         cancellation.check()?;
         if self.reading {
             return Err(io::Error::other("previous body read was abandoned").into());
         }
         if self.finished {
-            frame.end(None);
-            return Ok(());
+            return Ok(Read::ended());
+        }
+        if limit == 0 {
+            return Ok(Read::more(0));
         }
         self.reading = true;
-        let (result, mut buffer) = self.reader.read(vec![0; 3], cancellation).await;
+        let (result, mut data) = self.reader.read(vec![0; limit.min(3)], cancellation).await;
         self.reading = false;
         let count = result?;
         if count == 0 {
             self.finished = true;
-            frame.end(None);
-        } else {
-            buffer.truncate(count);
-            frame.extend(&buffer);
+            return Ok(Read::ended());
         }
-        Ok(())
+        data.truncate(count);
+        buffer.extend(&data);
+        Ok(Read::more(count))
     }
 }
 
@@ -59,15 +61,15 @@ async fn next_chunk<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
 ) -> Result<(Vec<u8>, bool), B::Error> {
-    let mut frame = Frame::new();
-    body.read(&mut frame, cancellation).await?;
+    let mut buffer = BodyBuffer::new();
+    let next = body.read(&mut buffer, usize::MAX, cancellation).await?;
     let mut data = Vec::new();
-    while !frame.is_empty() {
-        let chunk = frame.data();
+    while !buffer.is_empty() {
+        let chunk = buffer.data();
         data.extend_from_slice(chunk);
-        frame.advance(chunk.len());
+        buffer.advance(chunk.len());
     }
-    Ok((data, frame.is_end()))
+    Ok((data, next.is_end()))
 }
 
 #[test]
