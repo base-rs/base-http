@@ -93,6 +93,7 @@ where
     let kind = match stopped {
         Err(Stop::Body(error)) => ReadErrorKind::Body(error),
         Err(Stop::Store(error)) => ReadErrorKind::Store(error),
+        Err(Stop::Stalled) => ReadErrorKind::BodyStalled,
         Ok(()) | Err(Stop::Content) => ReadErrorKind::Rejected(rejected.reason),
     };
     Err(ReadError { kind, cleanup })
@@ -142,6 +143,8 @@ enum Stop<B, S> {
     Content,
     Body(B),
     Store(S),
+    /// A read added nothing and did not end.
+    Stalled,
 }
 
 /// A parser's fatal error, which `finish` reports with the handles to remove.
@@ -181,6 +184,7 @@ impl<T, S: UploadStore> Reader<'_, T, S> {
     ) -> Result<(), Stop<B::Error, S::Error>> {
         let mut buffer = BodyBuffer::new();
         loop {
+            let before = buffer.len();
             let next = match body.try_read(&mut buffer, usize::MAX).map_err(Stop::Body)? {
                 Some(next) => next,
                 None => body
@@ -188,6 +192,12 @@ impl<T, S: UploadStore> Reader<'_, T, S> {
                     .await
                     .map_err(Stop::Body)?,
             };
+            // Without a limit, a read adds data or ends; one that does
+            // neither would make this loop spin. What it added is measured
+            // rather than taken from its report.
+            if buffer.len() == before && !next.is_end() {
+                return Err(Stop::Stalled);
+            }
             let consumed = self
                 .parse(contiguous(&mut buffer), false, cancellation)
                 .await?;

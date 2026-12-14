@@ -192,6 +192,29 @@ fn reports_a_body_failing_without_waiting() {
 }
 
 #[test]
+fn reports_a_body_read_that_adds_nothing_without_ending() {
+    let mut store = MemoryStore::default();
+    let content_type = "application/x-www-form-urlencoded";
+    let steps = [
+        Step::Data(b"q=a".to_vec()),
+        Step::Data(Vec::new()),
+        Step::Last(b"b".to_vec()),
+    ];
+    let (result, body) = read::<Search>(content_type, TestBody::new(steps), &mut store);
+    let error = error(result);
+    assert!(matches!(error.kind, ReadErrorKind::BodyStalled));
+    assert_eq!(error.status(), Status::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        error.to_string(),
+        "a read of the request body added nothing and did not end"
+    );
+    assert!(error.source().is_none());
+    // Reading stopped at the read that added nothing, and closed the body.
+    assert_eq!(body.reads, 2);
+    assert!(body.closed);
+}
+
+#[test]
 fn reads_url_encoded_content_one_byte_at_a_time() {
     let body = b"q=caf%C3%A9&page=2";
     let positions: Vec<usize> = (1..body.len()).collect();
