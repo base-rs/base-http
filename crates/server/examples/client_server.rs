@@ -5,7 +5,7 @@
 //! Starts one local HTTP/1 connection, echoes a POST body, then joins cleanup.
 use base_http::{
     InterimResponses, Method, Request, Response, ResponseMetadata, Status,
-    body::{BodyBuffer, BufferedBody, End, ReadableBody},
+    body::{BodyBuffer, BufferedBody, ReadableBody},
 };
 use base_http_server::{Handler, ServerContext};
 use base_http1::{RequestWriter, ResponseReader};
@@ -99,12 +99,13 @@ async fn client(
                         bytes.extend_from_slice(data);
                         buffer.advance(data.len());
                     }
-                    if let Some(trailers) = next.end.map(End::into_trailers) {
-                        if let Some(fields) = trailers {
-                            headers.append_trailers(fields)?;
-                        }
-                        break;
+                    let Some(end) = next.end else {
+                        continue;
+                    };
+                    if let Some(fields) = end.into_trailers() {
+                        headers.append_trailers(fields)?;
                     }
+                    break;
                 }
                 Ok::<_, base_http1::Error>(bytes)
             };

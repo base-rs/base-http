@@ -222,7 +222,10 @@ pub trait ReadableBody: Send {
     /// futures; see [polling reads alongside other I/O](self#polling-reads-alongside-other-io).
     ///
     /// The buffer is the caller's: it clears it before reading another body
-    /// into it.
+    /// into it. It may already hold data that is not this body's, such as a
+    /// response head that a writer reads a short body after, so a read only
+    /// appends to it, with `give`, `extend` or `spare_up_to` and `filled`,
+    /// and never consumes, changes or clears what it holds.
     fn read(
         &mut self,
         buffer: &mut BodyBuffer,

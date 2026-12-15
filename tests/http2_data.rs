@@ -7,7 +7,10 @@
 //! 9-byte frame header written into a `StreamBuffer` and each payload kept in
 //! a `SharedBytesList` without a copy, the last DATA frame carrying
 //! END_STREAM from the read's `End` when there are no trailers, and every
-//! frame sent in one vectored write.
+//! frame sent in one vectored write. Payloads move without a copy from 1 KiB
+//! up: the body buffer copies given pieces of at most 1 KiB into its own
+//! storage, and `take_front` copies pieces under 512 bytes again, which a
+//! real writer would gather into its frames rather than keep.
 
 use base_http::{
     Fields,
@@ -59,8 +62,12 @@ impl DataWriter {
 
     // Read what the body has ready, at most `window` bytes, and frame it,
     // taking the bytes sent from `window`. Returns the frames for one write,
-    // or `None` when there is nothing to send.
-    fn produce<B: ReadableBody>(&mut self, body: &mut B, window: &mut usize) -> Option<Frames> {
+    // or `None` when there is nothing to send; a body's failure is returned.
+    fn produce<B: ReadableBody>(
+        &mut self,
+        body: &mut B,
+        window: &mut usize,
+    ) -> Result<Option<Frames>, B::Error> {
         let mut frames = Frames {
             headers: StreamBuffer::with_read_size(HEADER * 8),
             payloads: Vec::new(),
@@ -68,7 +75,7 @@ impl DataWriter {
         let mut sent_end = false;
         while !self.ended && self.pending.len() < *window {
             let limit = *window - self.pending.len();
-            let Some(read) = body.try_read(&mut self.buffer, limit).ok().flatten() else {
+            let Some(read) = body.try_read(&mut self.buffer, limit)? else {
                 break;
             };
             assert!(read.size <= limit);
@@ -107,7 +114,7 @@ impl DataWriter {
             sent_end = true;
         }
         self.finished |= sent_end;
-        (!frames.payloads.is_empty()).then_some(frames)
+        Ok((!frames.payloads.is_empty()).then_some(frames))
     }
 
     fn header(&self, frames: &mut Frames, length: usize, end: bool) {
@@ -166,7 +173,10 @@ fn send<B: ReadableBody>(
     for _ in 0..10_000 {
         window += grant;
         let before = window;
-        let Some(frames) = writer.produce(&mut body, &mut window) else {
+        let Some(frames) = writer
+            .produce(&mut body, &mut window)
+            .expect("the body reads")
+        else {
             if writer.finished || writer.trailers.is_some() && writer.pending.is_empty() {
                 break;
             }
@@ -229,7 +239,7 @@ fn payloads_are_sent_from_where_the_body_holds_them() {
     let mut body = BufferedBody::from(data.clone());
     let mut writer = DataWriter::new(1, 16_384);
     let mut window = 65_535;
-    let frames = writer.produce(&mut body, &mut window).unwrap();
+    let frames = writer.produce(&mut body, &mut window).unwrap().unwrap();
     // Three DATA frames, views of the body's own bytes, the last ending the
     // stream.
     assert_eq!(frames.payloads.len(), 3);
@@ -260,11 +270,11 @@ fn an_end_alone_or_with_trailers_frames_as_http2_does() {
     let mut writer = DataWriter::new(5, 16_384);
     let mut body = body;
     let mut window = 4;
-    let first = writer.produce(&mut body, &mut window).unwrap();
+    let first = writer.produce(&mut body, &mut window).unwrap().unwrap();
     assert_eq!(first.headers.data()[4], 0);
     assert_eq!(first.payloads[0].len(), 4);
     window = 100;
-    let rest = writer.produce(&mut body, &mut window).unwrap();
+    let rest = writer.produce(&mut body, &mut window).unwrap().unwrap();
     assert_eq!(rest.payloads[0].len(), 6);
     assert_eq!(rest.headers.data()[4], 0);
     assert_eq!(writer.trailers, Some(trailers));

@@ -7,7 +7,9 @@
 //! text checked in place as they arrive, room for a frame is reserved in
 //! bounded steps, and a whole frame leaves the buffer with `take_front`,
 //! shared when large. It frames single frames only, which is all the
-//! interface question needs; assembling messages stays the decoder's.
+//! interface question needs; assembling messages stays the decoder's. It
+//! neither checks text across continuation frames nor checks masking against
+//! the role, so it matches the decoder in framing and in header errors only.
 
 use super::{
     ProtocolError,
@@ -316,6 +318,8 @@ mod tests {
     }
 
     #[test]
+    // Framing and header errors only: text across frames and masking against
+    // the role are not checked here.
     fn unmasked_frames_and_header_errors_are_framed_as_the_decoder_does() {
         // A server's frame is not masked.
         let mut encoder = Encoder::new(Role::Server);

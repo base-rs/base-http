@@ -635,6 +635,9 @@ impl<W: WritableStream> ResponseWriter<W> {
             }
         };
         let chunked = matches!(encoding.framing, Framing::Chunked(_));
+        // Whether the next read tries the body without waiting first; not
+        // when the direct read below just found nothing ready.
+        let mut try_first = true;
         // A body whose length is short enough that the buffer copies all it
         // is given, and that is ready, is read straight after the head: it is
         // copied once, and the message goes out in one contiguous write.
@@ -660,7 +663,7 @@ impl<W: WritableStream> ResponseWriter<W> {
                 None if added != Some(0) => {
                     return Err(Error::Invalid("body read reported other than it added"));
                 }
-                None => {}
+                None => try_first = false,
             }
         }
         loop {
@@ -668,7 +671,13 @@ impl<W: WritableStream> ResponseWriter<W> {
             // rather than taken from what it reports.
             let mut before = self.body.len();
             // What the body has ready is taken without a read's future.
-            let read = match body.try_read(&mut self.body, usize::MAX).map_err(failed)? {
+            let tried = if try_first {
+                body.try_read(&mut self.body, usize::MAX).map_err(failed)?
+            } else {
+                None
+            };
+            try_first = true;
+            let read = match tried {
                 Some(read) => read,
                 // Data added by a read reporting nothing ready would be sent
                 // uncounted.
