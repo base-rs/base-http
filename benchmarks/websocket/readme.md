@@ -22,6 +22,53 @@ taskset -c 3 target/release/codec 1 "decode-message 64 masked"
 
 Decoding frees each chunk as the next is pushed, inside the timed region. On glibc, the benchmark stops the allocator returning freed memory to the system, which otherwise made a case run alone far slower than the same case within a full run, 38 times for unmasked 64 KiB frames on a development machine, so that both measure decoding.
 
+## Session
+
+`session` measures a WebSocket session's reading, as the decoder's [fourth step](../../design/body-frames.md#the-websocket-decoder) changes it: a server answers an upgrade request on an HTTP/1 connection with 101 and reads the client's masked frames, 32 MiB of them per round, from the connection's raw input body into the decoder, as [`src/via.rs`](src/via.rs) does. On this branch the body reads into the decoder's own input, swapped in as the body buffer's storage for each read, and a message kept is taken with `take_payload`; [`main.patch`](main.patch) adds the same benchmark to `main`, whose `via.rs` copies each read's data into a vector pushed to the decoder and copies a kept message into a vector.
+
+- **binary**: binary messages of one frame, read borrowed; **binary-kept**: each kept beyond the next read, then dropped.
+- **text** and **text-unchecked**: JSON-like ASCII text, checked by the decoder and not; **text-mixed** and **text-mixed-unchecked**: text of which about half the characters take two or three bytes. `main` always checks text, so it has no unchecked cases.
+- **fragmented**: binary messages in four frames each.
+
+Input comes at most 256 KiB per transport read, and the body is read 16 KiB at a time, or more where the decoder offers a large frame room. Each case runs in a process of its own and prints nanoseconds and allocations per message. Setting glibc's trim threshold, as both benchmarks do, also stops it raising its mmap threshold as large blocks are freed, so `session` sets that to 64 MiB too: without it, every block of 128 KiB or more is mapped afresh and faulted in, which made 1 MiB messages on this branch, whose input returns to its read size after each one, 2.7 times as slow as `main`'s, which keeps its assembly buffer.
+
+```sh
+cargo build --release --locked
+taskset -c 3 target/release/session 1
+taskset -c 3 target/release/session 1 text/1024
+```
+
+Copies of each received byte, beyond the transport's into the connection:
+
+| Path | `main` | `websocket-decoder` |
+| --- | --- | --- |
+| Read into the decoder | 2: the read into the body buffer, then into a pushed vector | 1: the read into the decoder's input |
+| A message spanning reads, assembled | +1: into the assembly buffer | 0: it arrives contiguous, the input growing for it |
+| A fragmented message | +1: into the assembly buffer | +1 for each fragment after the first, moved back over the headers before it, and 0 for one within 64 bytes of the front |
+| A message kept | +1: into a vector | 0 when at least 512 bytes and half the input's storage, shared; +1 otherwise, into a block of its own |
+
+## Results: the decoder's fourth step, hana, 2026-12-15
+
+`main` at `6745e2e0` with `main.patch`, against `websocket-decoder`, built with Rust 1.99.1 on hana's Intel Xeon E3-1240 v6, pinned to CPU 3, holding the host's benchmark lock with Falcon stopped; five runs alternating between the builds, each case of `session` in a process of its own, 1 second per case; medians, with the range in brackets, and the change marked overlapping where some run of one build does not beat every run of the other. The JSON lines, `perf stat` counts for every session case and the script are in [`results/session-20261215`](results/session-20261215).
+
+Reading a session's messages, per message:
+
+
+
+- **Messages of 16 KiB and 64 KiB** cost 16–42% less, apart, 1 KiB messages 15–29% less, apart, but kept ones, 2.4% less, overlapping, and 1 MiB binary messages 10–15% less, apart, mixed text 21% less, and fragmented messages and ASCII text about the same, overlapping: each byte is copied once rather than two or three times, which `perf stat` corroborates, with 8–19% fewer instructions and 20–42% fewer cycles from 16 KiB, and allocations falling from one per 16 KiB read to none.
+- **Text** costs 6–29% less at every size, since the copies saved come before the same check of each byte; at 1 MiB the change overlaps.
+- **Small binary messages** cost about the same: 5.1% more at 16 bytes, apart, from 9% more instructions, and 2.3% less at 125 bytes, overlapping.
+- **Small messages kept** cost 36% more at 16 bytes and 17% more at 125 bytes, apart: `take_payload` copies them into a `SharedBytes` block, whose `take_front` call and atomic reference count cost more than `main`'s `to_vec`. An application keeping small messages as vectors can copy the borrowed message, as on `main`.
+- **Small fragmented messages** cost 12.7% more at 16 bytes and 4.2% more at 125 bytes, apart, from the bookkeeping of assembling in place; from 1 KiB they cost 1–25% less.
+
+Checking text, on this branch, against the same text unchecked:
+
+
+
+Checking is 22–32% of the time to read an ASCII message and 77–91% for mixed text from 125 bytes, for which std's `str::from_utf8` runs at about 1.2 GB/s. Unchecked text costs what binary does. Checking it a second time, to make a `&str` in safe code, cost 26–37% more for ASCII messages and 38–74% for mixed text in a local measurement, medians of three, which is why the decoder makes it without checking again, as [proposed](../../design/body-frames.md#proposed-one-unsafe-function-for-text-checked-once).
+
+The `codec` benchmark pushes 64 KiB chunks, which `main`'s decoder took without a copy and this branch's copies into its input. Frames of up to 4 KiB cost 0.3–8.6 ns more each, 1–33%, apart for most, mostly that copy; pieces of unmasked frames, which `main` borrowed from the pushed chunk without reading them, now cost the copy, 3.7 µs rather than 0.13 µs for 64 KiB; and 1 MiB masked messages cost 3.0% less, overlapping. Comparing with tungstenite and fastwebsockets, Base, which copies each chunk once on both builds, costs 3.6–13.3% less, apart at 2 and 64 bytes and 1 MiB. In a session the copy `push` now makes replaces the one `main`'s session made into the pushed vector, so the session cases above are the comparison.
+
 ## Results: hana, 2026-12-08
 
 On hana's Intel Xeon E3-1240 v6, pinned to CPU 3, holding the host's benchmark lock, three full runs; medians, with the range in brackets. The JSON lines are in [`results/codec-20261208`](results/codec-20261208), with two cases run alone, which match the full runs within 2%.
