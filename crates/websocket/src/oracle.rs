@@ -280,6 +280,7 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                                 assert_eq!(kept, bytes);
                             }
                             assert!(decoder.event().is_none());
+                            assert!(decoder.take_payload().is_none());
                         }
                         match data {
                             Some((message_end, kind)) => {
@@ -614,8 +615,7 @@ mod tests {
                 },
             ] {
                 compare(bytes, &[bytes], role, reading, limit, uses);
-                // Under Miri, a sample of the splits.
-                for split in (0..=bytes.len()).step_by(if cfg!(miri) { 7 } else { 1 }) {
+                for split in (0..=bytes.len()).step_by(SPLITS) {
                     let (head, tail) = bytes.split_at(split);
                     compare(bytes, &[head, tail], role, reading, limit, uses);
                 }
@@ -633,6 +633,12 @@ mod tests {
     }
 
     const LIMIT: usize = DEFAULT_MESSAGE_SIZE_LIMIT;
+
+    // Every split, or, under Miri, a sample of them.
+    #[cfg(not(miri))]
+    const SPLITS: usize = 1;
+    #[cfg(miri)]
+    const SPLITS: usize = 7;
 
     #[test]
     fn the_decoders_agree_on_valid_conversations() {
