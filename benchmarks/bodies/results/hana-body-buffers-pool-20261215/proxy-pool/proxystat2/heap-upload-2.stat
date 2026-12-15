@@ -1,0 +1,9 @@
+# started on Tue Dec 15 11:32:45 2026
+
+2067335297,,cycles:u,2497355092,56.00,,
+155949551,,L1-dcache-load-misses:u,2500833013,57.00,,
+973063343,,L1-dcache-load-misses:k,2500154189,57.00,,
+1187441,,LLC-load-misses,2515512455,57.00,,
+6212124,,dTLB-load-misses,2510085900,57.00,,
+671951,,dTLB-store-misses,2511795799,57.00,,
+192865926,,ld_blocks_partial.address_alias,2503246504,57.00,,

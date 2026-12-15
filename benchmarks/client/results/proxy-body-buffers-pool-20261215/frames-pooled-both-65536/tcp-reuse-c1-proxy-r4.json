@@ -1,0 +1,75 @@
+{
+  "client_cpu_seconds": 2.05821,
+  "client_cpu_us_per_request": 55.83554880364603,
+  "client_involuntary_switches_per_request": 0.00010851283164234171,
+  "client_system_us_per_request": 31.56521621181705,
+  "client_user_us_per_request": 24.270332591828986,
+  "client_voluntary_switches_per_request": 2.6675438120557757,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000060339,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 1440.767,
+    "mean": 135.5416417991426,
+    "p50": 127.167,
+    "p90": 159.743,
+    "p99": 189.183
+  },
+  "requests": 36862,
+  "requests_per_second": 7372.311032424923,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 6808,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:41831",
+    "--identity",
+    "/tmp/base-http-client-identity-g0__odvs",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--payload",
+    "65536",
+    "--upload",
+    "65536"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-g0__odvs",
+    "--payload",
+    "65536",
+    "--upload",
+    "65536"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 43670,
+    "system_seconds": 2.33572,
+    "user_seconds": 1.128447
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:39807",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 79.3260132814289,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 43670
+  },
+  "server_cpu_seconds_including_warmup": 3.257294999999999
+}

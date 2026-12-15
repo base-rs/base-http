@@ -36,6 +36,8 @@ pub enum ReadErrorKind<B, S> {
     Body(B),
     /// Storing an upload failed, including when a store operation was cancelled. 500 Internal Server Error.
     Store(S),
+    /// A read of the request's body added nothing and did not end, which breaks the body's contract: reading stopped rather than spin. The body's implementation is at fault, not the client. 500 Internal Server Error.
+    BodyStalled,
 }
 
 impl<B, S> ReadError<B, S> {
@@ -55,7 +57,7 @@ impl<B, S> ReadError<B, S> {
                 Status::new(error.status()).unwrap_or(Status::BAD_REQUEST)
             }
             ReadErrorKind::Rejected(Rejection::Violations(_)) => Status::UNPROCESSABLE_CONTENT,
-            ReadErrorKind::Store(_) => Status::INTERNAL_SERVER_ERROR,
+            ReadErrorKind::Store(_) | ReadErrorKind::BodyStalled => Status::INTERNAL_SERVER_ERROR,
         }
     }
 }
@@ -73,6 +75,9 @@ impl<B, S> fmt::Display for ReadError<B, S> {
             ReadErrorKind::Rejected(rejection) => rejection.fmt(formatter),
             ReadErrorKind::Body(_) => formatter.write_str("failed to read the request body"),
             ReadErrorKind::Store(_) => formatter.write_str("failed to store an upload"),
+            ReadErrorKind::BodyStalled => {
+                formatter.write_str("a read of the request body added nothing and did not end")
+            }
         };
         described.and_then(|()| match self.cleanup.len() {
             0 => Ok(()),

@@ -7,7 +7,7 @@
 use base_http::{
     ClientContext, Fields, Handler, HandlerContext, InterimRelay, Method, Peer, Request,
     RequestOptions, Response, ResponseMetadata, ServerContext, Status,
-    body::{BufferedBody, Frame, ReadableBody},
+    body::{BodyBuffer, BufferedBody, Read, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use futures_lite::future::{block_on, zip};
@@ -66,16 +66,17 @@ impl<A: ReadableBody> ReadableBody for Either<A> {
     type Error = io::Error;
     async fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), io::Error> {
+    ) -> Result<Read, io::Error> {
         match self {
             Self::Delegated(body) => body
-                .read(frame, cancellation)
+                .read(buffer, limit, cancellation)
                 .await
                 .map_err(io::Error::other),
             Self::Answered(body) => body
-                .read(frame, cancellation)
+                .read(buffer, limit, cancellation)
                 .await
                 .map_err(io::Error::other),
         }
@@ -111,13 +112,15 @@ impl<'h, C: HandlerContext, H: Handler<'h, C>> Handler<'h, C> for Answering<H> {
 
 fn read_all<B: ReadableBody>(body: &mut B) -> Vec<u8> {
     let mut data = Vec::new();
-    let mut frame = Frame::new();
-    while !frame.is_end() {
-        block_on(body.read(&mut frame, &Cancellation::never())).unwrap();
-        while !frame.is_empty() {
-            let chunk = frame.data();
+    let mut buffer = BodyBuffer::new();
+    let mut next = Read::default();
+    while !next.is_end() {
+        next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
+        while !buffer.is_empty() {
+            let chunk = buffer.data();
             data.extend_from_slice(chunk);
-            frame.advance(chunk.len());
+            let n = chunk.len();
+            buffer.advance(n);
         }
     }
     data

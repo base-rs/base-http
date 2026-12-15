@@ -1,0 +1,78 @@
+{
+  "client_cpu_seconds": 2.107245,
+  "client_cpu_us_per_request": 343.98383937316356,
+  "client_involuntary_switches_per_request": 0.0017956252040483187,
+  "client_system_us_per_request": 229.2432255958211,
+  "client_user_us_per_request": 114.74061377734247,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000744626,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 4804.607,
+    "mean": 816.0701221025134,
+    "p50": 791.551,
+    "p90": 912.895,
+    "p99": 1283.071
+  },
+  "requests": 6126,
+  "requests_per_second": 1225.0175640142756,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 947,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target-fp/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:53557",
+    "--identity",
+    "/tmp/base-http-client-identity-p2p7h01_",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target-fp/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-p2p7h01_",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7073,
+    "system_seconds": 2.539403,
+    "user_seconds": 0.710767
+  },
+  "proxy_command": [
+    "perf",
+    "stat",
+    "-x,",
+    "-e",
+    "cycles:u,cycles:k,instructions:u,instructions:k,page-faults,context-switches",
+    "-o",
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/proxystat/pooled-upload-1.stat",
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target-fp/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:42399",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 459.5178849144635,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7073
+  },
+  "server_cpu_seconds_including_warmup": 5.942176999999999
+}

@@ -537,7 +537,11 @@ impl<'scope, R: ReadableStream + 'scope, W: WritableStream + 'scope>
                     .value
                     .as_mut()
                     .unwrap()
-                    .write(&mut ended(), &cancellation)
+                    .write(
+                        &mut base_http::body::BodyBuffer::new(),
+                        Some(base_http::body::End::default()),
+                        &cancellation,
+                    )
                     .await;
                 match result {
                     Ok(()) => owner.complete(),
@@ -631,13 +635,6 @@ where
     owner.connection.stopped(stop).await;
     state.registration.retire();
     state.close(closing).await
-}
-
-/// An empty frame marked ended, which finishes a request's output.
-fn ended() -> base_http::body::Frame<'static> {
-    let mut frame = base_http::body::Frame::new();
-    frame.end(None);
-    frame
 }
 
 #[cfg(test)]

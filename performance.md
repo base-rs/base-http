@@ -14,7 +14,7 @@ The established client path has these layers:
 
 | Layer | Responsibility | Performance boundary |
 | --- | --- | --- |
-| `base-http` | Message metadata, ordered fields and body frames | Semantic construction and mapping perform no I/O. Header interpretation is explicit application work. |
+| `base-http` | Message metadata, ordered fields and body interfaces | Semantic construction and mapping perform no I/O. Header interpretation is explicit application work. |
 | `base-http-client` | Remote endpoint, admission, exchange ownership and supervision | Direct HTTP/1 operations run in the application future. |
 | `base-pool` | Connection construction, reservations, active uses and retirement | HTTP/1 uses multiplex admission with capacity one; admission is separate from protocol progress. |
 | `base-http1` | Retained request/response codecs, framing and validation | Typed transport operations; codec buffers survive connection reuse. |
@@ -25,7 +25,7 @@ For imperative `Client::open_request`, acquisition is followed by direct connect
 
 The explicit client driver handles establishment, uploads that outlive their `call`, deferred closure and retirement, plus supervised connection/TLS work. Ordinary established direct requests require no per-request supervisor acknowledgment. Direct TLS reads/writes also make progress in application futures. Connection supervision is currently scoped under one client driver; this prototype does not establish independently scheduled multiworker connection drivers.
 
-The latest pooled benchmark measures the imperative **`base-open` path**. The pull-body **`base-call` path** used a separate queued implementation until 2026-11-21 and is not included in the latest comparison; it now runs on the same direct path, writing its body from the calling future. Erasure occurs at the client adapter boundary; transport operations remain statically dispatched. There is no body-data queue or new boxed future per frame on the direct path.
+The latest pooled benchmark measures the imperative **`base-open` path**. The pull-body **`base-call` path** used a separate queued implementation until 2026-11-21 and is not included in the latest comparison; it now runs on the same direct path, writing its body from the calling future. Erasure occurs at the client adapter boundary; transport operations remain statically dispatched. There is no body-data queue or new boxed future per write on the direct path.
 
 See [client/connection taxonomy](design/client-connection.md), [transport layering](design/transport.md), [duplex ownership](design/duplex.md) and the [client implementation notes](crates/client/readme.md).
 

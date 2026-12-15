@@ -8,7 +8,7 @@ mod open;
 
 use base_http::{
     Fields, Method, Request, RequestMetadata, Scheme,
-    body::{EmptyBody, Frame, ReadableBody, WritableBody},
+    body::{BodyBuffer, EmptyBody, End, ReadableBody, WritableBody},
 };
 use base_http_client::{Client, Endpoint, Error, Options};
 use base_http_server::ServerContext;
@@ -86,9 +86,14 @@ fn fixed_length_uploads_drop_their_trailers_and_stay_reusable() {
         request.write_all(b"hi", &cancel).await.unwrap();
         let mut fields = Fields::new();
         fields.add("x-digest", "1").unwrap();
-        let mut frame = Frame::new();
-        frame.end(Some(fields));
-        request.write(&mut frame, &cancel).await.unwrap();
+        request
+            .write(
+                &mut BodyBuffer::new(),
+                Some(End::with_trailers(fields)),
+                &cancel,
+            )
+            .await
+            .unwrap();
         assert!(request.finish(&cancel).await.unwrap().body.is_empty());
         let response = client
             .call(Request::new(Method::GET, "/next", EmptyBody), &cancel)
@@ -139,22 +144,31 @@ fn sequential_writes_flush_without_reading_and_share_pool_with_call() {
         request.write_all(b"World", &cancel).await.unwrap();
         let mut fields = Fields::new();
         fields.add("x-upload", "done").unwrap();
-        let mut frame = Frame::new();
-        frame.end(Some(fields));
-        request.write(&mut frame, &cancel).await.unwrap();
+        request
+            .write(
+                &mut BodyBuffer::new(),
+                Some(End::with_trailers(fields)),
+                &cancel,
+            )
+            .await
+            .unwrap();
         let mut response = request.finish(&cancel).await.unwrap();
         assert_eq!(response.status.as_u16(), 200);
-        let mut read = Frame::new();
+        let mut read = BodyBuffer::new();
         let mut received = Vec::new();
         let trailers = loop {
-            response.body.read(&mut read, &cancel).await.unwrap();
+            let next = response
+                .body
+                .read(&mut read, usize::MAX, &cancel)
+                .await
+                .unwrap();
             while !read.is_empty() {
                 let data = read.data();
                 received.extend_from_slice(data);
                 read.advance(data.len());
             }
-            if read.is_end() {
-                break read.take_trailers();
+            if let Some(trailers) = next.end.map(End::into_trailers) {
+                break trailers;
             }
         };
         assert_eq!(received, b"ok");
@@ -210,7 +224,11 @@ fn early_empty_response_does_not_finish_upload_or_release_pool_use() {
         drop(response);
         assert_eq!(client.pool_stats().uses, 1);
         output
-            .write(&mut Frame::from(vec![b'x'; 1024 * 1024]), &cancel)
+            .write(
+                &mut BodyBuffer::from(vec![b'x'; 1024 * 1024]),
+                None,
+                &cancel,
+            )
             .await
             .unwrap();
         output.finish(&cancel).await.unwrap();
@@ -251,9 +269,13 @@ fn partial_input_and_unfinished_output_both_retire_connections() {
         drop(client.open(Method::POST, "/", &cancel).await.unwrap());
         let request = client.open(Method::POST, "/", &cancel).await.unwrap();
         let mut response = request.finish(&cancel).await.unwrap();
-        let mut read = Frame::new();
-        response.body.read(&mut read, &cancel).await.unwrap();
-        assert!(!read.is_empty() && !read.is_end());
+        let mut read = BodyBuffer::new();
+        let next = response
+            .body
+            .read(&mut read, usize::MAX, &cancel)
+            .await
+            .unwrap();
+        assert!(!read.is_empty() && !next.is_end());
         drop(response);
         assert!(
             client
@@ -364,9 +386,14 @@ fn normal_close_write_finalizes_without_a_body_queue() {
         WritableBody::write_all(&mut output, b"hel", &cancel)
             .await
             .unwrap();
-        WritableBody::write(&mut output, &mut Frame::from(b"lo".to_vec()), &cancel)
-            .await
-            .unwrap();
+        WritableBody::write(
+            &mut output,
+            &mut BodyBuffer::from(b"lo".to_vec()),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
         WritableBody::close_write(&mut output, None);
         output.flush(&cancel).await.unwrap();
         output.flush(&cancel).await.unwrap();
@@ -501,9 +528,10 @@ fn old_completed_handles_cannot_cancel_the_next_exchange() {
             .await
             .unwrap()
             .split();
-        let mut frame = Frame::new();
-        frame.end(None);
-        old_output.write(&mut frame, &cancel).await.unwrap();
+        old_output
+            .write(&mut BodyBuffer::new(), Some(End::default()), &cancel)
+            .await
+            .unwrap();
         let old_response = pending.await.unwrap();
         assert!(old_response.body.is_empty());
         assert_eq!(client.pool_stats().uses, 0);
@@ -565,9 +593,10 @@ fn completed_adapters_release_observers_while_old_handles_remain_alive() {
                 .await
                 .unwrap()
                 .split();
-            let mut frame = Frame::new();
-            frame.end(None);
-            output.write(&mut frame, &cancel).await.unwrap();
+            output
+                .write(&mut BodyBuffer::new(), Some(End::default()), &cancel)
+                .await
+                .unwrap();
             let mut response = pending.await.unwrap();
             let expected: &[u8] = if index % 2 == 0 { b"" } else { b"ok" };
             assert_eq!(payload(&mut response.body).await, expected);
@@ -716,8 +745,8 @@ fn dropping_a_pending_direct_write_retires_the_connection() {
     run(address, async move |client| {
         let cancel = Cancellation::never();
         let mut request = client.open(Method::POST, "/", &cancel).await.unwrap();
-        let mut data = Frame::from(vec![0; 16 * 1024 * 1024]);
-        let mut writing = Box::pin(request.write(&mut data, &cancel));
+        let mut data = BodyBuffer::from(vec![0; 16 * 1024 * 1024]);
+        let mut writing = Box::pin(request.write(&mut data, None, &cancel));
         assert!(poll_once(&mut writing).await.is_none());
         drop(writing);
         drop(request);
@@ -962,33 +991,45 @@ fn native_echo(tls: Option<bool>) {
                         let upload = async {
                             for _ in 0..512 {
                                 output
-                                    .write(&mut Frame::from(vec![b'x'; 16384]), &lifetime)
+                                    .write(
+                                        &mut BodyBuffer::from(vec![b'x'; 16384]),
+                                        None,
+                                        &lifetime,
+                                    )
                                     .await
                                     .unwrap();
                             }
                             let mut fields = Fields::new();
                             fields.add("x-checksum", "done").unwrap();
-                            let mut frame = Frame::new();
-                            frame.end(Some(fields));
-                            output.write(&mut frame, &lifetime).await.unwrap();
+                            output
+                                .write(
+                                    &mut BodyBuffer::new(),
+                                    Some(End::with_trailers(fields)),
+                                    &lifetime,
+                                )
+                                .await
+                                .unwrap();
                             output.finish(&lifetime).await.unwrap();
                         };
                         let download = async {
                             let mut response = response.await.unwrap();
                             assert_eq!(response.status, base_http::Status::OK);
                             let mut length = 0;
-                            let mut frame = Frame::new();
+                            let mut buffer = BodyBuffer::new();
                             let trailers = loop {
-                                response.body.read(&mut frame, &lifetime).await.unwrap();
-                                while !frame.is_empty() {
-                                    let data = frame.data();
+                                let next = response
+                                    .body
+                                    .read(&mut buffer, usize::MAX, &lifetime)
+                                    .await
+                                    .unwrap();
+                                while !buffer.is_empty() {
+                                    let data = buffer.data();
                                     assert!(data.iter().all(|byte| *byte == b'x'));
                                     length += data.len();
-                                    frame.advance(data.len());
+                                    buffer.advance(data.len());
                                 }
-                                if frame.is_end() {
-                                    break frame
-                                        .take_trailers()
+                                if let Some(trailers) = next.end.map(End::into_trailers) {
+                                    break trailers
                                         .is_some_and(|fields| fields.contains("x-checksum"));
                                 }
                             };
@@ -1066,7 +1107,7 @@ async fn paused_input_application(
     // Neither polling nor dropping the response body is needed for upload.
     for _ in 0..512 {
         output
-            .write(&mut Frame::from(vec![b'u'; 16384]), &cancel)
+            .write(&mut BodyBuffer::from(vec![b'u'; 16384]), None, &cancel)
             .await
             .unwrap();
     }
@@ -1235,14 +1276,14 @@ fn dropped_input_reads_preserve_decoder_state_but_cancelled_reads_retire() {
             let mut response = request.finish(&cancel).await.unwrap();
             let stopped = Cancellation::new();
             stopped.cancel();
-            let mut frame = Frame::new();
+            let mut buffer = BodyBuffer::new();
             assert!(matches!(
-                response.body.read(&mut frame, &stopped).await,
+                response.body.read(&mut buffer, usize::MAX, &stopped).await,
                 Err(Error::Cancelled)
             ));
-            assert!(frame.is_empty() && !frame.is_end());
+            assert!(buffer.is_empty());
             let reading = Cancellation::new();
-            let mut pending = Box::pin(response.body.read(&mut frame, &reading));
+            let mut pending = Box::pin(response.body.read(&mut buffer, usize::MAX, &reading));
             assert!(poll_once(&mut pending).await.is_none());
             if cancelled {
                 reading.cancel();

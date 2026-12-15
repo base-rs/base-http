@@ -1,0 +1,67 @@
+{
+  "client_cpu_seconds": 1.683067,
+  "client_cpu_us_per_request": 15.510565749094562,
+  "client_involuntary_switches_per_request": 9.215655555657951e-06,
+  "client_system_us_per_request": 6.994719429366608,
+  "client_user_us_per_request": 8.515846319727954,
+  "client_voluntary_switches_per_request": 1.000027646966667,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000062481,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 1353.727,
+    "mean": 46.01601754660816,
+    "p50": 44.639,
+    "p90": 46.847,
+    "p99": 75.327
+  },
+  "requests": 108511,
+  "requests_per_second": 21701.92880835723,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 19387,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:54525",
+    "--identity",
+    "/tmp/base-http-client-identity-2f6sfbcr",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-2f6sfbcr"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 127898,
+    "system_seconds": 1.6476250000000001,
+    "user_seconds": 1.7356179999999999
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:37443",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 26.452665405244804,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 127898
+  },
+  "server_cpu_seconds_including_warmup": 1.1934559999999976
+}

@@ -5,9 +5,10 @@ use crate::{Error, Exchange, wire};
 use base_endpoint::stream::WritableStream;
 use base_http::{
     InterimHandler, Response, ResponseMetadata, Status, Version,
-    body::{Frame, ReadableBody},
+    body::{BodyBuffer, End, Read, ReadableBody, StreamBuffer},
 };
 use base_scheduler::{Cancellation, OperationResult};
+use smallvec::SmallVec;
 use std::{
     future::{Future, poll_fn},
     io::{self, IoSlice},
@@ -30,23 +31,61 @@ async fn wait<F: Future>(future: F, cancellation: &Cancellation) -> Result<F::Ou
     .await
 }
 
-// Bound copied output independently of the number or size of body chunks.
-// The writer's frame takes given data of this size or more without a copy, so
-// a frame holding given data is always at least this full, and is sent before
-// anything is added after it.
+// Bound batched output independently of the number or size of body chunks:
+// a batch is sent before the next body read once it holds this much. Reads
+// have no limit, so a body holding its data gives each chunk whole.
 const OUTPUT_BATCH_LIMIT: usize = 16 * 1024;
+
+// A read of at most this much, of a body not sent as chunks, into a body
+// buffer holding nothing earlier, is copied into the head's batch: a small
+// message then goes out in one contiguous write, and small pieces gather in
+// one region rather than a slice each, which costs more than the copy.
+const COPIED_BODY: usize = 2 * 1024;
+
+// A body of a known length of at most this much is read straight after the
+// head when it is ready: the body buffer copies any data it is given of up to
+// this length, so all of it lands there.
+const DIRECT_BODY: u64 = 1024;
+
+// Check a read's report against what it `added`, count its data and finish
+// the body at its end, returning whether it ended. A body that misreports
+// what it added, or adds nothing without ending, which would make a reader's
+// loop spin, breaks its contract, and its data cannot be framed with
+// confidence. The end is taken out of the read here, before anything is
+// awaited, so that its trailers are not kept in a future across the writes.
+#[inline]
+fn checked_read(
+    read: Read,
+    added: Option<usize>,
+    encoding: &mut BodyEncoder,
+) -> Result<bool, Error> {
+    if added != Some(read.size) {
+        return Err(Error::Invalid("body read reported other than it added"));
+    }
+    if read.size == 0 && read.end.is_none() {
+        return Err(Error::Invalid("body read added nothing and did not end"));
+    }
+    if read.size != 0 {
+        encoding.count(read.size)?;
+    }
+    match read.end {
+        None => Ok(false),
+        Some(end) => {
+            let trailers = end.into_trailers();
+            encoding.finish(trailers)?;
+            Ok(true)
+        }
+    }
+}
 
 // The room a message's head starts with.
 const HEAD_ROOM: usize = 256;
 
-// The longest chunk size line, with the CRLF closing the chunk before it, 16
-// hexadecimal digits and its own CRLF, which the frame keeps room for in
-// front of a chunk read into it.
-const CHUNK_LINE: usize = 20;
+// The longest chunk size line: 16 hexadecimal digits and its CRLF.
+const CHUNK_LINE: usize = 18;
 
-// The size line of a chunk of `length` bytes in `line`, after the CRLF
-// closing the chunk before it when `after` says one is open.
-fn chunk_line(length: usize, after: bool, line: &mut [u8; CHUNK_LINE]) -> &[u8] {
+// The size line of a chunk of `length` bytes, in `line`.
+fn chunk_line(length: usize, line: &mut [u8; CHUNK_LINE]) -> &[u8] {
     let mut start = CHUNK_LINE - 2;
     line[start..].copy_from_slice(b"\r\n");
     let mut value = length;
@@ -58,11 +97,55 @@ fn chunk_line(length: usize, after: bool, line: &mut [u8; CHUNK_LINE]) -> &[u8] 
             break;
         }
     }
-    if after {
-        start -= 2;
-        line[start..start + 2].copy_from_slice(b"\r\n");
-    }
     &line[start..]
+}
+
+// The slices of one vectored write, on the stack for a typical message.
+type Slices<'a> = SmallVec<[IoSlice<'a>; 6]>;
+
+// Push the batch: the head's bytes before the body, the body's data, as one
+// chunk with its size line and closing CRLF when it is chunked, the head's
+// bytes after the body, such as a trailer section, and the body's ending, if
+// any; no empty slice is pushed.
+#[allow(clippy::too_many_arguments)]
+fn batch_slices<'a>(
+    slices: &mut Slices<'a>,
+    head: &'a StreamBuffer,
+    split: usize,
+    body: &'a BodyBuffer,
+    chunked: bool,
+    line: &'a mut [u8; CHUNK_LINE],
+    ending: &'static [u8],
+) {
+    let (before, after) = head.data().split_at(split.min(head.len()));
+    push(slices, before);
+    if !body.is_empty() {
+        if chunked {
+            slices.push(IoSlice::new(chunk_line(body.len(), line)));
+        }
+        // Usually one segment, pushed without walking the segments.
+        let front = body.data();
+        if front.len() == body.len() {
+            slices.push(IoSlice::new(front));
+        } else {
+            for segment in body.segments() {
+                slices.push(IoSlice::new(segment));
+            }
+        }
+        if chunked {
+            slices.push(IoSlice::new(b"\r\n"));
+        }
+    }
+    push(slices, after);
+    push(slices, ending);
+}
+
+// Push `bytes` unless empty.
+#[inline]
+fn push<'a>(slices: &mut Slices<'a>, bytes: &'a [u8]) {
+    if !bytes.is_empty() {
+        slices.push(IoSlice::new(bytes));
+    }
 }
 
 // Write all of the slices' bytes, in order, in as few transfers as the
@@ -129,10 +212,22 @@ async fn send_all<W: WritableStream>(
 /// poisons admission. The owner must still await `close` to retire the backend.
 pub struct ResponseWriter<W> {
     writer: W,
-    // The batch: heads, framing and small data are written into it, and
-    // bodies are read into it after them, so that a small message is sent in
-    // one write. It keeps room in front for a chunk's size line.
-    frame: Frame<'static>,
+    // Heads, framing and trailers are written into the head buffer, and the
+    // body is read into the body buffer, so that a small message is sent in
+    // one write.
+    head: StreamBuffer,
+    body: BodyBuffer,
+    // The head's bytes before this are sent before the body's data, and the
+    // rest, such as a trailer section, after it.
+    split: usize,
+    // Whether the body's data is sent as a chunk.
+    chunked: bool,
+    // The size line of that chunk, while the batch is sent.
+    line: [u8; CHUNK_LINE],
+    // A chunked body's last chunk and final line, without trailers, sent
+    // after the batch as a slice of its own rather than added to it, which
+    // would share the batch's own data when a given segment ends it.
+    ending: &'static [u8],
     usable: bool,
     // Whether every message begun has been written whole.
     complete: bool,
@@ -143,9 +238,12 @@ impl<W: WritableStream> ResponseWriter<W> {
     pub fn new(writer: W) -> Self {
         Self {
             writer,
-            frame: Frame::new()
-                .with_threshold(OUTPUT_BATCH_LIMIT)
-                .with_front(CHUNK_LINE),
+            head: StreamBuffer::new(),
+            body: BodyBuffer::new(),
+            split: 0,
+            chunked: false,
+            line: [0; CHUNK_LINE],
+            ending: b"",
             usable: true,
             complete: true,
             continue_sent: false,
@@ -193,7 +291,7 @@ impl<W: WritableStream> ResponseWriter<W> {
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
         cancellation.check()?;
-        if bytes.len() > OUTPUT_BATCH_LIMIT.saturating_sub(self.frame.len()) {
+        if bytes.len() > OUTPUT_BATCH_LIMIT.saturating_sub(self.pending()) {
             self.send_pending(cancellation).await?;
         }
         if bytes.len() >= OUTPUT_BATCH_LIMIT {
@@ -207,21 +305,63 @@ impl<W: WritableStream> ResponseWriter<W> {
     async fn send_pending(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         // The lane is already poisoned while sending. On error/cancellation the
         // retained prefix must never be retried by a subsequent message or close.
-        // Both segments, the own buffer's, then any given, in one vectored
-        // write, advancing past what each write accepts, so that it is never
-        // sent again.
-        while !self.frame.is_empty() {
-            let [own, given] = self.frame.segments();
-            let slices = [IoSlice::new(own), IoSlice::new(given)];
-            let n = write_slices(&mut self.writer, &slices, cancellation).await;
-            self.frame.advance(progressed(n)?);
+        // Every segment, with a chunk's framing, in one vectored write where
+        // the transport takes it.
+        if self.body.is_empty() && self.ending.is_empty() {
+            // The head alone, as a small message or a batch of trailers is,
+            // in plain writes, advancing past what each takes so that it is
+            // never sent again; nothing is split from a body.
+            while !self.head.is_empty() {
+                match progressed(self.writer.write(self.head.data(), cancellation).await) {
+                    Ok(n) => self.head.advance(n),
+                    Err(error) => {
+                        self.discard_batch();
+                        return Err(error);
+                    }
+                }
+            }
+            return Ok(());
         }
-        Ok(())
+        let mut slices = Slices::new();
+        batch_slices(
+            &mut slices,
+            &self.head,
+            self.split,
+            &self.body,
+            self.chunked,
+            &mut self.line,
+            self.ending,
+        );
+        let sent = send_vectored(&mut self.writer, &mut slices, cancellation).await;
+        drop(slices);
+        // What was batched is sent, or, after a failure, never sent again.
+        self.discard_batch();
+        sent
+    }
+
+    fn discard_batch(&mut self) {
+        let length = self.head.len();
+        if length != 0 {
+            self.head.advance(length);
+        }
+        let length = self.body.len();
+        if length != 0 {
+            self.body.advance(length);
+        }
+        self.split = 0;
+        self.chunked = false;
+        self.ending = b"";
+    }
+
+    // The bytes batched, head and body.
+    #[inline]
+    fn pending(&self) -> usize {
+        self.head.len() + self.body.len()
     }
 
     #[inline]
     fn buffer(&mut self, bytes: &[u8]) {
-        self.frame.extend(bytes);
+        self.head.extend(bytes);
     }
 
     // Copy `name: value` and its line end into the batch, finding room for
@@ -229,33 +369,24 @@ impl<W: WritableStream> ResponseWriter<W> {
     #[inline]
     fn buffer_field(&mut self, name: &[u8], value: &[u8]) {
         let size = name.len() + value.len() + 4;
-        // An ended frame takes no reads, but a writer still adds trailers,
-        // through the copies below; otherwise there is always room, since a
-        // field is buffered only when it fits the batch and the frame grows.
-        if !self.frame.is_end()
-            && let Some(spare) = self.frame.spare_up_to(size).get_mut(..size)
-        {
-            let (name_part, rest) = spare.split_at_mut(name.len());
-            name_part.copy_from_slice(name);
-            let (separator, rest) = rest.split_at_mut(2);
-            separator.copy_from_slice(b": ");
-            let (value_part, end) = rest.split_at_mut(value.len());
-            value_part.copy_from_slice(value);
-            end.copy_from_slice(b"\r\n");
-            self.frame.filled(size);
-            return;
-        }
-        self.buffer(name);
-        self.buffer(b": ");
-        self.buffer(value);
-        self.buffer(b"\r\n");
+        // A field is buffered only when it fits the batch, so it is no longer
+        // than the batch's read size, which `spare_up_to` always offers.
+        let spare = &mut self.head.spare_up_to(size)[..size];
+        let (name_part, rest) = spare.split_at_mut(name.len());
+        name_part.copy_from_slice(name);
+        let (separator, rest) = rest.split_at_mut(2);
+        separator.copy_from_slice(b": ");
+        let (value_part, end) = rest.split_at_mut(value.len());
+        value_part.copy_from_slice(value);
+        end.copy_from_slice(b"\r\n");
+        self.head.filled(size);
     }
 
     // Every message starts with an empty batch, since the previous message or interim head was flushed, so its start line always fits.
     fn write_start_line(&mut self, status: Status, version: Version) {
         // Room for a typical head at once, so that a connection's first
-        // message does not grow the frame field by field.
-        self.frame.reserve(HEAD_ROOM);
+        // message does not grow the batch field by field.
+        self.head.reserve(HEAD_ROOM);
         if status == Status::OK && version == Version::Http11 {
             self.buffer(b"HTTP/1.1 200 OK\r\n");
             return;
@@ -297,7 +428,7 @@ impl<W: WritableStream> ResponseWriter<W> {
     #[inline]
     fn try_field(&mut self, name: &str, value: &[u8]) -> bool {
         let size = name.len().saturating_add(value.len()).saturating_add(4);
-        if size <= OUTPUT_BATCH_LIMIT.saturating_sub(self.frame.len()) {
+        if size <= OUTPUT_BATCH_LIMIT.saturating_sub(self.pending()) {
             self.buffer_field(name.as_bytes(), value);
             return true;
         }
@@ -362,7 +493,7 @@ impl<W: WritableStream> ResponseWriter<W> {
         {
             self.write_field("Connection", option, cancellation).await?;
         }
-        if self.frame.len() < OUTPUT_BATCH_LIMIT - 1 {
+        if self.pending() < OUTPUT_BATCH_LIMIT - 1 {
             self.buffer(b"\r\n");
             return Ok(());
         }
@@ -477,15 +608,19 @@ impl<W: WritableStream> ResponseWriter<W> {
         if result.is_ok() {
             result = self.flush(cancellation).await;
         }
-        // The frame is ended, or holds what a failed message left, which the
-        // poisoned lane never sends.
-        self.frame.reset();
+        // A sent batch is empty; a failed message's is never sent by the
+        // poisoned lane.
+        if result.is_err() {
+            self.discard_batch();
+        }
         result
     }
 
-    // Read the body into the batch after what it holds, framing each read's
-    // data where it is, and sending the batch when it is full or the body
-    // has nothing ready.
+    // Read the body into the batch after what it holds, the data of each
+    // send going out as one chunk when chunked, and sending the batch when it
+    // is full or the body has nothing ready. Each read takes what the body
+    // gives: memory is given whole, without a copy, and a source is read a
+    // buffer's read size at a time.
     async fn read_body<B: ReadableBody>(
         &mut self,
         body: &mut B,
@@ -500,63 +635,106 @@ impl<W: WritableStream> ResponseWriter<W> {
             }
         };
         let chunked = matches!(encoding.framing, Framing::Chunked(_));
-        loop {
-            // A chunk's size line goes in a slot after what the batch holds,
-            // or in the room in front of an empty batch.
-            let mut slotted = chunked && !self.frame.is_empty();
-            if slotted {
-                self.frame.slot(CHUNK_LINE);
-            }
-            let mut before = self.frame.len();
-            // What the body has ready is taken without a read's future.
-            if !body.try_read(&mut self.frame).map_err(failed)? {
-                // A read may wait, and holds the frame while it does, so the
-                // batch is sent first; the read once started is kept.
-                // The open chunk is closed first, so the peer has whole
-                // chunks while the body waits; the batch holds no given data
-                // here, so adding to it copies nothing.
-                if !self.frame.is_empty() {
-                    if slotted {
-                        self.frame.fill_slot(b"");
-                        slotted = false;
+        // Whether the next read tries the body without waiting first; not
+        // when the direct read below just found nothing ready.
+        let mut try_first = true;
+        // A body whose length is short enough that the buffer copies all it
+        // is given, and that is ready, is read straight after the head: it is
+        // copied once, and the message goes out in one contiguous write.
+        if matches!(encoding.framing, Framing::Fixed(length) if length <= DIRECT_BODY)
+            && self.body.is_empty()
+        {
+            let before = self.head.len();
+            std::mem::swap(&mut self.head, self.body.own_mut());
+            let read = body.try_read(&mut self.body, usize::MAX);
+            std::mem::swap(&mut self.head, self.body.own_mut());
+            // Given data the buffer did not copy, which only a body giving
+            // more than its length leaves, and which then fails its count,
+            // is in the body buffer before what the head now holds, so all
+            // of the head's bytes go after it.
+            self.split = 0;
+            let added = (self.head.len() + self.body.len()).checked_sub(before);
+            match read.map_err(failed)? {
+                Some(read) => {
+                    if checked_read(read, added, encoding)? {
+                        return Ok(());
                     }
-                    if encoding.open {
-                        self.frame.extend(b"\r\n");
-                        encoding.open = false;
-                    }
-                    self.send_pending(cancellation).await?;
                 }
-                before = 0;
-                let mut read = pin!(wait(body.read(&mut self.frame, cancellation), cancellation));
-                let ready = poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
-                match ready {
-                    Poll::Ready(result) => result,
-                    // The transport flushes what it holds while the read
-                    // waits, borrowing none of the frame.
-                    Poll::Pending => {
-                        if encoding.open {
-                            send_all(&mut self.writer, b"\r\n", cancellation).await?;
-                            encoding.open = false;
+                None if added != Some(0) => {
+                    return Err(Error::Invalid("body read reported other than it added"));
+                }
+                None => try_first = false,
+            }
+        }
+        loop {
+            // The body's data so far, so that what a read added is measured
+            // rather than taken from what it reports.
+            let mut before = self.body.len();
+            // What the body has ready is taken without a read's future.
+            let tried = if try_first {
+                body.try_read(&mut self.body, usize::MAX).map_err(failed)?
+            } else {
+                None
+            };
+            try_first = true;
+            let read = match tried {
+                Some(read) => read,
+                // Data added by a read reporting nothing ready would be sent
+                // uncounted.
+                None if self.body.len() != before => {
+                    return Err(Error::Invalid("body read reported other than it added"));
+                }
+                None => {
+                    // A read may wait, and holds the batch while it does, so
+                    // the batch is sent first, with whole chunks, so the peer
+                    // has them while the body waits; the read once started is
+                    // kept.
+                    self.send_pending(cancellation).await?;
+                    before = self.body.len();
+                    let mut pending = pin!(wait(
+                        body.read(&mut self.body, usize::MAX, cancellation),
+                        cancellation
+                    ));
+                    let ready = poll_fn(|cx| Poll::Ready(pending.as_mut().poll(cx))).await;
+                    match ready {
+                        Poll::Ready(result) => result,
+                        // The transport flushes what it holds while the read
+                        // waits, borrowing none of the batch.
+                        Poll::Pending => {
+                            self.writer.flush(cancellation).await?;
+                            pending.await
                         }
-                        self.writer.flush(cancellation).await?;
-                        read.await
+                    }?
+                    .map_err(failed)?
+                }
+            };
+            let size = read.size;
+            let ended = checked_read(read, self.body.len().checked_sub(before), encoding)?;
+            if size != 0 && before == 0 {
+                if !chunked && size <= COPIED_BODY {
+                    // Nothing of the body precedes it, so after the head's
+                    // bytes is its place.
+                    for segment in self.body.segments() {
+                        self.head.extend(segment);
                     }
-                }?
-                .map_err(failed)?;
+                    self.body.advance(size);
+                } else {
+                    // The batch's first body data: the head's bytes so far go
+                    // before it.
+                    self.split = self.head.len();
+                    self.chunked = chunked;
+                }
             }
-            let added = self.frame.len() - before;
-            let last = encoding.frame_read(&mut self.frame, slotted, added)?;
-            // Given data makes the batch full, so it is sent before anything
-            // is added after it.
-            if self.frame.len() >= OUTPUT_BATCH_LIMIT {
-                self.send_pending(cancellation).await?;
-            }
-            if self.frame.is_end() {
-                encoding.finish(self.frame.take_trailers())?;
-                if encoding.end_requires_output() {
-                    encoding.write_end(self, last, cancellation).await?;
+            if ended {
+                if chunked {
+                    encoding.write_end(self, false, cancellation).await?;
                 }
                 return Ok(());
+            }
+            // A full batch is sent before the next read, so that it holds no
+            // more than a batch's worth of data at a time.
+            if self.pending() >= OUTPUT_BATCH_LIMIT {
+                self.send_pending(cancellation).await?;
             }
         }
     }
@@ -570,13 +748,13 @@ impl<W: WritableStream> ResponseWriter<W> {
     /// written.
     pub async fn finish(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         self.usable = false;
-        self.frame.reset();
+        self.discard_batch();
         Ok(self.writer.finish(cancellation).await?)
     }
 
     pub async fn close(&mut self) -> io::Result<()> {
         self.usable = false;
-        self.frame.reset();
+        self.discard_batch();
         self.writer.close().await
     }
 }
@@ -641,10 +819,6 @@ pub(crate) enum Framing {
 pub(crate) struct BodyEncoder {
     framing: Framing,
     total: u64,
-    // Whether a chunk read into the writer's frame awaits its closing CRLF,
-    // which goes in front of what follows, so nothing is added after data
-    // that may be sent from where it is.
-    open: bool,
     trailers: Option<base_http::Fields>,
     forbid_content: bool,
     discard_trailers: bool,
@@ -657,7 +831,6 @@ impl BodyEncoder {
         Self {
             framing,
             total: 0,
-            open: false,
             trailers: None,
             forbid_content,
             discard_trailers: false,
@@ -684,29 +857,34 @@ impl BodyEncoder {
         Ok(())
     }
 
-    /// Write all of the frame's data, advancing it, and finish the body when
-    /// the frame is ended, with its trailers. The data is sent from where it
+    /// Write all of the buffer's data, advancing it, and finish the body when
+    /// `end` is given, with its trailers. The data is sent from where it
     /// is, in one vectored write with anything batched before it, a chunk's
     /// framing around it, and the body's end after it unless it has
-    /// trailers. A write that fails leaves the frame's data in it.
+    /// trailers. A write that fails leaves the buffer's data in it.
     pub(crate) async fn write<W: WritableStream>(
         &mut self,
         output: &mut ResponseWriter<W>,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        let length = frame.len();
+        let length = buffer.len();
         if length != 0 {
             self.count(length)?;
         }
-        let end = frame.is_end();
-        if end {
-            self.finish(frame.take_trailers())?;
-        }
+        let end = match end {
+            None => false,
+            Some(end) => {
+                let trailers = end.into_trailers();
+                self.finish(trailers)?;
+                true
+            }
+        };
         let chunked = self.end_requires_output();
         let mut line = [0; CHUNK_LINE];
         let prefix = if chunked && length != 0 {
-            chunk_line(length, false, &mut line)
+            chunk_line(length, &mut line)
         } else {
             b""
         };
@@ -720,61 +898,32 @@ impl BodyEncoder {
             (true, false, true, false) => b"0\r\n\r\n",
             (true, false, true, true) => b"0\r\n",
         };
-        let [batched, batched_given] = output.frame.segments();
-        let [own, given] = frame.segments();
-        let mut slices = [
-            IoSlice::new(batched),
-            IoSlice::new(batched_given),
-            IoSlice::new(prefix),
-            IoSlice::new(own),
-            IoSlice::new(given),
-            IoSlice::new(suffix),
-        ];
+        let mut slices = Slices::new();
+        batch_slices(
+            &mut slices,
+            &output.head,
+            output.split,
+            &output.body,
+            output.chunked,
+            &mut output.line,
+            output.ending,
+        );
+        push(&mut slices, prefix);
+        for segment in buffer.segments() {
+            slices.push(IoSlice::new(segment));
+        }
+        push(&mut slices, suffix);
         let sent = send_vectored(&mut output.writer, &mut slices, cancellation).await;
+        drop(slices);
         // What was batched is sent, or, after a failure, never sent again.
-        output.frame.advance(output.frame.len());
+        output.discard_batch();
         sent?;
-        frame.advance(length);
+        buffer.advance(length);
         if chunked && end && self.trailers.is_some() {
             // The trailers are batched, and sent by the flush that follows.
             self.write_end(output, true, cancellation).await?;
         }
         Ok(())
-    }
-
-    // Frame the `added` bytes a read put at the end of the writer's own
-    // frame, with the size line in its open slot when `slotted`, or else in
-    // the room in front, returning whether the slot took the last chunk.
-    fn frame_read(
-        &mut self,
-        frame: &mut Frame<'_>,
-        slotted: bool,
-        added: usize,
-    ) -> Result<bool, Error> {
-        let chunked = matches!(self.framing, Framing::Chunked(_));
-        // The last chunk goes in an unused slot.
-        let last = slotted && added == 0 && frame.is_end() && chunked;
-        if added != 0 {
-            self.count(added)?;
-            if chunked {
-                let mut line = [0; CHUNK_LINE];
-                let line = chunk_line(added, self.open, &mut line);
-                self.open = true;
-                if slotted {
-                    frame.fill_slot(line);
-                } else {
-                    let fits = frame.prepend(line);
-                    debug_assert!(fits, "the frame keeps room in front for a size line");
-                }
-            }
-        } else if slotted {
-            frame.fill_slot(match (last, self.open) {
-                (false, _) => b"",
-                (true, false) => b"0\r\n",
-                (true, true) => b"\r\n0\r\n",
-            });
-        }
-        Ok(last)
     }
 
     // Check the end of the body, with `trailers`, against the framing,
@@ -804,15 +953,30 @@ impl BodyEncoder {
         last: bool,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
+        // The last chunk and trailers follow the batch, however full, and go
+        // out in the same write as its data; only a field too large for a
+        // batch of its own is written apart. Without trailers, the ending is
+        // a slice after the batch.
+        // `last` is true only from a direct write ending with trailers.
+        let Some(trailers) = &self.trailers else {
+            output.ending = b"0\r\n\r\n";
+            return Ok(());
+        };
         if !last {
-            let line: &[u8] = if self.open { b"\r\n0\r\n" } else { b"0\r\n" };
-            output.write_all(line, cancellation).await?;
+            output.buffer(b"0\r\n");
         }
-        self.open = false;
-        if let Some(trailers) = &self.trailers {
-            output.write_fields(trailers.pairs(), cancellation).await?;
+        for field in trailers.pairs() {
+            let (name, value) = (field.name(), field.value());
+            if name.len().saturating_add(value.len()).saturating_add(4) <= OUTPUT_BATCH_LIMIT {
+                output.buffer_field(name.as_bytes(), value);
+            } else {
+                // Boxed, as such a field is rare, so that every write's
+                // future does not hold room for writing one apart.
+                Box::pin(output.write_field(name, value, cancellation)).await?;
+            }
         }
-        output.write_all(b"\r\n", cancellation).await
+        output.buffer(b"\r\n");
+        Ok(())
     }
 }
 
@@ -1180,22 +1344,23 @@ mod tests {
         }
     }
 
-    // An ended frame holding `data` and `trailers`.
-    fn ended(data: &[u8], trailers: Option<Fields>) -> Frame<'static> {
-        let mut frame = Frame::from(data.to_vec());
-        frame.end(trailers);
-        frame
+    // A buffer holding `data`, and the end with `trailers`.
+    fn ended(data: &[u8], trailers: Option<Fields>) -> (BodyBuffer, Option<End>) {
+        (
+            BodyBuffer::from(data.to_vec()),
+            Some(End::from_trailers(trailers)),
+        )
     }
 
     #[test]
-    fn body_frames_crossing_the_batch_limit_send_the_batch_first() {
-        let data = |bytes: &[u8]| Frame::from(bytes.to_vec());
+    fn body_writes_crossing_the_batch_limit_send_the_batch_first() {
+        let data = |bytes: &[u8]| (BodyBuffer::from(bytes.to_vec()), None);
         let mut trailers = Fields::new();
         trailers
             .add("x-digest", vec![b'v'; OUTPUT_BATCH_LIMIT + 1])
             .unwrap();
         let large = vec![b'v'; OUTPUT_BATCH_LIMIT];
-        // Each case batches `pending` bytes from earlier frames before writing its frame.
+        // Each case batches `pending` bytes from earlier writes before writing its data.
         let cases = [
             (Framing::Chunked(None), OUTPUT_BATCH_LIMIT - 2, data(b"abc")),
             (Framing::Chunked(None), 1, data(&large)),
@@ -1213,12 +1378,12 @@ mod tests {
             ),
             (Framing::Chunked(None), 1, ended(b"", Some(trailers))),
         ];
-        for (index, (framing, pending, mut frame)) in cases.into_iter().enumerate() {
+        for (index, (framing, pending, (mut buffer, next))) in cases.into_iter().enumerate() {
             let never = Cancellation::never();
             let mut output = ResponseWriter::new(Refusing);
             block_on(output.write_all(&vec![b'.'; pending], &never)).unwrap();
             let mut encoder = BodyEncoder::new(framing, false);
-            let result = block_on(encoder.write(&mut output, &mut frame, &never));
+            let result = block_on(encoder.write(&mut output, &mut buffer, next, &never));
             assert!(is_broken_pipe(result), "case {index}");
         }
     }
@@ -1232,9 +1397,12 @@ mod tests {
         trailers
             .add("x-digest", vec![b'v'; OUTPUT_BATCH_LIMIT + 1])
             .unwrap();
-        let mut end = Frame::new();
-        end.end(Some(trailers));
-        block_on(writer.write(&mut end, &never)).unwrap();
+        block_on(writer.write(
+            &mut BodyBuffer::new(),
+            Some(End::with_trailers(trailers)),
+            &never,
+        ))
+        .unwrap();
         let mut response = Response::new(Status::OK, body);
         let mut output = ResponseWriter::new(Refusing);
         let result = block_on(output.write_response(&exchange(GET), &mut response, &never));
@@ -1257,8 +1425,8 @@ mod tests {
         let mut output = ResponseWriter::new(Refusing);
         block_on(output.write_all(&vec![b'.'; OUTPUT_BATCH_LIMIT - 1], &never)).unwrap();
         let mut encoder = BodyEncoder::new(Framing::Chunked(None), false);
-        let result = block_on(encoder.write_end(&mut output, false, &never));
-        assert!(is_broken_pipe(result));
+        block_on(encoder.write_end(&mut output, false, &never)).unwrap();
+        assert!(is_broken_pipe(block_on(output.flush(&never))));
     }
 
     #[test]
@@ -1266,8 +1434,8 @@ mod tests {
         let never = Cancellation::never();
         let mut output = ResponseWriter::new(Refusing);
         let mut encoder = BodyEncoder::new(Framing::Fixed(0), false);
-        let mut frame = ended(b"", None);
-        block_on(encoder.write(&mut output, &mut frame, &never)).unwrap();
+        let (mut buffer, next) = ended(b"", None);
+        block_on(encoder.write(&mut output, &mut buffer, next, &never)).unwrap();
         block_on(output.flush(&never)).unwrap();
         block_on(output.close()).unwrap();
     }

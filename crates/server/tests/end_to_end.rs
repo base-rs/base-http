@@ -3,7 +3,7 @@
 
 use base_http::{
     Fields, HttpHeaders, Method, Request, RequestMetadata, Response, ResponseMetadata, Status,
-    body::{BodyReader, BufferedBody, Frame, ReadableBody},
+    body::{BodyBuffer, BodyReader, BufferedBody, End, ReadableBody},
 };
 use base_http_server::{Error, Handler, HandlerContext, ServerContext};
 use base_scheduler::{Cancellation, Clock};
@@ -21,12 +21,12 @@ use std::{
 mod support;
 use support::*;
 
-/// Move the frame's data onto the end of `data`.
-fn drain(frame: &mut Frame<'_>, data: &mut Vec<u8>) {
-    while !frame.is_empty() {
-        let chunk = frame.data();
+/// Move the buffer's data onto the end of `data`.
+fn drain(buffer: &mut BodyBuffer, data: &mut Vec<u8>) {
+    while !buffer.is_empty() {
+        let chunk = buffer.data();
         data.extend_from_slice(chunk);
-        frame.advance(chunk.len());
+        buffer.advance(chunk.len());
     }
 }
 
@@ -63,15 +63,15 @@ impl<'h> Handler<'h, ServerContext> for Collect {
         }
         let mut headers = HttpHeaders::new(request.fields.clone());
         let mut data = Vec::new();
-        let mut frame = Frame::new();
+        let mut buffer = BodyBuffer::new();
         loop {
-            request
-                .read(&mut frame, cancellation)
+            let next = request
+                .read(&mut buffer, usize::MAX, cancellation)
                 .await
                 .map_err(io::Error::other)?;
-            drain(&mut frame, &mut data);
-            if frame.is_end() {
-                if let Some(fields) = frame.take_trailers() {
+            drain(&mut buffer, &mut data);
+            if let Some(trailers) = next.end.map(End::into_trailers) {
+                if let Some(fields) = trailers {
                     headers.append_trailers(fields).map_err(io::Error::other)?
                 }
                 break;
@@ -296,11 +296,19 @@ fn imperative_producer_streams_unknown_length_chunks_without_driver_tasks() {
     let producer = std::thread::spawn(move || {
         block_on(async {
             writer
-                .write(&mut Frame::from(b"one".to_vec()), &Cancellation::never())
+                .write(
+                    &mut BodyBuffer::from(b"one".to_vec()),
+                    None,
+                    &Cancellation::never(),
+                )
                 .await
                 .unwrap();
             writer
-                .write(&mut Frame::from(b"two".to_vec()), &Cancellation::never())
+                .write(
+                    &mut BodyBuffer::from(b"two".to_vec()),
+                    None,
+                    &Cancellation::never(),
+                )
                 .await
                 .unwrap();
             writer.close_write(None);
@@ -364,10 +372,12 @@ impl<'h> Handler<'h, ServerContext> for Trailed {
             .write_all(b"data", cancellation)
             .await
             .map_err(io::Error::other)?;
-        let mut frame = Frame::new();
-        frame.end(Some(trailers));
         writer
-            .write(&mut frame, cancellation)
+            .write(
+                &mut BodyBuffer::new(),
+                Some(End::with_trailers(trailers)),
+                cancellation,
+            )
             .await
             .map_err(io::Error::other)?;
         Ok(Response::new(Status::OK, reader))
@@ -457,11 +467,12 @@ impl<'h> Handler<'h, ServerContext> for Fail {
         cancellation: &Cancellation,
     ) -> Result<Response<BufferedBody>, io::Error> {
         if request.path.as_deref() == Some("/read") {
-            let mut frame = Frame::new();
-            while !frame.is_end() {
-                frame.advance(frame.len());
-                request
-                    .read(&mut frame, cancellation)
+            let mut buffer = BodyBuffer::new();
+            let mut next = base_http::body::Read::default();
+            while !next.is_end() {
+                buffer.clear();
+                next = request
+                    .read(&mut buffer, usize::MAX, cancellation)
                     .await
                     .map_err(io::Error::other)?;
             }
@@ -784,11 +795,11 @@ impl<'h> Handler<'h, ServerContext> for PendingRead {
             future::{Future, poll_fn},
             pin::pin,
         };
-        let mut frame = Frame::new();
+        let mut buffer = BodyBuffer::new();
         loop {
-            frame.advance(frame.len());
-            {
-                let mut read = pin!(request.read(&mut frame, cancellation));
+            buffer.clear();
+            let next = {
+                let mut read = pin!(request.read(&mut buffer, usize::MAX, cancellation));
                 poll_fn(|cx| {
                     let poll = read.as_mut().poll(cx);
                     if poll.is_pending() {
@@ -797,9 +808,9 @@ impl<'h> Handler<'h, ServerContext> for PendingRead {
                     poll
                 })
                 .await
-                .map_err(io::Error::other)?;
-            }
-            if frame.is_end() {
+                .map_err(io::Error::other)?
+            };
+            if next.is_end() {
                 return Ok(Response::new(Status::OK, BufferedBody::default()));
             }
         }
@@ -1115,7 +1126,7 @@ fn partial_chunk_delimiter_does_not_hold_back_an_echo_response() {
 }
 
 // Races every body read against a short timer, as a duplex handler racing
-// input against outgoing frames does, dropping each read that loses.
+// input against outgoing buffers does, dropping each read that loses.
 struct Racing {
     clock: Arc<base_scheduler_native::NativeScheduler>,
     timeouts: Arc<AtomicUsize>,
@@ -1130,23 +1141,23 @@ impl<'h> Handler<'h, ServerContext> for Racing {
         cancellation: &Cancellation,
     ) -> Result<Response<BufferedBody>, io::Error> {
         let mut data = Vec::new();
-        let mut frame = Frame::new();
+        let mut buffer = BodyBuffer::new();
         loop {
             let read = self
                 .clock
                 .timeout(
                     Duration::from_millis(2),
-                    request.read(&mut frame, cancellation),
+                    request.read(&mut buffer, usize::MAX, cancellation),
                 )
                 .await;
             let Ok(read) = read else {
                 self.timeouts.fetch_add(1, Ordering::Relaxed);
                 continue;
             };
-            read.map_err(io::Error::other)?;
-            drain(&mut frame, &mut data);
-            if frame.is_end() {
-                if let Some(fields) = frame.take_trailers() {
+            let next = read.map_err(io::Error::other)?;
+            drain(&mut buffer, &mut data);
+            if let Some(trailers) = next.end.map(End::into_trailers) {
+                if let Some(fields) = trailers {
                     for field in fields.pairs() {
                         data.extend_from_slice(field.value());
                     }

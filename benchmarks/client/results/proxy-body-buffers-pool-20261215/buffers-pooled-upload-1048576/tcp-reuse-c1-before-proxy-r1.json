@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.21673,
+  "client_cpu_us_per_request": 337.86465477823504,
+  "client_involuntary_switches_per_request": 0.0004572473708276177,
+  "client_system_us_per_request": 229.67779301935684,
+  "client_user_us_per_request": 108.18686175887822,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000638709,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 1966.079,
+    "mean": 761.9453522328909,
+    "p50": 763.903,
+    "p90": 814.591,
+    "p99": 882.175
+  },
+  "requests": 6561,
+  "requests_per_second": 1312.0323986197418,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1267,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:36389",
+    "--identity",
+    "/tmp/base-http-client-identity-vykdggdg",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-vykdggdg",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7828,
+    "system_seconds": 2.638614,
+    "user_seconds": 0.749844
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:35819",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 432.86382217680125,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7828
+  },
+  "server_cpu_seconds_including_warmup": 6.0270030000000006
+}

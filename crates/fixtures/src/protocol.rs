@@ -7,7 +7,7 @@
 use crate::{Context, Latch, Scheduler, body};
 use base_http::{
     ClientContext, Fields, Method, Request, Response, ResponseMetadata, Status, Version,
-    body::{BodyError, BodyReader, BufferedBody, Frame, ReadableBody},
+    body::{BodyBuffer, BodyError, BodyReader, BufferedBody, End, Read, ReadableBody},
 };
 use base_http_server::{Handler, HandlerContext, ServerContext};
 use base_scheduler::Cancellation;
@@ -171,9 +171,16 @@ impl<'h> Handler<'h, ServerContext> for App {
             }
             (_, "/broken") => return Err(io::Error::other("simulated failure")),
             (_, "/incorrect-length") => {
+                // A wait, though released, is never ready to a try, so the
+                // writer sends the head before reading the short body.
+                let released = Latch::new();
+                released.release();
                 return Ok(Response::new(
                     Status::OK,
-                    Reply::Staged(Staged::new([Step::Data(b"Borked".to_vec())], Some(10))),
+                    Reply::Staged(Staged::new(
+                        [Step::Wait(released), Step::Data(b"Borked".to_vec())],
+                        Some(10),
+                    )),
                 ));
             }
             _ => text(Status::NOT_FOUND, "Not Found"),
@@ -185,15 +192,15 @@ impl<'h> Handler<'h, ServerContext> for App {
 /// A step of a [`Staged`] body.
 #[derive(Clone, Debug)]
 pub enum Step {
-    /// Produce a data frame.
+    /// Give this data.
     Data(Vec<u8>),
     /// Wait for a latch before producing anything further.
     Wait(Latch),
-    /// Produce a terminal trailer frame.
+    /// End the body with these trailers.
     Trailers(Fields),
 }
 
-/// A body producing scripted frames, waiting on latches between them, with an optional declared length that need not match its data.
+/// A body producing scripted steps, waiting on latches between them, with an optional declared length that need not match its data.
 #[derive(Clone, Debug)]
 pub struct Staged {
     steps: VecDeque<Step>,
@@ -206,6 +213,55 @@ impl Staged {
         Self {
             steps: steps.into_iter().collect(),
             length,
+        }
+    }
+}
+
+impl Staged {
+    // The steps before the next wait: up to `limit` bytes of data, with the
+    // end and any trailers when they follow it at once, trailers or the end,
+    // or the latch of a wait that is first. At a limit of 0 data waits, and a
+    // known end is reported.
+    fn ready(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Read, Latch> {
+        loop {
+            return match self.steps.pop_front() {
+                Some(Step::Wait(latch)) => {
+                    self.steps.push_front(Step::Wait(latch.clone()));
+                    Err(latch)
+                }
+                // Empty data adds nothing, which a read must not return.
+                Some(Step::Data(data)) if data.is_empty() => continue,
+                Some(Step::Data(data)) if limit == 0 => {
+                    self.steps.push_front(Step::Data(data));
+                    Ok(Read::more(0))
+                }
+                Some(Step::Data(mut data)) => {
+                    if data.len() > limit {
+                        self.steps.push_front(Step::Data(data.split_off(limit)));
+                    }
+                    let size = data.len();
+                    buffer.give(data);
+                    // The end, when no wait or data follows, comes with the
+                    // last data, as a body that knows it reports it.
+                    while let Some(Step::Data(data)) = self.steps.front()
+                        && data.is_empty()
+                    {
+                        self.steps.pop_front();
+                    }
+                    Ok(match self.steps.front() {
+                        None => Read::last(size, None),
+                        Some(Step::Trailers(_)) => {
+                            let Some(Step::Trailers(fields)) = self.steps.pop_front() else {
+                                unreachable!("the front step is the trailers")
+                            };
+                            Read::last(size, Some(fields))
+                        }
+                        Some(_) => Read::more(size),
+                    })
+                }
+                Some(Step::Trailers(fields)) => Ok(Read::last(0, Some(fields))),
+                None => Ok(Read::ended()),
+            };
         }
     }
 }
@@ -233,29 +289,38 @@ impl ReadableBody for Staged {
 
     async fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), BodyError> {
+    ) -> Result<Read, BodyError> {
         cancellation.check()?;
-        loop {
-            // Keep a wait queued until it completes, so a dropped read does not skip it.
-            if let Some(Step::Wait(latch)) = self.steps.front() {
-                latch.wait(cancellation).await?;
-            }
-            // A full frame can take nothing more in this read.
-            if frame.is_full() {
-                return Ok(());
-            }
-            match self.steps.pop_front() {
-                Some(Step::Wait(_)) => continue,
-                // Empty data adds nothing, which a read must not return.
-                Some(Step::Data(data)) if data.is_empty() => continue,
-                Some(Step::Data(data)) => frame.give(data),
-                Some(Step::Trailers(fields)) => frame.end(Some(fields)),
-                None => frame.end(None),
-            }
-            return Ok(());
+        // A limit of 0 returns at once, without waiting: a known end, or
+        // else nothing.
+        if limit == 0 {
+            return Ok(self.ready(buffer, 0).unwrap_or(Read::more(0)));
         }
+        loop {
+            // A wait that is first stays queued until it completes, so a
+            // dropped read does not skip it.
+            match self.ready(buffer, limit) {
+                Ok(read) => return Ok(read),
+                Err(latch) => {
+                    latch.wait(cancellation).await?;
+                    self.steps.pop_front();
+                }
+            }
+        }
+    }
+
+    fn try_read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        limit: usize,
+    ) -> Result<Option<Read>, BodyError> {
+        Ok(match self.ready(buffer, limit) {
+            Ok(read) if read.size != 0 || read.is_end() => Some(read),
+            _ => None,
+        })
     }
 }
 
@@ -290,20 +355,28 @@ impl Zeroes {
         }
     }
 
-    // Fill the frame's spare room with zeroes, or mark the end.
-    fn read(&mut self, frame: &mut Frame<'_>) {
+    // Fill the buffer's spare room with zeroes, at most `limit` bytes,
+    // returning what it read, or `None` when `limit` is 0 and the end is not
+    // reached.
+    fn read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Option<Read> {
+        let mut size = 0;
         if self.remaining != 0 {
-            let spare = frame.spare_up_to(usize::try_from(self.remaining).unwrap_or(usize::MAX));
-            let n = spare
-                .len()
-                .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
-            spare[..n].fill(0);
-            frame.filled(n);
-            self.remaining -= n as u64;
+            if limit == 0 {
+                return None;
+            }
+            let wanted = usize::try_from(self.remaining)
+                .unwrap_or(usize::MAX)
+                .min(limit);
+            let spare = buffer.spare_up_to(wanted);
+            size = spare.len().min(wanted);
+            spare[..size].fill(0);
+            buffer.filled(size);
+            self.remaining -= size as u64;
         }
-        if self.remaining == 0 {
-            frame.end(None);
-        }
+        Some(match self.remaining {
+            0 => Read::last(size, None),
+            _ => Read::more(size),
+        })
     }
 }
 
@@ -350,34 +423,36 @@ impl<B: ReadableBody> ReadableBody for Reply<B> {
 
     async fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), BodyError> {
+    ) -> Result<Read, BodyError> {
         match self {
-            Self::Buffered(body) => Ok(body.read(frame, cancellation).await?),
-            Self::Echo(body) | Self::Stream(body) => {
-                body.read(frame, cancellation).await.map_err(BodyError::new)
-            }
-            Self::Staged(body) => body.read(frame, cancellation).await,
+            Self::Buffered(body) => Ok(body.read(buffer, limit, cancellation).await?),
+            Self::Echo(body) | Self::Stream(body) => body
+                .read(buffer, limit, cancellation)
+                .await
+                .map_err(BodyError::new),
+            Self::Staged(body) => body.read(buffer, limit, cancellation).await,
             Self::Zeroes(body) => {
                 cancellation.check()?;
-                body.read(frame);
-                Ok(())
+                Ok(body.read(buffer, limit).unwrap_or(Read::more(0)))
             }
         }
     }
 
-    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, BodyError> {
+    fn try_read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        limit: usize,
+    ) -> Result<Option<Read>, BodyError> {
         match self {
-            Self::Buffered(body) => body.try_read(frame).map_err(Into::into),
-            Self::Echo(body) | Self::Stream(body) => body.try_read(frame).map_err(BodyError::new),
-            Self::Staged(_) => Ok(false),
-            // A full frame takes nothing, which is no progress.
-            Self::Zeroes(_) if frame.is_full() => Ok(false),
-            Self::Zeroes(body) => {
-                body.read(frame);
-                Ok(true)
+            Self::Buffered(body) => body.try_read(buffer, limit).map_err(Into::into),
+            Self::Echo(body) | Self::Stream(body) => {
+                body.try_read(buffer, limit).map_err(BodyError::new)
             }
+            Self::Staged(body) => body.try_read(buffer, limit),
+            Self::Zeroes(body) => Ok(body.read(buffer, limit)),
         }
     }
 }
@@ -522,7 +597,8 @@ async fn duplex<S: Scheduler, H: Borrow<App>>(
             }
             writer
                 .write(
-                    &mut Frame::from(duplex_data(offset, DUPLEX_CHUNK)),
+                    &mut BodyBuffer::from(duplex_data(offset, DUPLEX_CHUNK)),
+                    None,
                     &never(),
                 )
                 .await
@@ -540,17 +616,18 @@ async fn duplex<S: Scheduler, H: Borrow<App>>(
         assert_eq!(response.status, Status::OK);
         framing(response.body.may_have_trailers(), response.body.length());
         let mut echoed = Vec::new();
-        let mut frame = Frame::new();
+        let mut buffer = BodyBuffer::new();
         let read = loop {
-            match response.body.read(&mut frame, &never()).await {
-                Ok(()) => {
-                    while !frame.is_empty() {
-                        echoed.extend_from_slice(frame.data());
-                        frame.advance(frame.data().len());
+            match response.body.read(&mut buffer, usize::MAX, &never()).await {
+                Ok(next) => {
+                    while !buffer.is_empty() {
+                        echoed.extend_from_slice(buffer.data());
+                        let n = buffer.data().len();
+                        buffer.advance(n);
                     }
                     received.set(echoed.len() as u64);
                     progress.notify(usize::MAX);
-                    if frame.is_end() {
+                    if next.is_end() {
                         break Ok(());
                     }
                 }
@@ -707,10 +784,12 @@ pub async fn request_trailer<S: Scheduler, H: Borrow<App>>(context: &Context<'_,
             .expect("wait for the request");
         let mut trailers = Fields::new();
         trailers.add("etag", "abcd").expect("valid field");
-        let mut end = Frame::new();
-        end.end(Some(trailers));
         writer
-            .write(&mut end, &never())
+            .write(
+                &mut BodyBuffer::new(),
+                Some(End::with_trailers(trailers)),
+                &never(),
+            )
             .await
             .expect("write the request trailer");
     };
@@ -744,15 +823,15 @@ pub async fn response_trailer<S: Scheduler, H: Borrow<App>>(context: &Context<'_
     assert_eq!(response.status, Status::OK);
     assert!(response.fields.contains("trailer"));
     assert!(!response.fields.contains("etag"));
-    let mut frame = Frame::new();
-    response
+    let mut buffer = BodyBuffer::new();
+    let read = response
         .body
-        .read(&mut frame, &never())
+        .read(&mut buffer, usize::MAX, &never())
         .await
         .expect("read data");
     assert!(
-        frame.data() == b"response trailer" && !frame.is_end(),
-        "unexpected frame: {frame:?}"
+        buffer.data() == b"response trailer" && read == Read::more(16),
+        "unexpected read: {buffer:?}, {read:?}"
     );
     app.release_response();
     let collected = body::collect(&mut response.body, &never())

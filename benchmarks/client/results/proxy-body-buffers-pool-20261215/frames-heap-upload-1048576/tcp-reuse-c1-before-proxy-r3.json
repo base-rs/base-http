@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.199127,
+  "client_cpu_us_per_request": 341.69157862026105,
+  "client_involuntary_switches_per_request": 0.001243008079552517,
+  "client_system_us_per_request": 228.57411435674328,
+  "client_user_us_per_request": 113.11746426351772,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000297199,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 4448.255,
+    "mean": 776.6791398384095,
+    "p50": 772.607,
+    "p90": 826.367,
+    "p99": 1143.807
+  },
+  "requests": 6436,
+  "requests_per_second": 1287.1234936369628,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1270,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:54229",
+    "--identity",
+    "/tmp/base-http-client-identity-tbgb_deo",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-tbgb_deo",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7706,
+    "system_seconds": 2.615541,
+    "user_seconds": 0.746414
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:35147",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 436.27757591487153,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7706
+  },
+  "server_cpu_seconds_including_warmup": 5.960117000000025
+}

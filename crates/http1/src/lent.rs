@@ -14,7 +14,7 @@ use crate::{Error, Exchange, RequestReader, input::BodyState};
 use base_endpoint::stream::ReadableStream;
 use base_http::{
     Request,
-    body::{Frame, ReadableBody},
+    body::{BodyBuffer, Read, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use std::{
@@ -304,33 +304,29 @@ impl<R: ReadableStream + Send> ReadableBody for LentBody<R> {
     }
     async fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), Error> {
+    ) -> Result<Read, Error> {
         cancellation.check()?;
         // A finished body needs no input, which its connection may already
         // have taken back for the next request.
         // Settled input has no lane, and its body has ended.
         match &self.lane {
             Some(lane) if !self.state.is_finished() => {
-                lane.read(&mut self.state, frame, cancellation).await
+                lane.read(&mut self.state, buffer, limit, cancellation)
+                    .await
             }
-            _ => {
-                frame.end(None);
-                Ok(())
-            }
+            _ => Ok(Read::ended()),
         }
     }
-    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Error> {
+    fn try_read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, Error> {
         match &self.lane {
             Some(lane) if !self.state.is_finished() => {
                 let mut input = lane.borrow()?;
-                self.state.try_read(input.reader(), frame)
+                self.state.try_read(input.reader(), buffer, limit)
             }
-            _ => {
-                frame.end(None);
-                Ok(true)
-            }
+            _ => Ok(Some(Read::ended())),
         }
     }
 }
@@ -393,17 +389,18 @@ impl<R: ReadableStream> Lane<R> {
         })
     }
 
-    /// Read one frame with the borrowed input, stopping if the connection
+    /// Read once with the borrowed input, stopping if the connection
     /// takes it back meanwhile. A stopped read loses no input.
     async fn read(
         &self,
         state: &mut BodyState,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), Error> {
+    ) -> Result<Read, Error> {
         let mut input = self.borrow()?;
         let slot = input.slot;
-        let mut read = pin!(state.read(input.reader(), frame, cancellation));
+        let mut read = pin!(state.read(input.reader(), buffer, limit, cancellation));
         poll_fn(|cx| {
             if let Poll::Ready(result) = read.as_mut().poll(cx) {
                 return Poll::Ready(result);
@@ -486,10 +483,10 @@ mod tests {
         assert_eq!(body.length(), Some(5));
         assert!(!body.may_have_trailers());
         assert!(!body.is_empty());
-        let mut frame = Frame::new();
-        block_on(body.read(&mut frame, &Cancellation::never())).unwrap();
-        assert_eq!(frame.data(), b"hello");
-        assert!(frame.is_end());
+        let mut buffer = BodyBuffer::new();
+        let next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
+        assert_eq!(buffer.data(), b"hello");
+        assert!(next.is_end());
         assert!(body.is_empty());
     }
 
@@ -519,18 +516,19 @@ mod tests {
         }
         // The input has returned, so closing again changes nothing.
         body.close(None);
-        let mut frame = Frame::new();
-        block_on(body.read(&mut frame, &never)).unwrap();
-        assert!(frame.is_end() && frame.is_empty());
+        let mut buffer = BodyBuffer::new();
+        let next = block_on(body.read(&mut buffer, usize::MAX, &never)).unwrap();
+        assert!(next.is_end() && buffer.is_empty());
     }
 
     #[test]
     fn taken_back_input_lends_no_further_bodies() {
         let (mut input, mut body) = lend(POST);
         block_on(input.reclaim());
-        let closed = block_on(body.read(&mut Frame::new(), &Cancellation::never()))
-            .err()
-            .unwrap();
+        let closed =
+            block_on(body.read(&mut BodyBuffer::new(), usize::MAX, &Cancellation::never()))
+                .err()
+                .unwrap();
         assert_eq!(closed.to_string(), Error::Closed.to_string());
         assert!(!input.is_reusable());
         let refused = block_on(input.read_request(&Cancellation::never()))
@@ -548,7 +546,7 @@ mod tests {
         let (mut input, mut body) = lend(POST);
         let cancelled = Cancellation::new();
         cancelled.cancel();
-        let read = block_on(body.read(&mut Frame::new(), &cancelled))
+        let read = block_on(body.read(&mut BodyBuffer::new(), usize::MAX, &cancelled))
             .err()
             .unwrap();
         assert_eq!(read.to_string(), Error::Cancelled.to_string());
@@ -632,21 +630,28 @@ mod tests {
     #[test]
     fn a_lent_body_reads_buffered_input_synchronously() {
         let (mut input, mut body) = lend(CHUNKED);
-        let mut frame = Frame::new();
-        assert!(body.try_read(&mut frame).unwrap());
-        assert_eq!((frame.data(), frame.is_end()), (&b"hello"[..], false));
-        frame.advance(5);
+        let mut buffer = BodyBuffer::new();
+        assert_eq!(
+            body.try_read(&mut buffer, usize::MAX).unwrap(),
+            Some(Read::more(5))
+        );
+        assert_eq!(buffer.data(), b"hello");
+        buffer.advance(5);
         // The last chunk and the trailer section end the body synchronously.
-        assert!(body.try_read(&mut frame).unwrap());
-        assert!(frame.is_empty() && frame.is_end());
-        let trailers = frame.take_trailers().expect("the trailer section");
-        assert_eq!(trailers.values("x-tail").next(), Some(&b"1"[..]));
+        let trailers = base_http::Fields::try_from_pairs([("X-Tail", "1")]).unwrap();
+        assert_eq!(
+            body.try_read(&mut buffer, usize::MAX).unwrap(),
+            Some(Read::last(0, Some(trailers)))
+        );
+        assert!(buffer.is_empty());
         // After the end, a synchronous read ends the body again, though the
         // connection has taken its input back.
         block_on(input.returned(&Cancellation::never())).unwrap();
-        frame.reset();
-        assert!(body.try_read(&mut frame).unwrap());
-        assert!(frame.is_empty() && frame.is_end());
+        assert_eq!(
+            body.try_read(&mut buffer, usize::MAX).unwrap(),
+            Some(Read::ended())
+        );
+        assert!(buffer.is_empty());
         assert!(input.is_reusable());
     }
 
@@ -654,12 +659,12 @@ mod tests {
     fn a_lent_body_without_buffered_input_reads_nothing_synchronously() {
         let (mut input, mut body) =
             lend(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n");
-        let mut frame = Frame::new();
-        assert!(!body.try_read(&mut frame).unwrap());
-        assert!(frame.is_empty() && !frame.is_end());
+        let mut buffer = BodyBuffer::new();
+        assert!(body.try_read(&mut buffer, usize::MAX).unwrap().is_none());
+        assert!(buffer.is_empty());
         // Once the connection takes the input back, a synchronous read fails.
         block_on(input.reclaim());
-        let closed = body.try_read(&mut frame).err().unwrap();
+        let closed = body.try_read(&mut buffer, usize::MAX).err().unwrap();
         assert_eq!(closed.to_string(), Error::Closed.to_string());
     }
 
@@ -668,13 +673,15 @@ mod tests {
         let (mut input, mut body) = lend(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
         // Settled input is never lent, so the connection holds it already.
         assert!(input.input().is_some());
-        let mut frame = Frame::new();
-        assert!(body.try_read(&mut frame).unwrap());
-        assert!(frame.is_empty() && frame.is_end());
+        let mut buffer = BodyBuffer::new();
+        assert_eq!(
+            body.try_read(&mut buffer, usize::MAX).unwrap(),
+            Some(Read::ended())
+        );
+        assert!(buffer.is_empty());
         body.close(None);
-        frame.reset();
-        block_on(body.read(&mut frame, &Cancellation::never())).unwrap();
-        assert!(frame.is_empty() && frame.is_end());
+        let next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
+        assert!(buffer.is_empty() && next.is_end());
         // The input ended cleanly, so no further request follows.
         assert!(
             block_on(input.read_request(&Cancellation::never()))
@@ -712,9 +719,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut body = request.body;
-        let mut frame = Frame::new();
+        let mut buffer = BodyBuffer::new();
         block_on(async {
-            let mut read = pin!(body.read(&mut frame, &never));
+            let mut read = pin!(body.read(&mut buffer, usize::MAX, &never));
             // The read borrows the input and waits for the transport.
             assert!(poll_once(read.as_mut()).await.is_none());
             let mut reclaim = pin!(input.reclaim());
@@ -724,8 +731,10 @@ mod tests {
             assert_eq!(closed.to_string(), Error::Closed.to_string());
             reclaim.await;
         });
-        assert!(frame.is_empty() && !frame.is_end());
-        let closed = block_on(body.read(&mut frame, &never)).err().unwrap();
+        assert!(buffer.is_empty());
+        let closed = block_on(body.read(&mut buffer, usize::MAX, &never))
+            .err()
+            .unwrap();
         assert_eq!(closed.to_string(), Error::Closed.to_string());
         assert!(!input.is_reusable());
     }
@@ -736,7 +745,10 @@ mod tests {
         block_on(input.discard(&Cancellation::never())).unwrap();
         let reader = input.input().expect("the input rests with the connection");
         assert!(reader.has_ended() && reader.is_poisoned());
-        let closed = body.try_read(&mut Frame::new()).err().unwrap();
+        let closed = body
+            .try_read(&mut BodyBuffer::new(), usize::MAX)
+            .err()
+            .unwrap();
         assert_eq!(closed.to_string(), Error::Closed.to_string());
     }
 }

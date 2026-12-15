@@ -4,7 +4,7 @@
 use crate::support::{exchange, failing_output, is_invalid, is_io, output, unflushable_output};
 use base_http::{
     Fields, InterimHandler, Protocol, Response, ResponseMetadata, Status, Version,
-    body::{BufferedBody, Frame, ReadableBody},
+    body::{BodyBuffer, BufferedBody, Read, ReadableBody},
 };
 use base_http1::Error;
 use base_scheduler::Cancellation;
@@ -53,19 +53,29 @@ impl ReadableBody for Script {
         self.length
     }
     fn close(&mut self, _: Option<io::Error>) {}
-    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), io::Error> {
+    async fn read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, io::Error> {
         if std::mem::take(&mut self.suspend) {
             yield_now().await;
         }
-        // Cancellation can arrive while the body is producing a frame.
+        // Cancellation can arrive while the body is producing data.
         if let Some(cancellation) = &self.cancel {
             cancellation.cancel();
         }
-        match self.steps.pop_front().unwrap_or(Ok(Step::End(None)))? {
-            Step::Data(data) => frame.give(data),
-            Step::End(trailers) => frame.end(trailers),
-        }
-        Ok(())
+        Ok(
+            match self.steps.pop_front().unwrap_or(Ok(Step::End(None)))? {
+                Step::Data(data) => {
+                    let size = data.len();
+                    buffer.give(data);
+                    Read::more(size)
+                }
+                Step::End(trailers) => Read::last(0, trailers),
+            },
+        )
     }
 }
 
@@ -347,9 +357,9 @@ fn output_failures_at_each_flush_point_are_reported() {
 
 #[test]
 fn cancellation_during_a_body_read_is_reported_as_cancellation() {
-    for frame in [data(b"late"), Err(io::Error::other("stopped"))] {
+    for step in [data(b"late"), Err(io::Error::other("stopped"))] {
         let cancellation = Cancellation::new();
-        let mut body = Script::new([frame]);
+        let mut body = Script::new([step]);
         body.cancel = Some(cancellation.clone());
         let mut response = Response::new(Status::OK, body);
         let (mut output, _) = output();
@@ -462,7 +472,7 @@ fn bodyless_responses_skip_the_trailer_rule() {
     }
 }
 
-// Tunnel output after a successful CONNECT is raw bytes, not an HTTP/1.0 body, so a trailer frame is refused rather than dropped.
+// Tunnel output after a successful CONNECT is raw bytes, not an HTTP/1.0 body, so trailers are refused rather than dropped.
 #[test]
 fn http_10_tunnels_refuse_trailers() {
     let mut response = Response::new(
@@ -546,4 +556,151 @@ fn an_interim_continue_is_sent_once() {
         *bytes.lock().unwrap(),
         b"HTTP/1.1 103 Early Hints\r\nlink: </style.css>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: upgrade\r\n\r\n"
     );
+}
+
+// A body whose one read adds `added` bytes and reports `reported`, with the
+// end, or, when it is not `last`, with more to follow. When it `waits`, a
+// ready read of one byte comes first, so the writer sends a batch before the
+// misreporting read, which only `read` performs. When it `hides` its data,
+// a ready read adds it and reports that nothing was ready.
+struct Misreporting {
+    added: usize,
+    reported: usize,
+    last: bool,
+    length: Option<u64>,
+    waits: bool,
+    hides: bool,
+    started: bool,
+}
+
+impl Misreporting {
+    fn misreport(&mut self, buffer: &mut BodyBuffer) -> Read {
+        buffer.extend(&vec![b'z'; self.added]);
+        let end = self.last.then(base_http::body::End::default);
+        Read {
+            size: self.reported,
+            end,
+        }
+    }
+}
+
+impl ReadableBody for Misreporting {
+    type Error = io::Error;
+    fn length(&self) -> Option<u64> {
+        self.length
+    }
+    fn may_have_trailers(&self) -> bool {
+        false
+    }
+    fn close(&mut self, _: Option<io::Error>) {}
+    fn try_read(&mut self, buffer: &mut BodyBuffer, _: usize) -> Result<Option<Read>, io::Error> {
+        if self.hides {
+            buffer.extend(&vec![b'z'; self.added]);
+            return Ok(None);
+        }
+        if !self.waits {
+            return Ok(Some(self.misreport(buffer)));
+        }
+        if !std::mem::replace(&mut self.started, true) {
+            buffer.extend(b"a");
+            return Ok(Some(Read::more(1)));
+        }
+        Ok(None)
+    }
+    async fn read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, io::Error> {
+        Ok(self.misreport(buffer))
+    }
+}
+
+// A body that misreports what it added, or adds nothing without ending,
+// fails the response rather than framing data it cannot place or spinning,
+// and the connection is not kept.
+#[test]
+fn a_body_misreporting_its_reads_fails_the_response() {
+    // A body of a known length of at most 1 KiB is read straight after the
+    // head, and one longer, or of no known length, into the body buffer.
+    for (added, reported, last, length, waits, hides) in [
+        (10, 5, true, Some(5), false, false),
+        (10, 5, true, None, false, false),
+        (5, 10, true, Some(10), false, false),
+        (5, 10, false, None, false, false),
+        (0, 0, false, None, false, false),
+        (0, 0, false, Some(4), false, false),
+        (10, 5, true, Some(6), true, false),
+        (5, 10, true, Some(11), true, false),
+        (0, 0, false, Some(4), true, false),
+        (4, 0, false, Some(4), false, true),
+        (4, 0, false, Some(4096), false, true),
+    ] {
+        let body = Misreporting {
+            added,
+            reported,
+            last,
+            length,
+            waits,
+            hides,
+            started: false,
+        };
+        let (mut output, bytes) = output();
+        let result = block_on(output.write_response(
+            &exchange(GET),
+            &mut Response::new(Status::OK, body),
+            &Cancellation::never(),
+        ));
+        let reason = if added == 0 {
+            "body read added nothing and did not end"
+        } else {
+            "body read reported other than it added"
+        };
+        assert!(is_invalid(result, reason), "{added} {reported}");
+        assert!(!output.is_usable());
+        // Nothing of the body was sent before the head.
+        let sent = bytes.lock().unwrap().clone();
+        assert!(sent.is_empty() || sent.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    }
+}
+
+// A body whose ready read fails.
+struct FailingTry;
+
+impl ReadableBody for FailingTry {
+    type Error = io::Error;
+    fn length(&self) -> Option<u64> {
+        Some(4)
+    }
+    fn may_have_trailers(&self) -> bool {
+        false
+    }
+    fn close(&mut self, _: Option<io::Error>) {}
+    fn try_read(&mut self, _: &mut BodyBuffer, _: usize) -> Result<Option<Read>, io::Error> {
+        Err(io::Error::other("ready read failed"))
+    }
+    async fn read(
+        &mut self,
+        _: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, io::Error> {
+        unreachable!("the ready read failed")
+    }
+}
+
+// A short body whose ready read fails, while the head waits in the batch,
+// fails the response with the body's error and sends nothing.
+#[test]
+fn a_short_body_failing_its_ready_read_fails_the_response() {
+    let (mut output, bytes) = output();
+    let result = block_on(output.write_response(
+        &exchange(GET),
+        &mut Response::new(Status::OK, FailingTry),
+        &Cancellation::never(),
+    ));
+    assert!(matches!(result, Err(base_http1::Error::Body(_))));
+    assert!(!output.is_usable());
+    assert!(bytes.lock().unwrap().is_empty());
 }

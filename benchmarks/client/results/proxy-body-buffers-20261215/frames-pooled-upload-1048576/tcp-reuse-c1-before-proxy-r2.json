@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.077668,
+  "client_cpu_us_per_request": 351.31349340547854,
+  "client_involuntary_switches_per_request": 0.016063577950625633,
+  "client_system_us_per_request": 241.45248562732496,
+  "client_user_us_per_request": 109.86100777815354,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000174925,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 6729.727,
+    "mean": 845.228499154549,
+    "p50": 797.183,
+    "p90": 1102.847,
+    "p99": 1236.991
+  },
+  "requests": 5914,
+  "requests_per_second": 1182.7586211896378,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1115,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:57425",
+    "--identity",
+    "/tmp/base-http-client-identity-qa9a3vk1",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-qa9a3vk1",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7029,
+    "system_seconds": 2.420207,
+    "user_seconds": 0.698874
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:34025",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 443.74462939251674,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7029
+  },
+  "server_cpu_seconds_including_warmup": 5.883113999999992
+}

@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.3433840000000004,
+  "client_cpu_us_per_request": 294.765283018868,
+  "client_involuntary_switches_per_request": 0.004276729559748427,
+  "client_system_us_per_request": 158.67572327044027,
+  "client_user_us_per_request": 136.08955974842766,
+  "client_voluntary_switches_per_request": 0.48779874213836477,
+  "concurrency": 32,
+  "elapsed_seconds": 5.009990346,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 39550.975,
+    "mean": 20129.7760281761,
+    "p50": 28491.775,
+    "p90": 30081.023,
+    "p99": 32751.615
+  },
+  "requests": 7950,
+  "requests_per_second": 1586.8294050401348,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1607,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:50783",
+    "--identity",
+    "/tmp/base-http-client-identity-4itpofqt",
+    "--concurrency",
+    "32",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-4itpofqt",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 9557,
+    "system_seconds": 3.716392,
+    "user_seconds": 0.984624
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:43343",
+    "--concurrency",
+    "32"
+  ],
+  "proxy_cpu_us_per_request": 491.8924348644972,
+  "server": {
+    "connections": 32,
+    "failures": 0,
+    "requests": 9557
+  },
+  "server_cpu_seconds_including_warmup": 8.446964000000008
+}

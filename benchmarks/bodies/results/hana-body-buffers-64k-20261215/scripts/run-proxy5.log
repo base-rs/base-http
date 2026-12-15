@@ -1,0 +1,24 @@
+falcon: inactive
+ 09:27:11 up 40 days, 23:50,  5 users,  load average: 0.63, 0.92, 0.79
+done frames-heap-hello
+done frames-heap-response-1048576
+done frames-heap-upload-1048576
+done frames-heap-upload-chunked-1048576
+done frames-heap-both-65536
+done buffers-heap-hello
+done buffers-heap-response-1048576
+done buffers-heap-upload-1048576
+done buffers-heap-upload-chunked-1048576
+done buffers-heap-both-65536
+done frames-pooled-hello
+done frames-pooled-response-1048576
+done frames-pooled-upload-1048576
+done frames-pooled-upload-chunked-1048576
+done frames-pooled-both-65536
+done buffers-pooled-hello
+done buffers-pooled-response-1048576
+done buffers-pooled-upload-1048576
+done buffers-pooled-upload-chunked-1048576
+done buffers-pooled-both-65536
+finished
+falcon: active

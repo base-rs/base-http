@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.201891,
+  "client_cpu_us_per_request": 351.57129171323646,
+  "client_involuntary_switches_per_request": 0.0007983394539358135,
+  "client_system_us_per_request": 228.65128532652085,
+  "client_user_us_per_request": 122.92000638671563,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000448837,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 2338.815,
+    "mean": 798.1531457767837,
+    "p50": 796.159,
+    "p90": 865.279,
+    "p99": 980.991
+  },
+  "requests": 6263,
+  "requests_per_second": 1252.487567447538,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1178,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:40693",
+    "--identity",
+    "/tmp/base-http-client-identity-qkmkjjd2",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-qkmkjjd2",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7441,
+    "system_seconds": 2.628172,
+    "user_seconds": 0.834076
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:45397",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 465.29337454643195,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7441
+  },
+  "server_cpu_seconds_including_warmup": 5.976445000000012
+}

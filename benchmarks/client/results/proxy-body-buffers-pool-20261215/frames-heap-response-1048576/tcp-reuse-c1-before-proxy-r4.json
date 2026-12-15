@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 3.141486,
+  "client_cpu_us_per_request": 359.3966365404416,
+  "client_involuntary_switches_per_request": 0.000343210159020707,
+  "client_system_us_per_request": 180.94874728291958,
+  "client_user_us_per_request": 178.44788925752204,
+  "client_voluntary_switches_per_request": 30.870266559890172,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000325983,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 937.471,
+    "mean": 571.9116586202952,
+    "p50": 560.639,
+    "p90": 613.887,
+    "p99": 665.087
+  },
+  "requests": 8741,
+  "requests_per_second": 1748.0860307342887,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1712,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:49005",
+    "--identity",
+    "/tmp/base-http-client-identity-tnbptdss",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--payload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-tnbptdss",
+    "--payload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 10453,
+    "system_seconds": 3.106417,
+    "user_seconds": 0.823369
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:43277",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 375.9481488567875,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 10453
+  },
+  "server_cpu_seconds_including_warmup": 1.3613069999999823
+}

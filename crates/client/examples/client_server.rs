@@ -6,7 +6,7 @@
 use base_endpoint::{AddressEndpoint, BindEndpoint, BindOptions};
 use base_http::{
     Method, Request, RequestMetadata, Response, Status,
-    body::{BufferedBody, Frame, ReadableBody},
+    body::{BodyBuffer, BufferedBody, ReadableBody},
 };
 use base_http_client::{Client, Endpoint};
 use base_http_server::{Handler, ServerContext};
@@ -160,15 +160,15 @@ async fn print_response<B: ReadableBody>(
     cancellation: &Cancellation,
 ) -> Result<()> {
     println!("Response: {}", response.status);
-    let mut frame = Frame::new();
+    let mut buffer = BodyBuffer::new();
     loop {
-        response.read(&mut frame, cancellation).await?;
-        while !frame.is_empty() {
-            let data = frame.data();
+        let next = response.read(&mut buffer, usize::MAX, cancellation).await?;
+        while !buffer.is_empty() {
+            let data = buffer.data();
             print!("{}", String::from_utf8_lossy(data));
-            frame.advance(data.len());
+            buffer.advance(data.len());
         }
-        if frame.is_end() {
+        if next.is_end() {
             break;
         }
     }

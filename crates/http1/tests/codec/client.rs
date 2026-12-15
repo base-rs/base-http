@@ -8,7 +8,7 @@ use crate::{
 use base_http::{
     Fields, InterimResponses, Method, Protocol, Request, RequestMetadata, ResponseMetadata,
     Version,
-    body::{BodyReader, BufferedBody, Frame, ReadableBody},
+    body::{BodyBuffer, BodyReader, BufferedBody, End, Read, ReadableBody},
 };
 use base_http1::{Error, Options, RequestWriter, ResponseReader};
 use base_scheduler::{
@@ -35,6 +35,8 @@ struct Wire {
     writes: usize,
     write_failures: usize,
     flush_failures: usize,
+    // Writes wait forever while set.
+    stalled: bool,
 }
 
 #[derive(Clone, Default)]
@@ -53,12 +55,18 @@ impl Output {
     fn fail_flushes(&self, count: usize) {
         self.0.lock().unwrap().flush_failures = count;
     }
+    fn stall(&self, stalled: bool) {
+        self.0.lock().unwrap().stalled = stalled;
+    }
 }
 
 impl SocketStreamWriter for Output {
     type Buffer = Vec<u8>;
     async fn write(&mut self, bytes: &[u8], cancellation: &Cancellation) -> OperationResult<usize> {
         cancellation.check()?;
+        if self.0.lock().unwrap().stalled {
+            std::future::pending::<()>().await;
+        }
         let mut wire = self.0.lock().unwrap();
         if wire.write_failures > 0 {
             wire.write_failures -= 1;
@@ -149,16 +157,9 @@ fn not_active(result: Result<(), Error>) -> bool {
     matches!(result, Err(Error::Invalid("request output is not active")))
 }
 
-// A frame holding `bytes`, as a producer writes data.
-fn data(bytes: &[u8]) -> Frame<'static> {
-    Frame::from(bytes.to_vec())
-}
-
-// An empty frame that ends the body.
-fn end() -> Frame<'static> {
-    let mut frame = Frame::new();
-    frame.end(None);
-    frame
+// A buffer holding `bytes`, as a producer writes data.
+fn data(bytes: &[u8]) -> BodyBuffer {
+    BodyBuffer::from(bytes.to_vec())
 }
 
 #[test]
@@ -378,7 +379,7 @@ fn the_body_length_overrides_a_contradicted_typed_declaration() {
             .await
             .unwrap();
         producer
-            .write(&mut trailer(), &Cancellation::never())
+            .write(&mut BodyBuffer::new(), trailer(), &Cancellation::never())
             .await
             .unwrap();
         let mut post = Request::new(Method::POST, "/", body);
@@ -396,16 +397,14 @@ fn the_body_length_overrides_a_contradicted_typed_declaration() {
     });
 }
 
-// An empty frame that ends the body with a trailer.
-fn trailer() -> Frame<'static> {
-    let mut frame = Frame::new();
-    frame.end(Some(fields(&[("x-digest", b"1")])));
-    frame
+// The end of a body, with a trailer.
+fn trailer() -> Option<End> {
+    Some(End::with_trailers(fields(&[("x-digest", b"1")])))
 }
 
-// With nothing batched, an imperative write sends a frame's data from where it is, in one write: a chunk's framing is put around data in a writing frame's own buffer, while given data, or a frame without room in front, is copied with its framing, and a chunked body's last data is batched with its end.
+// With nothing batched, an imperative write sends a buffer's data from where it is, in one write: a chunk's framing is put around data in a writing buffer's own buffer, while given data, or a buffer without room in front, is copied with its framing, and a chunked body's last data is batched with its end.
 #[test]
-fn imperative_writes_send_from_the_frame_when_nothing_is_batched() {
+fn imperative_writes_send_from_the_buffer_when_nothing_is_batched() {
     block_on(async {
         let never = Cancellation::never();
         let mut metadata = RequestMetadata::new(Method::POST);
@@ -414,18 +413,23 @@ fn imperative_writes_send_from_the_frame_when_nothing_is_batched() {
         let (mut writer, output) = request_writer();
         writer.begin_request(&metadata, &never).await.unwrap();
         let (head, writes) = (output.bytes(), output.writes());
-        let mut frame = Frame::new();
-        frame.extend(b"hello");
-        writer.write(&mut frame, &never).await.unwrap();
-        assert!(frame.is_empty());
-        writer.write(&mut data(b"given"), &never).await.unwrap();
-        let mut plain = Frame::new();
+        let mut buffer = BodyBuffer::new();
+        buffer.extend(b"hello");
+        writer.write(&mut buffer, None, &never).await.unwrap();
+        assert!(buffer.is_empty());
+        writer
+            .write(&mut data(b"given"), None, &never)
+            .await
+            .unwrap();
+        let mut plain = BodyBuffer::new();
         plain.extend(b"plain");
-        writer.write(&mut plain, &never).await.unwrap();
-        let mut last = Frame::new();
+        writer.write(&mut plain, None, &never).await.unwrap();
+        let mut last = BodyBuffer::new();
         last.extend(b"last");
-        last.end(None);
-        writer.write(&mut last, &never).await.unwrap();
+        writer
+            .write(&mut last, Some(End::default()), &never)
+            .await
+            .unwrap();
         assert_eq!(output.writes() - writes, 4);
         assert_eq!(
             &output.bytes()[head.len()..],
@@ -437,22 +441,26 @@ fn imperative_writes_send_from_the_frame_when_nothing_is_batched() {
         metadata.content_length = Some(10);
         writer.begin_request(&metadata, &never).await.unwrap();
         let (head, writes) = (output.bytes(), output.writes());
-        writer.write(&mut data(b"given"), &never).await.unwrap();
-        let mut owned = Frame::new();
+        writer
+            .write(&mut data(b"given"), None, &never)
+            .await
+            .unwrap();
+        let mut owned = BodyBuffer::new();
         owned.extend(b"owned");
-        owned.end(None);
-        writer.write(&mut owned, &never).await.unwrap();
+        writer
+            .write(&mut owned, Some(End::default()), &never)
+            .await
+            .unwrap();
         assert_eq!(output.writes() - writes, 2);
         assert_eq!(&output.bytes()[head.len()..], "givenowned");
         assert!(writer.is_reusable());
 
         // Its end is checked once its last data is sent.
         writer.begin_request(&metadata, &never).await.unwrap();
-        let mut short = Frame::new();
+        let mut short = BodyBuffer::new();
         short.extend(b"short");
-        short.end(None);
         assert!(matches!(
-            writer.write(&mut short, &never).await,
+            writer.write(&mut short, Some(End::default()), &never).await,
             Err(Error::LengthMismatch)
         ));
     });
@@ -465,7 +473,10 @@ fn http_10_requests_send_known_length_bodies_and_drop_their_trailers() {
         let never = Cancellation::never();
         let (body, mut producer) = BodyReader::with_length(64, 4, 2);
         producer.write_all(b"hi", &never).await.unwrap();
-        producer.write(&mut trailer(), &never).await.unwrap();
+        producer
+            .write(&mut BodyBuffer::new(), trailer(), &never)
+            .await
+            .unwrap();
         assert!(body.may_have_trailers());
         let mut post = Request::new(Method::POST, "/", body);
         post.authority = Some("example".into());
@@ -505,8 +516,11 @@ fn http_10_requests_send_known_length_bodies_and_drop_their_trailers() {
         metadata.content_length = Some(2);
         let (mut writer, output) = request_writer();
         writer.begin_request(&metadata, &never).await.unwrap();
-        writer.write(&mut data(b"hi"), &never).await.unwrap();
-        writer.write(&mut trailer(), &never).await.unwrap();
+        writer.write(&mut data(b"hi"), None, &never).await.unwrap();
+        writer
+            .write(&mut BodyBuffer::new(), trailer(), &never)
+            .await
+            .unwrap();
         assert_eq!(
             output.bytes(),
             "POST / HTTP/1.0\r\nContent-Length: 2\r\n\r\nhi"
@@ -522,7 +536,10 @@ fn http_11_requests_of_known_length_drop_their_trailers() {
         let never = Cancellation::never();
         let (body, mut producer) = BodyReader::with_length(64, 4, 2);
         producer.write_all(b"hi", &never).await.unwrap();
-        producer.write(&mut trailer(), &never).await.unwrap();
+        producer
+            .write(&mut BodyBuffer::new(), trailer(), &never)
+            .await
+            .unwrap();
         let mut post = Request::new(Method::POST, "/", body);
         post.authority = Some("example".into());
         let (mut writer, output) = request_writer();
@@ -540,8 +557,11 @@ fn http_11_requests_of_known_length_drop_their_trailers() {
         metadata.fields = fields(&[("Trailer", b"x-digest")]);
         let (mut writer, output) = request_writer();
         writer.begin_request(&metadata, &never).await.unwrap();
-        writer.write(&mut data(b"hi"), &never).await.unwrap();
-        writer.write(&mut trailer(), &never).await.unwrap();
+        writer.write(&mut data(b"hi"), None, &never).await.unwrap();
+        writer
+            .write(&mut BodyBuffer::new(), trailer(), &never)
+            .await
+            .unwrap();
         assert_eq!(
             output.bytes(),
             "POST / HTTP/1.1\r\nTrailer: x-digest\r\nHost: example\r\nContent-Length: 2\r\n\r\nhi"
@@ -558,18 +578,25 @@ fn http_11_requests_of_known_length_drop_their_trailers() {
 
         // Dropped trailers are still validated.
         writer.begin_request(&metadata, &never).await.unwrap();
-        writer.write(&mut data(b"hi"), &never).await.unwrap();
-        let mut forbidden = Frame::new();
-        forbidden.end(Some(fields(&[("content-length", b"2")])));
-        assert!(writer.write(&mut forbidden, &never).await.is_err());
+        writer.write(&mut data(b"hi"), None, &never).await.unwrap();
+        let forbidden = Some(End::with_trailers(fields(&[("content-length", b"2")])));
+        assert!(
+            writer
+                .write(&mut BodyBuffer::new(), forbidden, &never)
+                .await
+                .is_err()
+        );
         assert!(!writer.is_reusable());
 
         // Without a length the request is chunked and keeps its trailers.
         metadata.content_length = None;
         let (mut writer, output) = request_writer();
         writer.begin_request(&metadata, &never).await.unwrap();
-        writer.write(&mut data(b"hi"), &never).await.unwrap();
-        writer.write(&mut trailer(), &never).await.unwrap();
+        writer.write(&mut data(b"hi"), None, &never).await.unwrap();
+        writer
+            .write(&mut BodyBuffer::new(), trailer(), &never)
+            .await
+            .unwrap();
         assert!(
             output
                 .bytes()
@@ -739,7 +766,7 @@ fn request_output_failures_and_cancellation_retire_the_lane() {
 }
 
 #[test]
-fn failed_request_heads_never_accept_body_frames() {
+fn failed_request_heads_never_accept_body_writes() {
     block_on(async {
         let metadata = request(Method::POST, b"").metadata;
         let cancelled = Cancellation::new();
@@ -752,12 +779,12 @@ fn failed_request_heads_never_accept_body_frames() {
         assert!(writer.is_reusable());
         assert!(not_active(
             writer
-                .write(&mut data(b"abc"), &Cancellation::never())
+                .write(&mut data(b"abc"), None, &Cancellation::never())
                 .await
         ));
         assert!(output.bytes().is_empty());
 
-        // Each transport failure is transient, so frames accepted after the failed head would reach the wire.
+        // Each transport failure is transient, so body data accepted after the failed head would reach the wire.
         let (mut writer, output) = request_writer();
         output.fail_writes(1);
         assert!(matches!(
@@ -768,7 +795,7 @@ fn failed_request_heads_never_accept_body_frames() {
         ));
         assert!(not_active(
             writer
-                .write(&mut data(b"abc"), &Cancellation::never())
+                .write(&mut data(b"abc"), None, &Cancellation::never())
                 .await
         ));
         assert!(output.bytes().is_empty());
@@ -783,11 +810,17 @@ fn failed_request_heads_never_accept_body_frames() {
         assert!(!writer.is_reusable());
         assert!(not_active(
             writer
-                .write(&mut data(b"abc"), &Cancellation::never())
+                .write(&mut data(b"abc"), None, &Cancellation::never())
                 .await
         ));
         assert!(not_active(
-            writer.write(&mut end(), &Cancellation::never()).await
+            writer
+                .write(
+                    &mut BodyBuffer::new(),
+                    Some(End::default()),
+                    &Cancellation::never()
+                )
+                .await
         ));
         assert_eq!(
             output.bytes(),
@@ -797,13 +830,13 @@ fn failed_request_heads_never_accept_body_frames() {
 }
 
 #[test]
-fn imperative_request_frames_require_an_active_flushed_body() {
+fn imperative_request_writes_require_an_active_flushed_body() {
     block_on(async {
         let metadata = request(Method::POST, b"").metadata;
         let (mut writer, output) = request_writer();
         assert!(not_active(
             writer
-                .write(&mut data(b"abc"), &Cancellation::never())
+                .write(&mut data(b"abc"), None, &Cancellation::never())
                 .await
         ));
         writer
@@ -813,22 +846,26 @@ fn imperative_request_frames_require_an_active_flushed_body() {
         let cancelled = Cancellation::new();
         cancelled.cancel();
         assert!(matches!(
-            writer.write(&mut data(b"abc"), &cancelled).await,
+            writer.write(&mut data(b"abc"), None, &cancelled).await,
             Err(Error::Cancelled)
         ));
         writer
-            .write(&mut data(b"abc"), &Cancellation::never())
+            .write(&mut data(b"abc"), None, &Cancellation::never())
             .await
             .unwrap();
         writer.flush(&Cancellation::never()).await.unwrap();
         assert!(!writer.is_reusable());
         output.fail_flushes(1);
         assert!(matches!(
-            writer.write(&mut data(b"de"), &Cancellation::never()).await,
+            writer
+                .write(&mut data(b"de"), None, &Cancellation::never())
+                .await,
             Err(Error::Io(_))
         ));
         assert!(not_active(
-            writer.write(&mut data(b"f"), &Cancellation::never()).await
+            writer
+                .write(&mut data(b"f"), None, &Cancellation::never())
+                .await
         ));
         assert!(!writer.is_reusable());
         assert_eq!(
@@ -848,7 +885,13 @@ fn imperative_request_frames_require_an_active_flushed_body() {
             Err(Error::Io(_))
         ));
         assert!(not_active(
-            writer.write(&mut end(), &Cancellation::never()).await
+            writer
+                .write(
+                    &mut BodyBuffer::new(),
+                    Some(End::default()),
+                    &Cancellation::never()
+                )
+                .await
         ));
         assert!(!writer.is_reusable());
     });
@@ -1073,11 +1116,15 @@ fn input_failures_are_reported_for_heads_and_tunnels() {
             .read_response(&connect, &mut observer(), &never)
             .await
             .unwrap();
-        let mut frame = Frame::new();
-        response.body.read(&mut frame, &never).await.unwrap();
-        assert_eq!((frame.data(), frame.is_end()), (&b"raw"[..], false));
+        let mut buffer = BodyBuffer::new();
+        let next = response
+            .body
+            .read(&mut buffer, usize::MAX, &never)
+            .await
+            .unwrap();
+        assert_eq!((buffer.data(), next), (&b"raw"[..], Read::more(3)));
         assert!(is_io(
-            response.body.read(&mut frame, &never).await,
+            response.body.read(&mut buffer, usize::MAX, &never).await,
             io::ErrorKind::ConnectionReset
         ));
     });
@@ -1219,22 +1266,27 @@ fn detached_response_bodies_read_through_their_reader() {
             assert_eq!(body.length(), length);
             assert_eq!(body.may_have_trailers(), trailers);
             assert!(!body.is_empty());
-            let mut frame = Frame::new();
+            let mut buffer = BodyBuffer::new();
             // A cancelled read takes nothing.
             let cancelled = Cancellation::new();
             cancelled.cancel();
             assert!(matches!(
-                reader.read_body(&mut body, &mut frame, &cancelled).await,
+                reader.read_body(&mut body, &mut buffer, usize::MAX, &cancelled).await,
                 Err(Error::Cancelled)
             ));
-            assert!(frame.is_empty());
+            assert!(buffer.is_empty());
             let mut received = Vec::new();
-            while !frame.is_end() {
-                if !reader.try_read_body(&mut body, &mut frame).unwrap() {
-                    reader.read_body(&mut body, &mut frame, &never).await.unwrap();
+            loop {
+                let next = match reader.try_read_body(&mut body, &mut buffer, usize::MAX).unwrap() {
+                    Some(next) => next,
+                    None => reader.read_body(&mut body, &mut buffer, usize::MAX, &never).await.unwrap(),
+                };
+                received.extend_from_slice(buffer.data());
+                let n = buffer.len();
+                buffer.advance(n);
+                if next.is_end() {
+                    break;
                 }
-                received.extend_from_slice(frame.data());
-                frame.advance(frame.len());
             }
             assert_eq!(received, b"hello");
             drop(body);
@@ -1257,7 +1309,7 @@ fn detached_bodies_read_with_another_reader_panic() {
             .await
             .unwrap();
         let mut other = response_reader(response);
-        let _ = other.try_read_body(&mut body, &mut Frame::new());
+        let _ = other.try_read_body(&mut body, &mut BodyBuffer::new(), usize::MAX);
     });
 }
 
@@ -1274,12 +1326,12 @@ fn unfinished_detached_response_bodies_abandon_their_exchange() {
                 .unwrap();
             if close {
                 body.close();
-                let mut frame = Frame::new();
-                reader
-                    .read_body(&mut body, &mut frame, &never)
+                let mut buffer = BodyBuffer::new();
+                let next = reader
+                    .read_body(&mut body, &mut buffer, usize::MAX, &never)
                     .await
                     .unwrap();
-                assert!(frame.is_end());
+                assert!(next.is_end());
             }
             drop(body);
             assert!(!reader.is_reusable());
@@ -1300,7 +1352,7 @@ fn finishing_request_output_refuses_a_request_cut_short() {
             .await
             .unwrap();
         assert!(!writer.is_complete());
-        writer.write(&mut data(b"abc"), &never).await.unwrap();
+        writer.write(&mut data(b"abc"), None, &never).await.unwrap();
         assert!(is_invalid(
             writer.finish(&never).await,
             "request output is incomplete"
@@ -1329,4 +1381,26 @@ fn finishing_request_output_refuses_a_request_cut_short() {
             io::ErrorKind::Unsupported
         ));
     });
+}
+
+// A request whose head was being sent when its future was dropped leaves the
+// output poisoned: a flush fails rather than sending what the dropped write
+// left behind.
+#[test]
+fn a_flush_after_an_interrupted_write_fails_and_sends_nothing() {
+    let never = Cancellation::never();
+    let (mut writer, output) = request_writer();
+    let metadata = request(Method::POST, b"").metadata;
+    output.stall(true);
+    {
+        let begin = std::pin::pin!(writer.begin_request(&metadata, &never));
+        assert!(block_on(futures_lite::future::poll_once(begin)).is_none());
+    }
+    output.stall(false);
+    assert!(is_invalid(
+        block_on(writer.flush(&never)),
+        "request output was interrupted"
+    ));
+    assert_eq!(output.bytes(), "");
+    assert!(!writer.is_complete());
 }

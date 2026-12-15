@@ -1,0 +1,3 @@
+{"case":"respond-owned","size":65536,"units":367616,"ns_per_unit":2723.19,"gib_per_second":22.413,"writes_per_unit":1.00}
+{"case":"respond-shared","size":65536,"units":585728,"ns_per_unit":1708.80,"gib_per_second":35.718,"writes_per_unit":1.00}
+{"case":"respond-static","size":65536,"units":591872,"ns_per_unit":1691.22,"gib_per_second":36.089,"writes_per_unit":1.00}

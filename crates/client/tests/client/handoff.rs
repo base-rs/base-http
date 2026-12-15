@@ -7,7 +7,7 @@
 use super::{accept, head, peer, remainder, run_endpoint};
 use base_http::{
     Method, Request,
-    body::{BodyError, Frame, ReadableBody},
+    body::{self, BodyBuffer, BodyError, ReadableBody},
 };
 use base_http_client::{Endpoint, Options};
 use base_http_fixtures::Latch;
@@ -17,12 +17,12 @@ use std::{
     io::{Read, Write},
 };
 
-/// The bytes of each read copied into the frame's own buffer, before the
+/// The bytes of each read copied into the buffer's own buffer, before the
 /// rest of the piece is given.
 const COPIED: usize = 3000;
 
 /// A request body of known length whose every read copies the start of a
-/// piece into the frame's own buffer and gives the rest, so the frame holds
+/// piece into the buffer's own buffer and gives the rest, so the buffer holds
 /// two segments and the upload writes them one at a time. Before its read at
 /// `wait`, it waits for the latch.
 struct Pieces {
@@ -60,9 +60,10 @@ impl ReadableBody for Pieces {
 
     async fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        _limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), BodyError> {
+    ) -> Result<body::Read, BodyError> {
         if let Some((at, latch)) = &self.wait
             && *at == self.read
         {
@@ -71,17 +72,20 @@ impl ReadableBody for Pieces {
             self.wait = None;
         }
         self.read += 1;
+        let mut size = 0;
         if let Some(mut piece) = self.pieces.pop_front() {
+            size = piece.len();
             let given = piece.split_off(COPIED.min(piece.len()));
-            frame.extend(&piece);
+            buffer.extend(&piece);
             if !given.is_empty() {
-                frame.give(given);
+                buffer.give(given);
             }
         }
-        if self.pieces.is_empty() {
-            frame.end(None);
-        }
-        Ok(())
+        Ok(if self.pieces.is_empty() {
+            body::Read::last(size, None)
+        } else {
+            body::Read::more(size)
+        })
     }
 }
 

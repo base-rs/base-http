@@ -5,7 +5,7 @@
 use base_endpoint::{AddressEndpoint, BindEndpoint, BindOptions};
 use base_http::{
     Method, Request, Response, Status,
-    body::{BufferedBody, EmptyBody, Frame, ReadableBody},
+    body::{BodyBuffer, BufferedBody, EmptyBody, ReadableBody},
 };
 use base_http_client::{Client, Endpoint, Error, Options};
 use base_http_fixtures::socket::wait_acknowledged;
@@ -45,15 +45,18 @@ fn configs(tls12: bool) -> (Arc<ClientConfig>, Arc<ServerConfig>) {
 
 async fn payload(body: &mut impl ReadableBody) -> Vec<u8> {
     let mut output = Vec::new();
-    let mut frame = Frame::new();
+    let mut buffer = BodyBuffer::new();
     loop {
-        body.read(&mut frame, &Cancellation::never()).await.unwrap();
-        while !frame.is_empty() {
-            let data = frame.data();
+        let next = body
+            .read(&mut buffer, usize::MAX, &Cancellation::never())
+            .await
+            .unwrap();
+        while !buffer.is_empty() {
+            let data = buffer.data();
             output.extend_from_slice(data);
-            frame.advance(data.len());
+            buffer.advance(data.len());
         }
-        if frame.is_end() {
+        if next.is_end() {
             return output;
         }
     }

@@ -4,7 +4,7 @@
 use super::{accept, chain, head, payload, peer, remainder, run, run_endpoint, unconnected};
 use base_http::{
     Method, RequestMetadata,
-    body::{Frame, ReadableBody, WritableBody},
+    body::{BodyBuffer, End, ReadableBody, WritableBody},
 };
 use base_http_client::{Endpoint, Error, Options};
 use base_scheduler::Cancellation;
@@ -123,9 +123,10 @@ where
     W::Error: std::fmt::Debug,
 {
     writer.flush(cancellation).await.unwrap();
-    let mut frame = Frame::new();
-    frame.end(None);
-    writer.write(&mut frame, cancellation).await.unwrap();
+    writer
+        .write(&mut BodyBuffer::new(), Some(End::default()), cancellation)
+        .await
+        .unwrap();
 }
 
 #[test]
@@ -148,8 +149,11 @@ fn request_output_flushes_and_rejects_writes_after_its_final_frame() {
         let never = Cancellation::never();
         let mut request = client.open(Method::POST, "/upload", &never).await.unwrap();
         request.write_all(b"data", &never).await.unwrap();
-        // A frame with no data and no end writes nothing.
-        request.write(&mut Frame::new(), &never).await.unwrap();
+        // A buffer with no data and no end writes nothing.
+        request
+            .write(&mut BodyBuffer::new(), None, &never)
+            .await
+            .unwrap();
         request.flush(&never).await.unwrap();
         let (mut writer, response) = request.split();
         flush_then_end(&mut writer, &never).await;
@@ -210,21 +214,27 @@ fn a_read_into_a_full_frame_takes_nothing_from_the_response() {
         let never = Cancellation::never();
         let request = client.open_request(empty_get("/"), &never).await.unwrap();
         let mut response = request.finish(&never).await.unwrap();
-        let mut slice = [0u8; 1];
-        let mut full = Frame::borrowing(&mut slice);
-        full.spare()[0] = b'x';
-        full.filled(1);
-        assert!(full.is_full());
-        response.body.read(&mut full, &never).await.unwrap();
-        assert!(!response.body.try_read(&mut full).unwrap());
+        // A read with a limit of 0 takes nothing, and returns at once.
+        let mut full = BodyBuffer::new();
+        full.extend(b"x");
+        let next = response.body.read(&mut full, 0, &never).await.unwrap();
+        assert_eq!(next, base_http::body::Read::more(0));
+        assert_eq!(response.body.try_read(&mut full, 0).unwrap(), None);
         assert_eq!(full.data(), b"x");
-        assert!(!full.is_end());
         let mut received = Vec::new();
-        let mut frame = Frame::new();
-        while !frame.is_end() {
-            response.body.read(&mut frame, &never).await.unwrap();
-            received.extend_from_slice(frame.data());
-            frame.advance(frame.len());
+        let mut buffer = BodyBuffer::new();
+        loop {
+            let next = response
+                .body
+                .read(&mut buffer, usize::MAX, &never)
+                .await
+                .unwrap();
+            received.extend_from_slice(buffer.data());
+            let n = buffer.len();
+            buffer.advance(n);
+            if next.is_end() {
+                break;
+            }
         }
         assert_eq!(received, b"part");
         client.begin_close();
@@ -247,12 +257,12 @@ fn a_closed_response_reports_its_error_without_waiting() {
         let request = client.open_request(empty_get("/"), &never).await.unwrap();
         let mut response = request.finish(&never).await.unwrap();
         response.body.close(Some(Error::Cancelled));
-        let mut frame = Frame::new();
+        let mut buffer = BodyBuffer::new();
         assert!(matches!(
-            response.body.try_read(&mut frame),
+            response.body.try_read(&mut buffer, usize::MAX),
             Err(Error::Cancelled)
         ));
-        assert!(frame.is_empty() && !frame.is_end());
+        assert!(buffer.is_empty());
         client.begin_close();
     });
     peer.join().unwrap();
@@ -273,15 +283,15 @@ fn reads_after_a_failed_response_read_report_closed() {
         let request = client.open_request(empty_get("/"), &never).await.unwrap();
         let mut response = request.finish(&never).await.unwrap();
         let mut received = Vec::new();
-        let mut frame = Frame::new();
+        let mut buffer = BodyBuffer::new();
         let error = loop {
-            match response.body.read(&mut frame, &never).await {
-                Ok(()) => {
-                    assert!(!frame.is_end());
-                    while !frame.is_empty() {
-                        let data = frame.data();
+            match response.body.read(&mut buffer, usize::MAX, &never).await {
+                Ok(next) => {
+                    assert!(!next.is_end());
+                    while !buffer.is_empty() {
+                        let data = buffer.data();
                         received.extend_from_slice(data);
-                        frame.advance(data.len());
+                        buffer.advance(data.len());
                     }
                 }
                 Err(error) => break error,
@@ -289,9 +299,13 @@ fn reads_after_a_failed_response_read_report_closed() {
         };
         assert_eq!(received, b"part");
         assert_eq!(chain(&error), ["truncated HTTP/1 message"]);
-        let error = response.body.read(&mut frame, &never).await.unwrap_err();
+        let error = response
+            .body
+            .read(&mut buffer, usize::MAX, &never)
+            .await
+            .unwrap_err();
         assert_eq!(chain(&error), ["HTTP client is closed"]);
-        let error = response.body.try_read(&mut frame).unwrap_err();
+        let error = response.body.try_read(&mut buffer, usize::MAX).unwrap_err();
         assert_eq!(chain(&error), ["HTTP client is closed"]);
         client.begin_close();
     });

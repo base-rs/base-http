@@ -3,7 +3,7 @@
 
 use base_http::{
     Method, Request, RequestMetadata,
-    body::{BufferedBody, EmptyBody, Frame, ReadableBody},
+    body::{BodyBuffer, BufferedBody, EmptyBody, End, ReadableBody, StreamBuffer},
 };
 use base_http_client::{Client as BaseClient, Endpoint, Options};
 use base_scheduler::{Cancellation, Clock, Parent, Spawn, SpawnScoped};
@@ -242,11 +242,11 @@ impl BenchClient for Base<'_> {
         }
         if self.direct {
             let mut request = self.client.open_request(metadata, &cancel).await?;
-            // A producer's frame, filled from its own buffer for each write.
-            let mut frame = Frame::new();
+            // A producer's buffer, filled from its own storage for each write.
+            let mut buffer = BodyBuffer::new();
             for piece in upload.chunks(UPLOAD_PIECE) {
-                frame.extend(piece);
-                request.write(&mut frame, &cancel).await?;
+                buffer.extend(piece);
+                request.write(&mut buffer, None, &cancel).await?;
             }
             let response = request.finish(&cancel).await?;
             if response.status.as_u16() != 200 {
@@ -278,18 +278,22 @@ impl BenchClient for Base<'_> {
 }
 async fn consume_base(mut body: impl ReadableBody) -> Result<()> {
     let mut offset = 0;
-    // A frame used for one body takes data without copying it.
-    let mut frame = Frame::new().with_threshold(0);
+    let mut buffer = BodyBuffer::new();
     loop {
-        if !body.try_read(&mut frame)? {
-            body.read(&mut frame, &Cancellation::never()).await?;
-        }
-        while !frame.is_empty() {
-            let data = frame.data();
+        let next = match body.try_read(&mut buffer, usize::MAX)? {
+            Some(next) => next,
+            None => {
+                body.read(&mut buffer, usize::MAX, &Cancellation::never())
+                    .await?
+            }
+        };
+        while !buffer.is_empty() {
+            let data = buffer.data();
             check_data(&mut offset, data)?;
-            frame.advance(data.len());
+            let n = data.len();
+            buffer.advance(n);
         }
-        if frame.is_end() {
+        if next.is_end() {
             break;
         }
     }

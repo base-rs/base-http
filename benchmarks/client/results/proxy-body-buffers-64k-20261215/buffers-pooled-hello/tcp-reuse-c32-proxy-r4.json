@@ -1,0 +1,67 @@
+{
+  "client_cpu_seconds": 3.5475270000000005,
+  "client_cpu_us_per_request": 12.65762413118872,
+  "client_involuntary_switches_per_request": 3.9248148201007606e-05,
+  "client_system_us_per_request": 5.548778312186907,
+  "client_user_us_per_request": 7.108845819001814,
+  "client_voluntary_switches_per_request": 0.570700186963906,
+  "concurrency": 32,
+  "elapsed_seconds": 5.000615373,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 3205.119,
+    "mean": 570.6466448399403,
+    "p50": 564.223,
+    "p90": 596.991,
+    "p99": 662.015
+  },
+  "requests": 280268,
+  "requests_per_second": 56046.70207456086,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 53443,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:42637",
+    "--identity",
+    "/tmp/base-http-client-identity-qq3l5o85",
+    "--concurrency",
+    "32",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-qq3l5o85"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 333711,
+    "system_seconds": 2.4058360000000003,
+    "user_seconds": 2.380247
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:36967",
+    "--concurrency",
+    "32"
+  ],
+  "proxy_cpu_us_per_request": 14.341999514550015,
+  "server": {
+    "connections": 24,
+    "failures": 0,
+    "requests": 333711
+  },
+  "server_cpu_seconds_including_warmup": 2.7465709999999888
+}

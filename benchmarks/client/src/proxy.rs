@@ -3,15 +3,15 @@
 
 //! A forwarding proxy, as one built on these crates would be: each downstream
 //! request is read with `base-http1`'s codec and forwarded to the origin with
-//! `base-http-client`, its body read into a frame and written upstream while
+//! `base-http-client`, its body read into a buffer and written upstream while
 //! the response streams back, both directions polled together.
 
 use super::*;
 use base_endpoint::{AddressEndpoint, BindEndpoint, BindOptions};
 use base_http1::{RequestReader, ResponseWriter};
 use base_scheduler::{
-    SocketAccept, SocketClose, SocketLocalAddress, SocketSetOption, SocketStreamReading,
-    SocketStreamWriting, TcpNoDelay,
+    HeapBufferPool, SocketAccept, SocketClose, SocketLocalAddress, SocketSetOption,
+    SocketStreamReading, SocketStreamWriting, TcpNoDelay,
 };
 use std::{future::poll_fn, task::Poll};
 
@@ -140,19 +140,28 @@ where
     R: base_endpoint::stream::ReadableStream,
     W: base_endpoint::stream::WritableStream,
 {
+    // With `PROXY_POOL` set, each request's buffer takes its storage from a
+    // pool the connection keeps.
+    let pool = std::env::var_os("PROXY_POOL")
+        .map(|_| HeapBufferPool::new(64, StreamBuffer::READ_SIZE).expect("a pool"));
     while let Some((mut request, exchange)) = input.read_request(lifetime).await? {
         let mut metadata = request.metadata.clone();
         metadata.authority = None;
         metadata.fields.remove("host");
         let (mut upstream, response) = client.open_request(metadata, lifetime).await?.split();
         let send = async {
-            let mut frame = Frame::new();
+            let mut buffer = match &pool {
+                Some(pool) => BodyBuffer::new().with_pool(pool.clone()),
+                None => BodyBuffer::new(),
+            };
             loop {
-                if !request.body.try_read(&mut frame)? {
-                    request.body.read(&mut frame, lifetime).await?;
-                }
-                upstream.write(&mut frame, lifetime).await?;
-                if frame.is_end() {
+                let next = match request.body.try_read(&mut buffer, usize::MAX)? {
+                    Some(next) => next,
+                    None => request.body.read(&mut buffer, usize::MAX, lifetime).await?,
+                };
+                let end = next.is_end();
+                upstream.write(&mut buffer, next.end, lifetime).await?;
+                if end {
                     break;
                 }
             }

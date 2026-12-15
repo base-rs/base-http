@@ -114,15 +114,17 @@ impl<B: crate::body::ReadableBody> Request<B> {
         body.or(self.metadata.declared_length(body))
     }
 
-    /// Read the body's next data into `frame`, or mark its end, with any
-    /// trailers, as [`ReadableBody::read`](crate::body::ReadableBody::read)
-    /// does. Received trailers stay in the frame; the caller can forward them
-    /// or explicitly append them with `HttpHeaders::append_trailers`.
+    /// Read the body's next data into `buffer`, at most `limit` bytes,
+    /// returning what it added and, at the end, any trailers, as
+    /// [`ReadableBody::read`](crate::body::ReadableBody::read) does. The
+    /// caller can forward the trailers or explicitly append them with
+    /// `HttpHeaders::append_trailers`.
     pub async fn read(
         &mut self,
-        frame: &mut crate::body::Frame<'_>,
+        buffer: &mut crate::body::BodyBuffer,
+        limit: usize,
         cancellation: &base_scheduler::Cancellation,
-    ) -> Result<(), B::Error> {
-        self.body.read(frame, cancellation).await
+    ) -> Result<crate::body::Read, B::Error> {
+        self.body.read(buffer, limit, cancellation).await
     }
 }

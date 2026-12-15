@@ -1,21 +1,21 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! How the benchmark reads a body: into a frame it keeps, trying each read
+//! How the benchmark reads a body: into a buffer it keeps, trying each read
 //! without waiting first, as consumers do.
 
-use base_http::body::{Frame, ReadableBody};
+use base_http::body::{BodyBuffer, ReadableBody};
 use base_scheduler::Cancellation;
 
-/// A consumer of bodies, keeping its frame across them.
+/// A consumer of bodies, keeping its buffer across them.
 pub struct Reader {
-    frame: Frame<'static>,
+    buffer: BodyBuffer,
 }
 
 impl Reader {
     pub fn new(read_size: usize) -> Self {
         Self {
-            frame: Frame::with_read_size(read_size),
+            buffer: crate::kept_buffer(read_size),
         }
     }
 
@@ -25,18 +25,20 @@ impl Reader {
         B::Error: std::fmt::Debug,
     {
         let never = Cancellation::never();
-        let frame = &mut self.frame;
-        frame.reset();
+        let buffer = &mut self.buffer;
+        buffer.clear();
         loop {
-            if !body.try_read(frame).unwrap() {
-                body.read(frame, &never).await.unwrap();
-            }
-            while !frame.is_empty() {
-                let data = frame.data();
+            let next = match body.try_read(buffer, usize::MAX).unwrap() {
+                Some(next) => next,
+                None => body.read(buffer, usize::MAX, &never).await.unwrap(),
+            };
+            while !buffer.is_empty() {
+                let data = buffer.data();
                 consume(data);
-                frame.advance(data.len());
+                let n = data.len();
+                buffer.advance(n);
             }
-            if frame.is_end() {
+            if next.is_end() {
                 return;
             }
         }

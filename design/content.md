@@ -13,8 +13,8 @@ Reading a body:
 
 - The media type must come from the request's single `Content-Type` field. Without one, `base-web-content` refuses the content as missing a media type. Two or more `Content-Type` fields, or one that is not a valid media type, must be refused with 400 Bad Request without reading the body.
 - When the request's length, from its body or its declared `Content-Length`, exceeds the largest body the declaration could need in its format, `ContentParser::body_size_limit`, the request must be refused with 413 Content Too Large before any of the body is read. A length equal to the maximum must be read. A request without a known length, such as a chunked one, must be read and is refused by the parser's running total as soon as it exceeds the maximum.
-- The body must be read as it arrives, frame by frame, with each frame given to `ContentParser` before the next is read. The input retained between frames must not exceed the parser's `minimum_buffer_size` plus one frame, so that the whole body is never buffered; a frame must be parsed in place when no earlier input is retained. After the body's last frame, what remains must be given to `parse_end`. Trailers are ignored.
-- The result must not depend on how the body is divided into frames, except that an upload's content may reach storage in different pieces.
+- The body must be read as it arrives, read by read, with each read's data given to `ContentParser` before the next is read. The input retained between reads must not exceed the parser's `minimum_buffer_size` plus one read, so that the whole body is never buffered; a read's data must be parsed in place when no earlier input is retained. After the body's last read, what remains must be given to `parse_end`. Trailers are ignored.
+- The result must not depend on how the body is divided into reads, except that an upload's content may reach storage in different pieces.
 
 Uploads and cleanup:
 

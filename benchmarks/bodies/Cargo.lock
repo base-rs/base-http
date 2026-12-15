@@ -9,6 +9,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "base-buffer"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7311de0e51922bf7d253249e51ea5a96678af72e0752b492001b9045a51959a"
+dependencies = [
+ "base-scheduler",
+]
+
+[[package]]
 name = "base-endpoint"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -22,6 +31,7 @@ name = "base-http"
 version = "0.4.0"
 dependencies = [
  "arrayvec",
+ "base-buffer",
  "base-scheduler",
  "event-listener",
  "smallvec",
@@ -43,6 +53,7 @@ dependencies = [
 name = "base-http1"
 version = "0.4.0"
 dependencies = [
+ "base-buffer",
  "base-endpoint",
  "base-http",
  "base-scheduler",
@@ -52,9 +63,9 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler"
-version = "0.6.6"
+version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12a9660668632bbb4a71b9226b179ff8d5817e8637aa04b3653b4115eeffecb2"
+checksum = "ff2f3a943ea7c86a439ec39210765c087e232c2cc7ab8b42775feec29dc565b5"
 dependencies = [
  "event-listener",
 ]

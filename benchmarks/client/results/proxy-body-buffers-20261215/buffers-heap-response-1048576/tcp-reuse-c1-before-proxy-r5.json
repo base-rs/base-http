@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.929188,
+  "client_cpu_us_per_request": 368.31233496793664,
+  "client_involuntary_switches_per_request": 0.0001257387149503332,
+  "client_system_us_per_request": 193.37809631585563,
+  "client_user_us_per_request": 174.934238652081,
+  "client_voluntary_switches_per_request": 27.82660631208349,
+  "concurrency": 1,
+  "elapsed_seconds": 5.0003415,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 1870.847,
+    "mean": 628.5841961523954,
+    "p50": 620.031,
+    "p90": 663.551,
+    "p99": 729.087
+  },
+  "requests": 7953,
+  "requests_per_second": 1590.4913694394672,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1528,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:50805",
+    "--identity",
+    "/tmp/base-http-client-identity-9g58m4kb",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--payload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-9g58m4kb",
+    "--payload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 9481,
+    "system_seconds": 2.999933,
+    "user_seconds": 0.846052
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:37863",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 405.6518299757409,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 9481
+  },
+  "server_cpu_seconds_including_warmup": 1.1292970000000082
+}

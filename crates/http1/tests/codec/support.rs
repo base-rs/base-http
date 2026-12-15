@@ -4,7 +4,7 @@
 use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
     Fields,
-    body::{Frame, ReadableBody},
+    body::{BodyBuffer, End, ReadableBody},
 };
 use base_http1::{Error, Exchange, RequestReader, ResponseWriter};
 use base_scheduler::{Cancellation, OperationResult};
@@ -206,34 +206,48 @@ pub struct Collected {
     pub reads: usize,
 }
 
-/// Read `body` to its end into `frame`, taking the data after each read.
+/// Read `body` to its end into `buffer`, at most `limit` bytes a read,
+/// taking the data after each read, and requiring that each read adds what it
+/// reports, within the limit, and adds data or ends.
 pub async fn collect_into<B: ReadableBody>(
     body: &mut B,
-    frame: &mut Frame<'_>,
+    buffer: &mut BodyBuffer,
+    limit: usize,
     cancellation: &Cancellation,
 ) -> Result<Collected, B::Error> {
     let mut collected = Collected::default();
     loop {
-        body.read(frame, cancellation).await?;
-        if !frame.is_empty() {
+        let next = body.read(buffer, limit, cancellation).await?;
+        assert_eq!(
+            buffer.len(),
+            next.size,
+            "a read added other than it reported"
+        );
+        assert!(next.size <= limit, "a read added more than its limit");
+        assert!(
+            next.size != 0 || next.is_end(),
+            "a read added nothing and did not end"
+        );
+        if !buffer.is_empty() {
             collected.reads += 1;
         }
-        while !frame.is_empty() {
-            let data = frame.data();
+        while !buffer.is_empty() {
+            let data = buffer.data();
             collected.data.extend_from_slice(data);
-            frame.advance(data.len());
+            let n = data.len();
+            buffer.advance(n);
         }
-        if frame.is_end() {
-            collected.trailers = frame.take_trailers();
+        if let Some(trailers) = next.end.map(End::into_trailers) {
+            collected.trailers = trailers;
             return Ok(collected);
         }
     }
 }
 
-/// Read `body` to its end into a new frame.
+/// Read `body` to its end into a new buffer.
 pub async fn collect<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
 ) -> Result<Collected, B::Error> {
-    collect_into(body, &mut Frame::new(), cancellation).await
+    collect_into(body, &mut BodyBuffer::new(), usize::MAX, cancellation).await
 }

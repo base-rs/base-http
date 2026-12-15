@@ -4,7 +4,7 @@
 //! The shared `ReadableBody` contract, applied to each body type this crate provides.
 use base_http::{
     Fields,
-    body::{BodyReader, BufferedBody, EmptyBody, Frame, HeadBody},
+    body::{BodyBuffer, BodyReader, BufferedBody, EmptyBody, End, HeadBody},
 };
 use base_http_fixtures::body::Sample;
 use base_scheduler::Cancellation;
@@ -45,9 +45,14 @@ fn reader(test: impl AsyncFnOnce(Sample<BodyReader>)) {
         let mut fields = Fields::new();
         fields.add("etag", "abcd").unwrap();
         let sample = Sample::new(body, "Hello World").with_trailers(&fields);
-        let mut frame = Frame::new();
-        frame.end(Some(fields));
-        writer.write(&mut frame, &never).await.unwrap();
+        writer
+            .write(
+                &mut BodyBuffer::new(),
+                Some(End::with_trailers(fields)),
+                &never,
+            )
+            .await
+            .unwrap();
         test(sample).await;
     });
 }

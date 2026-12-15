@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.950927,
+  "client_cpu_us_per_request": 362.2547262460103,
+  "client_involuntary_switches_per_request": 0.00024551927326295114,
+  "client_system_us_per_request": 190.6497667566904,
+  "client_user_us_per_request": 171.60495948931992,
+  "client_voluntary_switches_per_request": 31.027252639332186,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000530688,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 1844.223,
+    "mean": 613.7001797201085,
+    "p50": 609.791,
+    "p90": 655.871,
+    "p99": 717.311
+  },
+  "requests": 8146,
+  "requests_per_second": 1629.0270989733801,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1544,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:56677",
+    "--identity",
+    "/tmp/base-http-client-identity-ep48xtyq",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--payload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-ep48xtyq",
+    "--payload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 9690,
+    "system_seconds": 3.010395,
+    "user_seconds": 0.865363
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:37349",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 399.9750257997936,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 9690
+  },
+  "server_cpu_seconds_including_warmup": 1.1661039999999971
+}

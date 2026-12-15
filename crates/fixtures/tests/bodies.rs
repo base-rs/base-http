@@ -2,12 +2,12 @@
 // Copyright, 2026, by Samuel Williams.
 
 //! The fixtures' own bodies at the edges of the read contract: empty steps,
-//! full frames, and failures that come without waiting.
+//! and failures that come without waiting.
 
-use base_http::body::{BodyError, BufferedBody, Frame, ReadableBody};
+use base_http::body::{BodyBuffer, BodyError, Read, ReadableBody};
 use base_http_fixtures::{
     body::collect,
-    protocol::{Reply, Staged, Step, Zeroes},
+    protocol::{Staged, Step},
 };
 use base_scheduler::Cancellation;
 use futures_lite::future::block_on;
@@ -18,30 +18,19 @@ fn staged_bodies_skip_empty_data() {
     let collected = block_on(collect(&mut body, &Cancellation::never())).unwrap();
     assert_eq!(collected.data, b"x");
     assert_eq!(collected.reads, 1);
-}
-
-#[test]
-fn staged_bodies_add_nothing_to_a_full_frame() {
-    let mut body = Staged::new([Step::Data(b"later".to_vec())], None);
-    let mut slice = [0u8; 1];
-    let mut frame = Frame::borrowing(&mut slice);
-    frame.spare()[0] = b'!';
-    frame.filled(1);
-    assert!(frame.is_full());
-    block_on(body.read(&mut frame, &Cancellation::never())).unwrap();
-    assert_eq!(frame.len(), 1);
-    // The step is kept for a later read.
-    assert!(!body.is_empty());
-}
-
-#[test]
-fn zeroes_add_nothing_to_a_full_frame() {
-    let mut body = Reply::<BufferedBody>::Zeroes(Zeroes::new(4));
-    let mut slice = [0u8; 1];
-    let mut frame = Frame::borrowing(&mut slice);
-    assert!(body.try_read(&mut frame).unwrap());
-    assert!(frame.is_full());
-    assert!(!body.try_read(&mut frame).unwrap());
+    // Empty data after the last data is skipped too, so the end comes with
+    // it.
+    let mut body = Staged::new(
+        [
+            Step::Data(b"y".to_vec()),
+            Step::Data(Vec::new()),
+            Step::Data(Vec::new()),
+        ],
+        None,
+    );
+    let mut buffer = base_http::body::BodyBuffer::new();
+    let read = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
+    assert_eq!(read, base_http::body::Read::last(1, None));
 }
 
 // A body whose reads without waiting fail.
@@ -52,11 +41,16 @@ impl ReadableBody for FailsAtOnce {
 
     fn close(&mut self, _: Option<BodyError>) {}
 
-    async fn read(&mut self, _: &mut Frame<'_>, _: &Cancellation) -> Result<(), BodyError> {
+    async fn read(
+        &mut self,
+        _: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, BodyError> {
         unreachable!("collect tries first")
     }
 
-    fn try_read(&mut self, _: &mut Frame<'_>) -> Result<bool, BodyError> {
+    fn try_read(&mut self, _: &mut BodyBuffer, _: usize) -> Result<Option<Read>, BodyError> {
         Err(BodyError::Abandoned)
     }
 }

@@ -13,7 +13,7 @@ mod options;
 
 use base_http::{
     Method, Request,
-    body::{EmptyBody, Frame, ReadableBody},
+    body::{self, BodyBuffer, EmptyBody, End, ReadableBody},
 };
 use base_http_client::{Client, Endpoint, Options};
 use base_scheduler::{Cancellation, Clock};
@@ -102,17 +102,23 @@ impl ReadableBody for Borrowed<'_> {
     fn close(&mut self, _: Option<Self::Error>) {
         self.data = &[];
     }
-    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
+    async fn read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<body::Read, Self::Error> {
         // Copy what fits, ending with the last of the data.
-        let spare = frame.spare_up_to(self.data.len());
+        let spare = buffer.spare_up_to(self.data.len());
         let length = spare.len().min(self.data.len());
         spare[..length].copy_from_slice(&self.data[..length]);
-        frame.filled(length);
+        buffer.filled(length);
         self.data = &self.data[length..];
-        if self.data.is_empty() {
-            frame.end(None);
-        }
-        Ok(())
+        Ok(if self.data.is_empty() {
+            body::Read::last(length, None)
+        } else {
+            body::Read::more(length)
+        })
     }
 }
 
@@ -220,7 +226,8 @@ fn response_finishes_before_upload_and_use_remains_charged() {
         );
         producer
             .write(
-                &mut Frame::from(b"late upload".to_vec()),
+                &mut BodyBuffer::from(b"late upload".to_vec()),
+                None,
                 &Cancellation::never(),
             )
             .await
@@ -324,19 +331,19 @@ fn interim_responses_and_trailers_preserve_order() {
         );
         let mut headers = base_http::HttpHeaders::new(response.fields.clone());
         let mut bytes = Vec::new();
-        let mut frame = Frame::new();
+        let mut buffer = BodyBuffer::new();
         loop {
-            response
-                .read(&mut frame, &Cancellation::never())
+            let next = response
+                .read(&mut buffer, usize::MAX, &Cancellation::never())
                 .await
                 .unwrap();
-            while !frame.is_empty() {
-                let data = frame.data();
+            while !buffer.is_empty() {
+                let data = buffer.data();
                 bytes.extend_from_slice(data);
-                frame.advance(data.len());
+                buffer.advance(data.len());
             }
-            if frame.is_end() {
-                if let Some(fields) = frame.take_trailers() {
+            if let Some(trailers) = next.end.map(End::into_trailers) {
+                if let Some(fields) = trailers {
                     headers.append_trailers(fields).unwrap();
                 }
                 break;
@@ -459,7 +466,12 @@ struct Stalled;
 impl ReadableBody for Stalled {
     type Error = std::convert::Infallible;
     fn close(&mut self, _: Option<Self::Error>) {}
-    async fn read(&mut self, _: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
+    async fn read(
+        &mut self,
+        _: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<body::Read, Self::Error> {
         std::future::pending().await
     }
 }
@@ -547,7 +559,8 @@ fn upload_keeps_progressing_while_response_queue_is_full() {
         for _ in 0..SIZE / (16 * 1024) {
             producer
                 .write(
-                    &mut Frame::from(vec![b'u'; 16 * 1024]),
+                    &mut BodyBuffer::from(vec![b'u'; 16 * 1024]),
+                    None,
                     &Cancellation::never(),
                 )
                 .await
@@ -570,9 +583,13 @@ impl ReadableBody for Tracked {
     fn close(&mut self, _: Option<Self::Error>) {
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
-        frame.end(None);
-        Ok(())
+    async fn read(
+        &mut self,
+        _: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<body::Read, Self::Error> {
+        Ok(body::Read::ended())
     }
 }
 #[test]

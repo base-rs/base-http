@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.055583,
+  "client_cpu_us_per_request": 344.43414879356567,
+  "client_involuntary_switches_per_request": 0.021615281501340483,
+  "client_system_us_per_request": 228.58193699731905,
+  "client_user_us_per_request": 115.85221179624665,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000359953,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 1465.343,
+    "mean": 837.588203753351,
+    "p50": 800.255,
+    "p90": 1017.343,
+    "p99": 1250.303
+  },
+  "requests": 5968,
+  "requests_per_second": 1193.5140782054016,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1164,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:36641",
+    "--identity",
+    "/tmp/base-http-client-identity-qa9a3vk1",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-qa9a3vk1",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7132,
+    "system_seconds": 2.4759279999999997,
+    "user_seconds": 0.681831
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:42485",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 442.7592540661805,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7132
+  },
+  "server_cpu_seconds_including_warmup": 5.952517
+}

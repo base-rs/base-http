@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 3.270976,
+  "client_cpu_us_per_request": 372.97331812998857,
+  "client_involuntary_switches_per_request": 0.00045610034207525655,
+  "client_system_us_per_request": 192.4559863169897,
+  "client_user_us_per_request": 180.5173318129989,
+  "client_voluntary_switches_per_request": 30.828506271379702,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000133902,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 2996.223,
+    "mean": 569.9611147092355,
+    "p50": 559.615,
+    "p90": 628.223,
+    "p99": 713.215
+  },
+  "requests": 8770,
+  "requests_per_second": 1753.9530284363173,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1664,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:51497",
+    "--identity",
+    "/tmp/base-http-client-identity-klg1bvru",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--payload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-klg1bvru",
+    "--payload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 10434,
+    "system_seconds": 3.200556,
+    "user_seconds": 0.806615
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:40745",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 384.04935786850683,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 10434
+  },
+  "server_cpu_seconds_including_warmup": 1.4011440000000022
+}

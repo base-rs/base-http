@@ -1,0 +1,39 @@
+{
+  "platform": "Linux-7.2.14-arch1-1-x86_64-with-glibc2.44",
+  "machine": "x86_64",
+  "logical_cpus": 8,
+  "started": "2026-12-14T23:00:28Z",
+  "binary_sha256": "81afe8a1fd493fbad6af5103852ab63cf076ecfd778abe9dd6b96e1a91355c68",
+  "arguments": {
+    "binary": "target/release/base-http-client-benchmark",
+    "output": "/home/samuel/Developer/claude-bench/body-buffers-20261214/results6/proxy/buffers-heap-upload-1048576",
+    "baseline_binary": "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "baseline_sources": "/home/samuel/Developer/claude-bench/body-buffers-20261214/main-sources/sources.tar.gz",
+    "cargo_config": null,
+    "toolchain": "",
+    "repeats": 5,
+    "seconds": 5.0,
+    "warmup": 1.0,
+    "payload": null,
+    "upload": 1048576,
+    "chunked": false,
+    "concurrency": "1,32",
+    "modes": "reuse",
+    "transports": "tcp",
+    "fresh_seconds": 2,
+    "fresh_cooldown": 10,
+    "implementations": "proxy,before-proxy",
+    "client_cpus": [
+      1
+    ],
+    "server_cpus": [
+      3,
+      7
+    ],
+    "proxy_cpus": [
+      2
+    ]
+  },
+  "cpu": "Intel(R) Xeon(R) CPU E3-1240 v6 @ 3.70GHz",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (Arch Linux rust 1:1.99.1-1)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.3\n"
+}

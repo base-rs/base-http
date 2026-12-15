@@ -5,7 +5,7 @@
 use super::{Stalled, accept, chain, drive_until, head, peer, remainder, run_endpoint};
 use base_http::{
     Method, Request,
-    body::{BufferedBody, EmptyBody, Frame, ReadableBody},
+    body::{BodyBuffer, BufferedBody, EmptyBody, Read, ReadableBody},
 };
 use base_http_client::{Client, Endpoint, Error, Options};
 use base_scheduler::{
@@ -720,12 +720,17 @@ struct Failing(bool);
 impl ReadableBody for Failing {
     type Error = io::Error;
     fn close(&mut self, _: Option<Self::Error>) {}
-    async fn read(&mut self, frame: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
+    async fn read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, Self::Error> {
         if std::mem::replace(&mut self.0, true) {
             return Err(io::Error::other("upload failed"));
         }
-        frame.extend(b"hello");
-        Ok(())
+        buffer.extend(b"hello");
+        Ok(Read::more(5))
     }
 }
 
@@ -759,15 +764,20 @@ struct FailingAtOnce(bool);
 impl ReadableBody for FailingAtOnce {
     type Error = io::Error;
     fn close(&mut self, _: Option<Self::Error>) {}
-    async fn read(&mut self, _: &mut Frame<'_>, _: &Cancellation) -> Result<(), Self::Error> {
+    async fn read(
+        &mut self,
+        _: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, Self::Error> {
         unreachable!("the upload tries each read first")
     }
-    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, Self::Error> {
+    fn try_read(&mut self, buffer: &mut BodyBuffer, _: usize) -> Result<Option<Read>, Self::Error> {
         if std::mem::replace(&mut self.0, true) {
             return Err(io::Error::other("upload failed"));
         }
-        frame.extend(b"hello");
-        Ok(true)
+        buffer.extend(b"hello");
+        Ok(Some(Read::more(5)))
     }
 }
 
@@ -892,10 +902,14 @@ fn truncated_response_body_reports_an_error_to_its_reader() {
             )
             .await
             .unwrap();
-        let mut frame = Frame::new();
+        let mut buffer = BodyBuffer::new();
         let error = loop {
-            match response.body.read(&mut frame, &Cancellation::never()).await {
-                Ok(()) => assert!(!frame.is_end(), "a truncated body never ends"),
+            match response
+                .body
+                .read(&mut buffer, usize::MAX, &Cancellation::never())
+                .await
+            {
+                Ok(next) => assert!(!next.is_end(), "a truncated body never ends"),
                 Err(error) => break error,
             }
         };
@@ -1111,4 +1125,56 @@ fn cancellation_while_disabling_nagle_closes_the_new_socket() {
     assert_eq!(nodelay_values(&plan), [false]);
     assert_eq!(plan.reader_closes.load(Ordering::SeqCst), 0);
     block_on(scheduler.shutdown());
+}
+
+// A request body whose ready read adds `added` bytes and reports `reported`,
+// without the end.
+struct Misreporting {
+    added: usize,
+    reported: usize,
+}
+impl ReadableBody for Misreporting {
+    type Error = io::Error;
+    fn close(&mut self, _: Option<Self::Error>) {}
+    async fn read(
+        &mut self,
+        _: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, Self::Error> {
+        unreachable!("the upload tries each read first")
+    }
+    fn try_read(&mut self, buffer: &mut BodyBuffer, _: usize) -> Result<Option<Read>, Self::Error> {
+        buffer.extend(&vec![b'x'; self.added]);
+        Ok(Some(Read::more(self.reported)))
+    }
+}
+
+#[test]
+fn a_request_body_misreporting_its_reads_fails_the_call() {
+    for (added, reported, reason) in [
+        (5, 2, "request body read reported other than it added"),
+        (0, 0, "request body read added nothing and did not end"),
+    ] {
+        let (address, peer) = peer(|listener| {
+            let mut stream = accept(&listener);
+            assert!(head(&mut stream).contains("chunked"));
+            // The connection is retired with the request unfinished.
+            remainder(&mut stream);
+        });
+        run_endpoint(Endpoint::new(address), Options::default(), async |client| {
+            let error = client
+                .call(
+                    Request::new(Method::POST, "/", Misreporting { added, reported }),
+                    &Cancellation::never(),
+                )
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(error, Error::Body(_)), "{error:?}");
+            assert_eq!(chain(&error), ["body failed", reason]);
+            client.begin_close();
+        });
+        peer.join().unwrap();
+    }
 }

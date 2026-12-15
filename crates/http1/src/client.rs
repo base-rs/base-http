@@ -9,7 +9,7 @@ use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
     InterimHandler, InterimResponses, Method, Protocol, Request, RequestMetadata, Response,
     ResponseMetadata, Status, Version,
-    body::{Frame, ReadableBody},
+    body::{BodyBuffer, End, Read, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use std::io;
@@ -88,22 +88,24 @@ impl<W: WritableStream> RequestWriter<W> {
         self.output.begin()?;
         self.output.write_all(&self.buffer, cancellation).await?;
         self.output.flush(cancellation).await?;
-        // Activate the body only once the whole head is sent, so frames cannot follow a failed or dropped head.
+        // Activate the body only once the whole head is sent, so body data cannot follow a failed or dropped head.
         self.persistent = persistent;
         self.body = Some(request_encoder(framing));
         Ok(())
     }
 
-    /// Directly encode and flush all of the frame's data, advancing it, and
-    /// finish the request when the frame is ended. Taking the encoder before
-    /// awaiting makes a dropped, partially completed write permanently
-    /// non-resumable. The frame's data is sent from where it is, with its
-    /// chunk's framing in the same vectored write, and nothing is added to
-    /// the frame. A write that fails or is dropped may have sent part of the
-    /// data the frame still holds, so write such a frame nowhere else.
+    /// Directly encode and flush all of the buffer's data, advancing it, and
+    /// finish the request when `end` is given, with its trailers. Taking
+    /// the encoder before awaiting makes a dropped, partially completed write
+    /// permanently non-resumable. The buffer's data is sent from where it is,
+    /// with its chunk's framing in the same vectored write, and nothing is
+    /// added to the buffer. A write that fails or is dropped may have sent
+    /// part of the data the buffer still holds, so write such data nowhere
+    /// else.
     pub async fn write(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
         cancellation.check()?;
@@ -111,13 +113,14 @@ impl<W: WritableStream> RequestWriter<W> {
             .body
             .take()
             .ok_or(Error::Invalid("request output is not active"))?;
-        let end = frame.is_end();
-        let flush = !frame.is_empty() || (end && body.end_requires_output());
-        body.write(&mut self.output, frame, cancellation).await?;
+        let ends = end.is_some();
+        let flush = !buffer.is_empty() || (ends && body.end_requires_output());
+        body.write(&mut self.output, buffer, end, cancellation)
+            .await?;
         if flush {
             self.output.flush(cancellation).await?;
         }
-        if end {
+        if ends {
             self.output.completed(self.persistent);
         } else {
             self.body = Some(body);
@@ -126,8 +129,14 @@ impl<W: WritableStream> RequestWriter<W> {
     }
 
     /// Flush pending transport output. A failure retires the lane; accepted
-    /// bytes must not be replayed after an interrupted flush.
+    /// bytes must not be replayed after an interrupted flush. After a write
+    /// that failed or was dropped before it finished, the output is poisoned
+    /// and a flush fails, sending nothing of what the write left behind.
     pub async fn flush(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
+        // No request is open, yet the last one did not complete.
+        if self.body.is_none() && !self.output.is_complete() {
+            return Err(Error::Invalid("request output was interrupted"));
+        }
         let result = self.output.flush(cancellation).await;
         if result.is_err() {
             // The flush may have sent part of the request, so the output is
@@ -505,17 +514,22 @@ impl<R: ReadableStream> ResponseReader<R> {
     }
 
     /// Read `body`, detached from this reader's latest response, into
-    /// `frame`, as its [`IncomingBody`] would; reads are likewise cancellation
-    /// safe, so a pending read can be dropped and made again.
+    /// `buffer`, at most `limit` bytes, as its [`IncomingBody`] would,
+    /// returning what it read; reads
+    /// are likewise cancellation safe, so a pending read can be dropped and
+    /// made again.
     pub async fn read_body(
         &mut self,
         body: &mut DetachedBody,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), Error> {
+    ) -> Result<Read, Error> {
         self.check_follows(body);
         cancellation.check()?;
-        body.state.read(&mut self.input, frame, cancellation).await
+        body.state
+            .read(&mut self.input, buffer, limit, cancellation)
+            .await
     }
 
     // A detached body frames this reader's input only after its own head.
@@ -531,10 +545,11 @@ impl<R: ReadableStream> ResponseReader<R> {
     pub fn try_read_body(
         &mut self,
         body: &mut DetachedBody,
-        frame: &mut Frame<'_>,
-    ) -> Result<bool, Error> {
+        buffer: &mut BodyBuffer,
+        limit: usize,
+    ) -> Result<Option<Read>, Error> {
         self.check_follows(body);
-        body.state.try_read(&mut self.input, frame)
+        body.state.try_read(&mut self.input, buffer, limit)
     }
 
     pub async fn close(&mut self) -> io::Result<()> {

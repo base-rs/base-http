@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.389891,
+  "client_cpu_us_per_request": 291.9129107121046,
+  "client_involuntary_switches_per_request": 0.029559057041651397,
+  "client_system_us_per_request": 158.0,
+  "client_user_us_per_request": 133.91291071210455,
+  "client_voluntary_switches_per_request": 0.46060828142176624,
+  "concurrency": 32,
+  "elapsed_seconds": 5.009414187,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 52330.495,
+    "mean": 19546.628565286435,
+    "p50": 7831.551,
+    "p90": 33488.895,
+    "p99": 35520.511
+  },
+  "requests": 8187,
+  "requests_per_second": 1634.3228358410045,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1669,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:43733",
+    "--identity",
+    "/tmp/base-http-client-identity-gkl2awge",
+    "--concurrency",
+    "32",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-gkl2awge",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 9856,
+    "system_seconds": 3.7327049999999997,
+    "user_seconds": 0.961003
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:39317",
+    "--concurrency",
+    "32"
+  ],
+  "proxy_cpu_us_per_request": 476.2284902597403,
+  "server": {
+    "connections": 31,
+    "failures": 0,
+    "requests": 9856
+  },
+  "server_cpu_seconds_including_warmup": 8.516971000000012
+}

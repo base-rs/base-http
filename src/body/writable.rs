@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2024-2026, by Samuel Williams.
 
-use super::{BodyError, Frame, ReadableBody, Segment, WritableBody, frame::Piece};
+use super::{BodyBuffer, BodyError, End, Read, ReadableBody, SharedBytes, WritableBody};
 use crate::{Fields, future::cancellable};
 use base_scheduler::Cancellation;
 use event_listener::Event;
@@ -11,7 +11,7 @@ use std::{
 };
 
 struct State {
-    pieces: VecDeque<Piece>,
+    pieces: VecDeque<SharedBytes>,
     bytes: usize,
     trailers: Option<Fields>,
     read_closed: bool,
@@ -33,7 +33,7 @@ impl Channel {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    // The unique writer calls this at most once, from `close_write` or its drop, and never after finishing with an ended frame, so output is still open here.
+    // The unique writer calls this at most once, from `close_write` or its drop, and never after finishing with the end, so output is still open here.
     pub(crate) fn finish(&self, mut error: Option<BodyError>) {
         let discarded = {
             let mut state = self.lock();
@@ -55,37 +55,42 @@ impl Channel {
         drop(discarded);
     }
 
-    // Give the front of the queue to `frame`, or mark its end, reporting
-    // whether it did either; an error is the channel's.
-    fn take(&self, frame: &mut Frame<'_>) -> Result<bool, BodyError> {
+    // Give up to `limit` bytes from the front of the queue to `buffer`, or
+    // report the end, returning what was read; `None` when nothing is ready.
+    // A piece longer than the limit is split, and the rest stays queued. An
+    // error is the channel's.
+    fn take(&self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, BodyError> {
         let mut state = self.lock();
         if let Some(error) = &state.error {
             return Err(error.clone());
         }
-        if frame.is_full() {
-            return Ok(false);
-        }
-        if let Some(piece) = state.pieces.pop_front() {
-            state.bytes -= piece.len();
-            frame.give_segment(Segment(piece));
-            if state.write_closed && state.pieces.is_empty() {
-                let trailers = state.trailers.take();
-                frame.end(trailers);
-            }
+        if limit > 0
+            && let Some(front) = state.pieces.front_mut()
+        {
+            let piece = if front.len() <= limit {
+                state.pieces.pop_front().expect("a front piece")
+            } else {
+                front.split_to(limit)
+            };
+            let size = piece.len();
+            state.bytes -= size;
+            buffer.give(piece);
+            let read = if state.write_closed && state.pieces.is_empty() {
+                Read::last(size, state.trailers.take())
+            } else {
+                Read::more(size)
+            };
             drop(state);
             self.writable.notify(usize::MAX);
-            return Ok(true);
+            return Ok(Some(read));
         }
-        if state.write_closed {
-            let trailers = state.trailers.take();
-            frame.end(trailers);
-            return Ok(true);
+        if state.write_closed && state.pieces.is_empty() {
+            return Ok(Some(Read::last(0, state.trailers.take())));
         }
         if state.read_closed {
-            frame.end(None);
-            return Ok(true);
+            return Ok(Some(Read::ended()));
         }
-        Ok(false)
+        Ok(None)
     }
 }
 
@@ -114,10 +119,13 @@ fn fields_length(fields: &Fields) -> usize {
 ///
 /// Byte limits count data and trailer name/value bytes; the chunk limit counts
 /// each piece of data queued, and trailers wait for a piece's room under it
-/// without counting against it. Data is queued in pieces that
-/// fit the byte limit, however the writer's frame holds it: given data that
-/// fits waits for room and is queued whole, and given data larger than the
-/// limit is shared and taken in views of the same bytes, without a copy.
+/// without counting against it. Data is queued without a copy, in pieces
+/// that fit the byte limit, however the writer's buffer holds it: a segment
+/// of the buffer that fits waits for room and is queued whole, and a longer
+/// one is taken in views of the same bytes. Data from the buffer's own
+/// storage is taken as [`BodyBuffer::take_front`] takes it, shared when the
+/// piece is a large part of its storage and copied otherwise, so that the
+/// storage queued pieces keep alive stays near the data they hold.
 /// Trailers larger than the byte limit are rejected rather than waiting
 /// forever.
 /// Owners may retain additional storage. Dropping/closing the reader abandons
@@ -129,10 +137,10 @@ pub struct BodyReader {
 
 /// The unique output half of a [`BodyReader`] body.
 ///
-/// Finish by writing an ended frame or with `close_write(None)` to preserve
+/// Finish by writing with an [`End`] or with `close_write(None)` to preserve
 /// queued data. An error closes immediately and discards queued data. Dropping
 /// unfinished output reports abandonment. A cancelled or pending write leaves
-/// what it had not queued in its frame.
+/// what it had not queued in its buffer.
 pub struct BodyWriter {
     channel: Arc<Channel>,
     closed: bool,
@@ -207,94 +215,105 @@ impl ReadableBody for BodyReader {
 
     async fn read(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        limit: usize,
         cancellation: &Cancellation,
-    ) -> Result<(), BodyError> {
+    ) -> Result<Read, BodyError> {
         loop {
             cancellation.check()?;
             // Register before examining the condition to avoid lost wakeups.
             event_listener::listener!(self.channel.readable => listener);
-            if self.channel.take(frame)? || frame.is_full() {
-                return Ok(());
+            if let Some(read) = self.channel.take(buffer, limit)? {
+                return Ok(read);
+            }
+            // At a limit of 0 a read returns at once.
+            if limit == 0 {
+                return Ok(Read::more(0));
             }
             cancellable(listener, cancellation).await?;
         }
     }
 
-    fn try_read(&mut self, frame: &mut Frame<'_>) -> Result<bool, BodyError> {
-        self.channel.take(frame)
+    fn try_read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        limit: usize,
+    ) -> Result<Option<Read>, BodyError> {
+        self.channel.take(buffer, limit)
     }
 }
 
 impl BodyWriter {
-    /// Queue all of the frame's data, taking data given to it without a copy
-    /// and copying data from its own buffer, in pieces that fit the byte
-    /// limit, waiting for room as the reader takes them; when the frame is
-    /// ended, close output with its trailers once its data is queued.
-    /// Capacity counts data bytes and trailer name/value bytes, plus every
-    /// queued piece against the chunk limit, which trailers wait for room
-    /// under; trailers larger than the byte
-    /// limit are refused.
+    /// Queue all of the buffer's data, a segment at a time, in pieces that
+    /// fit the byte limit, waiting for room as the reader takes them; when
+    /// `end` is given, close output with its trailers once the data is
+    /// queued. Capacity counts data bytes and trailer name/value bytes, plus
+    /// every queued piece against the chunk limit, which trailers wait for
+    /// room under; trailers larger than the byte limit are refused. A
+    /// cancelled or dropped write leaves what it had not queued in the
+    /// buffer, and output open, and drops `end`: a caller that may retry
+    /// keeps a clone of an end carrying trailers.
     pub async fn write(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), BodyError> {
         cancellation.check()?;
-        // An empty frame queues nothing, but fails as any write would once
+        let (end, mut trailers) = match end {
+            Some(end) => (true, end.into_trailers()),
+            None => (false, None),
+        };
+        // An empty buffer queues nothing, but fails as any write would once
         // output is closed; other writes check under the loop's lock.
-        if frame.is_empty() && !frame.is_end() {
+        if buffer.is_empty() && !end {
             return writable(&self.channel.lock());
         }
         let max_bytes = self.channel.max_bytes;
+        // Trailers larger than the byte limit can never be queued, so they
+        // are refused before any data is, and the write queues nothing.
+        let trailer_length = trailers.as_ref().map_or(0, fields_length);
+        if trailer_length > max_bytes {
+            return Err(BodyError::ChunkTooLarge {
+                length: trailer_length,
+                limit: max_bytes,
+            });
+        }
         loop {
-            if frame.is_empty() && !frame.is_end() {
+            if buffer.is_empty() && !end {
                 return Ok(());
             }
-            // The room the front of the frame needs: given data whole when
-            // it fits the limit, and otherwise as much as fits, as for data
-            // in the frame's own buffer; the trailers whole.
-            let needed = if frame.is_empty() {
-                frame.trailers().map_or(0, fields_length)
+            // The room the front of the buffer needs: its first segment whole
+            // when it fits the limit, and otherwise as much as fits; once the
+            // buffer is empty, which happens here only at the end, the
+            // trailers whole.
+            let needed = if buffer.is_empty() {
+                trailer_length
             } else {
-                frame
-                    .given_front()
+                Some(buffer.data().len())
                     .filter(|&length| length <= max_bytes)
                     .unwrap_or(1)
             };
-            if needed > max_bytes {
-                return Err(BodyError::ChunkTooLarge {
-                    length: needed,
-                    limit: max_bytes,
-                });
-            }
             event_listener::listener!(self.channel.writable => listener);
             {
                 let mut state = self.channel.lock();
                 writable(&state)?;
                 let room = state.pieces.len() < self.channel.max_chunks
                     && state.bytes <= max_bytes - needed;
-                if frame.is_empty() && (needed == 0 || room) {
+                if buffer.is_empty() && (needed == 0 || room) {
                     // The end, with any trailers.
                     state.bytes += needed;
-                    state.trailers = frame.take_trailers();
+                    state.trailers = trailers.take();
                     state.write_closed = true;
                     self.closed = true;
                     drop(state);
                     self.channel.readable.notify(usize::MAX);
                     return Ok(());
                 }
-                if !frame.is_empty() && room {
-                    let fits = max_bytes - state.bytes;
-                    // Given data is taken without a copy, shared when it does
-                    // not fit whole; own data is copied.
-                    let piece = frame.take_piece(fits).unwrap_or_else(|| {
-                        let data = frame.data();
-                        let n = data.len().min(fits);
-                        let piece = data[..n].to_vec();
-                        frame.advance(n);
-                        Piece::Owned(piece)
-                    });
+                if !buffer.is_empty() && room {
+                    let piece = buffer
+                        .take_front(max_bytes - state.bytes)
+                        .expect("a buffer with data has a front segment");
                     state.bytes += piece.len();
                     state.pieces.push_back(piece);
                     drop(state);
@@ -325,7 +344,9 @@ impl BodyWriter {
                 if state.pieces.len() < self.channel.max_chunks && state.bytes < max_bytes {
                     let n = bytes.len().min(max_bytes - state.bytes);
                     state.bytes += n;
-                    state.pieces.push_back(Piece::Owned(bytes[..n].to_vec()));
+                    state
+                        .pieces
+                        .push_back(SharedBytes::from(Arc::<[u8]>::from(&bytes[..n])));
                     bytes = &bytes[n..];
                     drop(state);
                     self.channel.readable.notify(usize::MAX);
@@ -389,10 +410,11 @@ impl WritableBody for BodyWriter {
     type Error = BodyError;
     async fn write(
         &mut self,
-        frame: &mut Frame<'_>,
+        buffer: &mut BodyBuffer,
+        end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), BodyError> {
-        BodyWriter::write(self, frame, cancellation).await
+        BodyWriter::write(self, buffer, end, cancellation).await
     }
     async fn write_all(
         &mut self,

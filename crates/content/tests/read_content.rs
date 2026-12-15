@@ -166,8 +166,8 @@ struct Text {
 
 #[test]
 fn reads_a_large_piece_following_an_unfinished_escape() {
-    // The parser keeps the unfinished escape in the frame's own buffer, and
-    // the next piece is large enough to be given to the frame whole, so the
+    // The parser keeps the unfinished escape in the buffer's own storage, and
+    // the next piece is large enough to be given to the buffer whole, so the
     // two are gathered before parsing.
     let mut body = b"text=%C3%A9".to_vec();
     body.extend(std::iter::repeat_n(b'a', 20000));
@@ -189,6 +189,29 @@ fn reports_a_body_failing_without_waiting() {
         ReadErrorKind::Body(BodyError::Abandoned)
     ));
     assert_eq!(body.reads, 1);
+}
+
+#[test]
+fn reports_a_body_read_that_adds_nothing_without_ending() {
+    let mut store = MemoryStore::default();
+    let content_type = "application/x-www-form-urlencoded";
+    let steps = [
+        Step::Data(b"q=a".to_vec()),
+        Step::Data(Vec::new()),
+        Step::Last(b"b".to_vec()),
+    ];
+    let (result, body) = read::<Search>(content_type, TestBody::new(steps), &mut store);
+    let error = error(result);
+    assert!(matches!(error.kind, ReadErrorKind::BodyStalled));
+    assert_eq!(error.status(), Status::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        error.to_string(),
+        "a read of the request body added nothing and did not end"
+    );
+    assert!(error.source().is_none());
+    // Reading stopped at the read that added nothing, and closed the body.
+    assert_eq!(body.reads, 2);
+    assert!(body.closed);
 }
 
 #[test]

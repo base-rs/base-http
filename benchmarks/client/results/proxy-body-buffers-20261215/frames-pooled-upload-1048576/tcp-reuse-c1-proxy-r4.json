@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.2454840000000003,
+  "client_cpu_us_per_request": 341.10344827586215,
+  "client_involuntary_switches_per_request": 0.020203554610360018,
+  "client_system_us_per_request": 229.5900045571928,
+  "client_user_us_per_request": 111.51344371866932,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000417734,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 1923.071,
+    "mean": 759.362226340574,
+    "p50": 761.343,
+    "p90": 815.103,
+    "p99": 884.735
+  },
+  "requests": 6583,
+  "requests_per_second": 1316.4900114723096,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1266,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:52651",
+    "--identity",
+    "/tmp/base-http-client-identity-qa9a3vk1",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-qa9a3vk1",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7849,
+    "system_seconds": 2.699574,
+    "user_seconds": 0.807446
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:35131",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 446.8110587335967,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7849
+  },
+  "server_cpu_seconds_including_warmup": 5.898992000000021
+}

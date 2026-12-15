@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.2914749999999997,
+  "client_cpu_us_per_request": 342.6760879318079,
+  "client_involuntary_switches_per_request": 0.00014954389113204725,
+  "client_system_us_per_request": 229.37490653506802,
+  "client_user_us_per_request": 113.30118139673995,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000409083,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 3143.679,
+    "mean": 747.469083295947,
+    "p50": 751.103,
+    "p90": 800.767,
+    "p99": 843.263
+  },
+  "requests": 6687,
+  "requests_per_second": 1337.2905874309245,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1288,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:60805",
+    "--identity",
+    "/tmp/base-http-client-identity-53x1o9ma",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-53x1o9ma",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7975,
+    "system_seconds": 2.688409,
+    "user_seconds": 0.792179
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:37685",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 436.4373667711599,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7975
+  },
+  "server_cpu_seconds_including_warmup": 5.836728999999991
+}

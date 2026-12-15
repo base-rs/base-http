@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 3.4860230000000003,
+  "client_cpu_us_per_request": 385.70734675813236,
+  "client_involuntary_switches_per_request": 0.010621818986501438,
+  "client_system_us_per_request": 202.08906837795976,
+  "client_user_us_per_request": 183.6182783801726,
+  "client_voluntary_switches_per_request": 32.53850409382607,
+  "concurrency": 32,
+  "elapsed_seconds": 5.017162054,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 34308.095,
+    "mean": 17727.83514936932,
+    "p50": 17334.271,
+    "p90": 18825.215,
+    "p99": 29130.751
+  },
+  "requests": 9038,
+  "requests_per_second": 1801.4167975288606,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1815,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:52153",
+    "--identity",
+    "/tmp/base-http-client-identity-uu952zm6",
+    "--concurrency",
+    "32",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--payload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-uu952zm6",
+    "--payload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 10853,
+    "system_seconds": 3.7356160000000003,
+    "user_seconds": 0.846343
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:44511",
+    "--concurrency",
+    "32"
+  ],
+  "proxy_cpu_us_per_request": 422.18363586105227,
+  "server": {
+    "connections": 32,
+    "failures": 0,
+    "requests": 10853
+  },
+  "server_cpu_seconds_including_warmup": 1.8447089999999946
+}

@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.355961,
+  "client_cpu_us_per_request": 292.7750714552007,
+  "client_involuntary_switches_per_request": 0.00012426991425375916,
+  "client_system_us_per_request": 155.8748601963465,
+  "client_user_us_per_request": 136.90021125885423,
+  "client_voluntary_switches_per_request": 0.4631539704237604,
+  "concurrency": 32,
+  "elapsed_seconds": 5.01005485,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 37191.679,
+    "mean": 19887.336744625325,
+    "p50": 29310.975,
+    "p90": 31539.199,
+    "p99": 32849.919
+  },
+  "requests": 8047,
+  "requests_per_second": 1606.17004023419,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1635,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:51165",
+    "--identity",
+    "/tmp/base-http-client-identity-izmyof4w",
+    "--concurrency",
+    "32",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/frames/base-http-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-izmyof4w",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 9682,
+    "system_seconds": 3.754744,
+    "user_seconds": 0.938004
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:44325",
+    "--concurrency",
+    "32"
+  ],
+  "proxy_cpu_us_per_request": 484.6878744061144,
+  "server": {
+    "connections": 32,
+    "failures": 0,
+    "requests": 9682
+  },
+  "server_cpu_seconds_including_warmup": 8.520415000000014
+}

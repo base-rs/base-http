@@ -1,0 +1,82 @@
+{
+  "client_cpu_seconds": 2.677423,
+  "client_cpu_us_per_request": 49.32250755287009,
+  "client_involuntary_switches_per_request": 9.210817183700538e-05,
+  "client_system_us_per_request": 29.07398128361948,
+  "client_user_us_per_request": 20.24852626925061,
+  "client_voluntary_switches_per_request": 0.5448566796846216,
+  "concurrency": 32,
+  "elapsed_seconds": 5.002517577,
+  "fresh": false,
+  "implementation": "proxy",
+  "latency_us": {
+    "max": 6782.975,
+    "mean": 2946.6875567017923,
+    "p50": 2920.447,
+    "p90": 3053.567,
+    "p99": 3426.303
+  },
+  "requests": 54284,
+  "requests_per_second": 10851.336185120215,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 10485,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target-fp/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:51333",
+    "--identity",
+    "/tmp/base-http-client-identity-ixuyklwq",
+    "--concurrency",
+    "32",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--payload",
+    "65536",
+    "--upload",
+    "65536"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target-fp/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-ixuyklwq",
+    "--payload",
+    "65536",
+    "--upload",
+    "65536"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 64769,
+    "system_seconds": 3.320576,
+    "user_seconds": 1.4155
+  },
+  "proxy_command": [
+    "perf",
+    "stat",
+    "-x,",
+    "-e",
+    "cycles:u,L1-dcache-load-misses:u,L1-dcache-load-misses:k,LLC-load-misses,dTLB-load-misses,dTLB-store-misses,ld_blocks_partial.address_alias",
+    "-o",
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/proxystat2/pooled-both-2.stat",
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target-fp/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:37729",
+    "--concurrency",
+    "32"
+  ],
+  "proxy_cpu_us_per_request": 73.12257407092899,
+  "server": {
+    "connections": 29,
+    "failures": 0,
+    "requests": 64769
+  },
+  "server_cpu_seconds_including_warmup": 4.802403000000002
+}

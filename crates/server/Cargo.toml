@@ -13,7 +13,8 @@ base-http-protocol = { version = "0.4.0", path = "../protocol" }
 base-endpoint = "0.4.4"
 base-http = { version = "0.4.0", path = "../.." }
 base-http1 = { version = "0.4.0", path = "../http1" }
-base-scheduler = "0.6.6"
+base-buffer = "0.1"
+base-scheduler = "0.6.8"
 futures-util = { version = "0.3.31", default-features = false, features = ["alloc", "async-await"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"], optional = true }
 
@@ -22,7 +23,7 @@ libc = "0.2.172"
 
 [dev-dependencies]
 base-http-fixtures = { path = "../fixtures" }
-base-scheduler-native = "0.6.6"
+base-scheduler-native = "0.6.8"
 futures-lite = "2.6.1"
 
 [features]

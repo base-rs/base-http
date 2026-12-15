@@ -1,0 +1,2 @@
+{"case":"read-length","size":16384,"units":287,"ns_per_unit":3493951.38,"gib_per_second":17.888,"reads_per_unit":4097.00,"writes_per_unit":0.00}
+{"case":"read-length","size":65536,"units":312,"ns_per_unit":3211648.87,"gib_per_second":19.460,"reads_per_unit":1025.00,"writes_per_unit":0.00}

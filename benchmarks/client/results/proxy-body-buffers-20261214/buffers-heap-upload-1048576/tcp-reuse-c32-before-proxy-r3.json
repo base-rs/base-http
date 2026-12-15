@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.434536,
+  "client_cpu_us_per_request": 291.21244019138754,
+  "client_involuntary_switches_per_request": 0.0005980861244019139,
+  "client_system_us_per_request": 159.64796650717705,
+  "client_user_us_per_request": 131.56447368421053,
+  "client_voluntary_switches_per_request": 0.47739234449760765,
+  "concurrency": 32,
+  "elapsed_seconds": 5.010515812,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 38764.543,
+    "mean": 19142.61680382775,
+    "p50": 7745.535,
+    "p90": 34930.687,
+    "p99": 37060.607
+  },
+  "requests": 8360,
+  "requests_per_second": 1668.4908926897524,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1623,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:47351",
+    "--identity",
+    "/tmp/base-http-client-identity-tkni51e3",
+    "--concurrency",
+    "32",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-tkni51e3",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 9983,
+    "system_seconds": 3.7639229999999997,
+    "user_seconds": 0.919829
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:34299",
+    "--concurrency",
+    "32"
+  ],
+  "proxy_cpu_us_per_request": 469.1727937493739,
+  "server": {
+    "connections": 32,
+    "failures": 0,
+    "requests": 9983
+  },
+  "server_cpu_seconds_including_warmup": 8.525170000000003
+}

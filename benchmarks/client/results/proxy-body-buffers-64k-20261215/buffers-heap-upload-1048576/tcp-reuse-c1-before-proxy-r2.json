@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 2.186604,
+  "client_cpu_us_per_request": 334.2409049220422,
+  "client_involuntary_switches_per_request": 0.009171507184347295,
+  "client_system_us_per_request": 224.48639559767656,
+  "client_user_us_per_request": 109.75450932436561,
+  "client_voluntary_switches_per_request": 1.0,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000703066,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 3112.959,
+    "mean": 764.1230596147972,
+    "p50": 766.463,
+    "p90": 819.711,
+    "p99": 885.247
+  },
+  "requests": 6542,
+  "requests_per_second": 1308.2160475552619,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1177,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:45917",
+    "--identity",
+    "/tmp/base-http-client-identity-ox2u49e6",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--upload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-ox2u49e6",
+    "--upload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 7719,
+    "system_seconds": 2.6427340000000004,
+    "user_seconds": 0.728289
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:34243",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 436.717579997409,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 7719
+  },
+  "server_cpu_seconds_including_warmup": 6.0362089999999995
+}

@@ -1,0 +1,71 @@
+{
+  "client_cpu_seconds": 3.106756,
+  "client_cpu_us_per_request": 371.48822192992947,
+  "client_involuntary_switches_per_request": 0.0003587229463111324,
+  "client_system_us_per_request": 185.25995456176014,
+  "client_user_us_per_request": 186.22826736816936,
+  "client_voluntary_switches_per_request": 31.496950854956356,
+  "concurrency": 1,
+  "elapsed_seconds": 5.000108977,
+  "fresh": false,
+  "implementation": "before-proxy",
+  "latency_us": {
+    "max": 1893.375,
+    "mean": 597.7041961018776,
+    "p50": 586.751,
+    "p90": 643.071,
+    "p99": 699.391
+  },
+  "requests": 8363,
+  "requests_per_second": 1672.5635458084937,
+  "spawned": false,
+  "tls": false,
+  "warmup_requests": 1592,
+  "client_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "client",
+    "--implementation",
+    "base-open",
+    "--address",
+    "127.0.0.1:33453",
+    "--identity",
+    "/tmp/base-http-client-identity-loi2mm77",
+    "--concurrency",
+    "1",
+    "--seconds",
+    "5.0",
+    "--warmup",
+    "1.0",
+    "--payload",
+    "1048576"
+  ],
+  "server_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/buffers/base-http-body-buffers/benchmarks/client/target/release/base-http-client-benchmark",
+    "server",
+    "--identity",
+    "/tmp/base-http-client-identity-loi2mm77",
+    "--payload",
+    "1048576"
+  ],
+  "proxy": {
+    "failures": 0,
+    "requests": 9955,
+    "system_seconds": 3.123583,
+    "user_seconds": 0.812861
+  },
+  "proxy_command": [
+    "/home/samuel/Developer/claude-bench/body-buffers-20261214/main/benchmarks/client/target/release/base-http-client-benchmark",
+    "proxy",
+    "--origin",
+    "127.0.0.1:45337",
+    "--concurrency",
+    "1"
+  ],
+  "proxy_cpu_us_per_request": 395.42380713209445,
+  "server": {
+    "connections": 1,
+    "failures": 0,
+    "requests": 9955
+  },
+  "server_cpu_seconds_including_warmup": 1.2730709999999874
+}
