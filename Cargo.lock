@@ -238,6 +238,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-buffer"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7311de0e51922bf7d253249e51ea5a96678af72e0752b492001b9045a51959a"
+dependencies = [
+ "base-scheduler",
+]
+
+[[package]]
 name = "base-console"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -273,6 +282,7 @@ name = "base-http"
 version = "0.4.0"
 dependencies = [
  "arrayvec",
+ "base-buffer",
  "base-http-fixtures",
  "base-scheduler",
  "base-scheduler-native",
@@ -297,6 +307,7 @@ dependencies = [
 name = "base-http-client"
 version = "0.4.0"
 dependencies = [
+ "base-buffer",
  "base-endpoint",
  "base-http",
  "base-http-fixtures",
@@ -320,6 +331,7 @@ dependencies = [
 name = "base-http-content"
 version = "0.4.0"
 dependencies = [
+ "base-buffer",
  "base-http",
  "base-http-fixtures",
  "base-http-server",
@@ -335,6 +347,7 @@ dependencies = [
 name = "base-http-fixtures"
 version = "0.0.0"
 dependencies = [
+ "base-buffer",
  "base-http",
  "base-http-client",
  "base-http-server",
@@ -367,6 +380,7 @@ dependencies = [
 name = "base-http-server"
 version = "0.4.0"
 dependencies = [
+ "base-buffer",
  "base-endpoint",
  "base-http",
  "base-http-fixtures",
@@ -384,6 +398,8 @@ dependencies = [
 name = "base-http-websocket"
 version = "0.0.0"
 dependencies = [
+ "base-buffer",
+ "futures-lite",
  "tungstenite",
 ]
 
@@ -391,6 +407,7 @@ dependencies = [
 name = "base-http1"
 version = "0.4.0"
 dependencies = [
+ "base-buffer",
  "base-endpoint",
  "base-http",
  "base-scheduler",
@@ -458,18 +475,18 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler"
-version = "0.6.7"
+version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f11f9689e29546b9ea659aaab0910cdaf7dc424d70a9497e1b974a03298dea08"
+checksum = "ff2f3a943ea7c86a439ec39210765c087e232c2cc7ab8b42775feec29dc565b5"
 dependencies = [
  "event-listener",
 ]
 
 [[package]]
 name = "base-scheduler-native"
-version = "0.6.7"
+version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4459b9065be46b502880ad4b455862a603fc1366816dff1d2098564641c5236"
+checksum = "137b70a4f8800a9f3dbd4a55cabb31e19a41926dc21562bccb6173928390623c"
 dependencies = [
  "async-task",
  "base-scheduler",
@@ -481,9 +498,9 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-selector"
-version = "0.6.7"
+version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e6b76c2cf9e613af3416868e2518e71888f9c7eac39d1dd4902aff85c31e1c8"
+checksum = "7bce79fb4ed2e33fab4bd10726e170d228abb3eb45f9e2ef86e9eaef51c04d13"
 dependencies = [
  "async-io",
  "base-scheduler",
@@ -499,9 +516,9 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-timers"
-version = "0.6.7"
+version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f5efb4b00376495e86e3c3f20bb8775558c9ab9d849277b9cfcd5403fea3ad9"
+checksum = "2b623a3d61445e55bbc3b7d0ff47077b32c7f104340574fc2a18b23f113e1e67"
 
 [[package]]
 name = "base-security"
