@@ -184,7 +184,7 @@ fn invalid_text_fails_before_its_frame_is_whole() {
             Err(error) => break error,
             Ok(found) => assert!(!found, "invalid text accepted"),
         }
-        at += read(&mut decoder, &wire, at, 8192);
+        at += read(&mut decoder, &wire, at, 8192 / scale);
     };
     assert_eq!(error.code(), CloseCode::INVALID_DATA);
     assert!(at < wire.len() / 2, "failed after {at} of {}", wire.len());
