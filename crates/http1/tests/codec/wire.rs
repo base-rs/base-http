@@ -298,8 +298,24 @@ fn every_shape_of_body_arrives_whole_and_is_sent_before_a_waiting_read() {
     large.add("x-a", "1").unwrap();
     large.add("x-digest", vec![b'v'; K + 3]).unwrap();
     let mut shapes: Vec<Vec<Step>> = vec![];
-    for first in [0, 1, K - 1, K + 1, 3 * K + 7] {
-        for second in [0, 1, K] {
+    // First reads around the short body read straight after the head, 1 KiB,
+    // and the body copied after the head, 2 KiB, and around the batch size;
+    // second reads that bring the total to either side of them.
+    for first in [
+        1,
+        5,
+        1000,
+        1023,
+        1024,
+        1025,
+        2047,
+        2048,
+        2049,
+        K - 1,
+        K + 1,
+        3 * K + 7,
+    ] {
+        for second in [0, 1, 21, 1021, 1022, 2045, K] {
             for ready in [(true, true), (true, false), (false, true), (false, false)] {
                 for mix in 0..4 {
                     let piece = |n, i: usize| match (mix >> i) & 1 {
@@ -410,17 +426,40 @@ fn every_shape_of_body_arrives_whole_and_is_sent_before_a_waiting_read() {
             length: false,
         },
         Case {
+            request: GET_10,
+            trailers: None,
+            may_have_trailers: false,
+            length: true,
+        },
+        // Without a length or trailers, as close-delimited output.
+        Case {
+            request: GET,
+            trailers: None,
+            may_have_trailers: false,
+            length: false,
+        },
+        Case {
             request: HEAD,
             trailers: None,
             may_have_trailers: true,
             length: true,
         },
     ];
-    for shape in &shapes {
-        for case in &cases {
-            for step in [usize::MAX, 7, K + 1] {
-                check(case, shape, step);
-            }
+    // The shapes are independent, so they are checked on every core.
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let per_thread = shapes.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        for part in shapes.chunks(per_thread) {
+            let cases = &cases;
+            scope.spawn(move || {
+                for shape in part {
+                    for case in cases {
+                        for step in [usize::MAX, 7, 1024, K + 1] {
+                            check(case, shape, step);
+                        }
+                    }
+                }
+            });
         }
-    }
+    });
 }
