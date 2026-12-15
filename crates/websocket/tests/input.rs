@@ -393,3 +393,44 @@ fn an_owned_chunk_is_adopted_when_nothing_is_unread() {
     );
     assert_eq!(kept, payload(1000));
 }
+
+#[test]
+fn text_beyond_ascii_is_checked_alike_however_it_is_unmasked() {
+    // Text beyond ASCII, then ASCII, then invalid text: the decoder unmasks
+    // in two passes for a while after text beyond ASCII, then fuses again.
+    let mut wire = Vec::new();
+    let mut expected = Vec::new();
+    for index in 0..150 {
+        let text = if index < 10 || (80..90).contains(&index) {
+            format!("é{index}")
+        } else {
+            format!("a{index}")
+        };
+        wire.extend(masked(FIN | TEXT, text.as_bytes(), [3, 1, 4, 1]));
+        expected.push(text);
+    }
+    // Pieces of a frame arrive alone, through the general path.
+    let mut decoder = Decoder::new(Role::Server);
+    for (index, piece) in wire.chunks(5).enumerate() {
+        if index % 2 == 0 {
+            decoder.push(piece);
+        } else {
+            decoder.push(piece.to_vec());
+        }
+        while let Some(message) = decoder.next_message().unwrap() {
+            let Message::Text(text) = message else {
+                panic!("text");
+            };
+            assert_eq!(text, expected.remove(0));
+        }
+    }
+    assert!(expected.is_empty());
+    let mut decoder = Decoder::new(Role::Server);
+    decoder.push(masked(FIN | TEXT, "é".as_bytes(), [1, 2, 3, 4]));
+    assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("é")));
+    decoder.push(masked(FIN | TEXT, b"\xff", [1, 2, 3, 4]));
+    assert_eq!(
+        decoder.next_message().unwrap_err().code(),
+        CloseCode::INVALID_DATA
+    );
+}

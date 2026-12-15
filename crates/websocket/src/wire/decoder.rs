@@ -196,6 +196,9 @@ pub struct Decoder {
     // little input.
     assembling: bool,
     starved: bool,
+    // Masked text frames left to unmask and check in two passes, after the
+    // fused pass last found text that is not all ASCII.
+    plain: u8,
 }
 
 impl Decoder {
@@ -224,6 +227,7 @@ impl Decoder {
             ready: Ready::Nothing,
             assembling: true,
             starved: true,
+            plain: 0,
         }
     }
 
@@ -574,7 +578,11 @@ impl Decoder {
         let length = header.length as usize;
         let payload = &mut data[size..size + length];
         let checking = kind == MessageKind::Text && self.validate;
-        let ascii = unmask(payload, header.mask, 0, checking);
+        let fuse = checking && self.plain == 0;
+        let ascii = unmask(payload, header.mask, 0, fuse);
+        if checking && header.mask.is_some() {
+            self.plain = plain_after(self.plain, fuse, ascii);
+        }
         // Unmasked, the frame cannot go to the general path, which would
         // unmask it again: invalid text fails here, as it would there.
         if checking && !ascii && str::from_utf8(payload).is_err() {
@@ -734,7 +742,11 @@ impl Decoder {
         }
         let payload = &mut self.input.data_mut()[size..size + length];
         let checking = kind == MessageKind::Text && self.validate;
-        let ascii = unmask(payload, header.mask, 0, checking);
+        let fuse = checking && self.plain == 0;
+        let ascii = unmask(payload, header.mask, 0, fuse);
+        if checking && header.mask.is_some() {
+            self.plain = plain_after(self.plain, fuse, ascii);
+        }
         if checking && !ascii && str::from_utf8(payload).is_err() {
             return Err(ProtocolError::invalid_text());
         }
@@ -800,8 +812,12 @@ impl Decoder {
                 data.copy_within(start..start + available, self.held);
             }
             let checking = self.kind == MessageKind::Text && self.validate;
+            let fuse = checking && self.plain == 0;
             let pieces = &mut data[self.held..self.held + available];
-            let ascii = unmask(pieces, self.mask, offset, checking);
+            let ascii = unmask(pieces, self.mask, offset, fuse);
+            if checking && self.mask.is_some() {
+                self.plain = plain_after(self.plain, fuse, ascii);
+            }
             // ASCII after text checked to a character boundary is checked.
             if ascii && self.checked == self.held {
                 self.checked += available;
@@ -934,16 +950,33 @@ impl Decoder {
 
 // Unmask `data` with `key` when there is one, from `offset` within its
 // payload, and return whether it is all ASCII, checked in the same pass, when
-// `checking` and masked; otherwise `false`, leaving the check to the caller.
+// `fuse` and masked; otherwise `false`, leaving the check to the caller.
 #[inline]
-fn unmask(data: &mut [u8], key: Option<[u8; 4]>, offset: usize, checking: bool) -> bool {
+fn unmask(data: &mut [u8], key: Option<[u8; 4]>, offset: usize, fuse: bool) -> bool {
     match key {
-        Some(key) if checking => unmask_ascii(data, key, offset),
+        Some(key) if fuse => unmask_ascii(data, key, offset),
         Some(key) => {
             apply_mask(data, key, offset);
             false
         }
         None => false,
+    }
+}
+
+// Text frames unmasked and checked in two passes after the fused pass finds
+// text that is not all ASCII: such text is checked in full anyway, and the
+// fused pass would only add its own work; the fused pass is tried again after
+// them, in case the text has turned to ASCII.
+const PLAIN_RUN: u8 = 64;
+
+// How many masked text frames are left to unmask in two passes, after one
+// unmasked with the fused pass, `fused`, or not, that found `ascii` text.
+#[inline]
+fn plain_after(plain: u8, fused: bool, ascii: bool) -> u8 {
+    match (fused, ascii) {
+        (true, true) => 0,
+        (true, false) => PLAIN_RUN,
+        (false, _) => plain - 1,
     }
 }
 
