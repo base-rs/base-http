@@ -220,8 +220,8 @@ fn text_split_within_a_character_is_whole_once_it_arrives() {
 
 #[test]
 fn fragmented_messages_are_assembled_in_place() {
-    // Fragments longer than a short message's, so that later ones are moved
-    // back over the headers and control frames between them.
+    // Later fragments are moved back over the headers and control frames
+    // between them, then unmasked.
     let first = payload(300);
     let second = payload(200);
     let mut wire = plain(BINARY, &first);

@@ -38,6 +38,48 @@ pub fn apply_mask(data: &mut [u8], key: [u8; 4], offset: usize) {
     }
 }
 
+// Unmask `data` as `apply_mask` does, and return whether every unmasked byte
+// is ASCII, which is text without a further check: one pass over the bytes
+// rather than one to unmask and one to check them.
+#[inline]
+pub(crate) fn unmask_ascii(data: &mut [u8], key: [u8; 4], offset: usize) -> bool {
+    let shift = offset % 4;
+    let key = [
+        key[shift],
+        key[(shift + 1) % 4],
+        key[(shift + 2) % 4],
+        key[(shift + 3) % 4],
+    ];
+    let mut block = [0; 32];
+    for (index, byte) in block.iter_mut().enumerate() {
+        *byte = key[index % 4];
+    }
+    let mut seen = [0u8; 32];
+    let (blocks, rest) = data.as_chunks_mut::<32>();
+    for bytes in blocks {
+        for ((byte, key), seen) in bytes.iter_mut().zip(block).zip(seen.iter_mut()) {
+            *byte ^= key;
+            *seen |= *byte;
+        }
+    }
+    let mut any = seen.iter().fold(0, |any, byte| any | byte);
+    let word = u32::from_ne_bytes(key);
+    let (words, rest) = rest.as_chunks_mut::<4>();
+    for bytes in words {
+        let unmasked = u32::from_ne_bytes(*bytes) ^ word;
+        *bytes = unmasked.to_ne_bytes();
+        any |= unmasked
+            .to_ne_bytes()
+            .iter()
+            .fold(0, |any, byte| any | byte);
+    }
+    for (byte, key) in rest.iter_mut().zip(key) {
+        *byte ^= key;
+        any |= *byte;
+    }
+    any & 0x80 == 0
+}
+
 /// Append `payload` to `output`, masked with `key` from `offset` onwards, as a
 /// client sends a payload it cannot mask in place because it is borrowed. It
 /// copies the payload once.
