@@ -614,7 +614,8 @@ mod tests {
                 },
             ] {
                 compare(bytes, &[bytes], role, reading, limit, uses);
-                for split in 0..=bytes.len() {
+                // Under Miri, a sample of the splits.
+                for split in (0..=bytes.len()).step_by(if cfg!(miri) { 7 } else { 1 }) {
                     let (head, tail) = bytes.split_at(split);
                     compare(bytes, &[head, tail], role, reading, limit, uses);
                 }

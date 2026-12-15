@@ -19,6 +19,10 @@ const PING: u8 = 0x9;
 // The most room the decoder reserves for a frame at a time.
 const STEP: usize = 256 * 1024;
 
+// Under Miri, which interprets every byte, inputs are smaller and read in
+// fewer ways, but still past the step the input grows by.
+const LARGE: usize = if cfg!(miri) { 300_000 } else { 1 << 20 };
+
 // A client's frame: its header, then its payload masked with `key`.
 fn masked(first: u8, payload: &[u8], key: [u8; 4]) -> Vec<u8> {
     let mut encoder = Encoder::new(Role::Client);
@@ -71,7 +75,7 @@ fn read(decoder: &mut Decoder, wire: &[u8], at: usize, step: usize) -> usize {
 
 #[test]
 fn frames_of_every_size_arrive_whole_however_they_are_read() {
-    let lengths = [0, 1, 125, 126, 65_535, 65_536, 1 << 20];
+    let lengths = [0, 1, 125, 126, 65_535, 65_536, LARGE];
     let mut wire = Vec::new();
     for (index, &length) in lengths.iter().enumerate() {
         wire.extend(masked(
@@ -80,7 +84,12 @@ fn frames_of_every_size_arrive_whole_however_they_are_read() {
             [index as u8, 2, 3, 4],
         ));
     }
-    for step in [1, 7, 4096, usize::MAX] {
+    let steps: &[usize] = if cfg!(miri) {
+        &[4096, usize::MAX]
+    } else {
+        &[1, 7, 4096, usize::MAX]
+    };
+    for &step in steps {
         let mut decoder = Decoder::new(Role::Server);
         let mut at = 0;
         let mut found = Vec::new();
@@ -102,7 +111,7 @@ fn frames_of_every_size_arrive_whole_however_they_are_read() {
 
 #[test]
 fn a_large_message_is_kept_without_a_copy() {
-    let length = 1 << 20;
+    let length = LARGE;
     let wire = masked(FIN | BINARY, &payload(length), [9, 8, 7, 6]);
     let mut decoder = Decoder::new(Role::Server);
     let mut at = 0;
@@ -163,9 +172,10 @@ fn a_header_alone_commits_at_most_a_step() {
 
 #[test]
 fn invalid_text_fails_before_its_frame_is_whole() {
-    let mut text = "valid ".repeat(1000).into_bytes();
+    let scale = if cfg!(miri) { 10 } else { 1 };
+    let mut text = "valid ".repeat(1000 / scale).into_bytes();
     text.extend(b"\xff");
-    text.extend(vec![b'a'; 100_000]);
+    text.extend(vec![b'a'; 100_000 / scale]);
     let wire = masked(FIN | TEXT, &text, [1, 2, 3, 4]);
     let mut decoder = Decoder::new(Role::Server);
     let mut at = 0;
@@ -182,7 +192,7 @@ fn invalid_text_fails_before_its_frame_is_whole() {
 
 #[test]
 fn text_split_within_a_character_is_whole_once_it_arrives() {
-    let text = "é".repeat(5000);
+    let text = "é".repeat(if cfg!(miri) { 500 } else { 5000 });
     let wire = masked(FIN | TEXT, text.as_bytes(), [5, 6, 7, 8]);
     for by_event in [false, true] {
         let mut decoder = Decoder::new(Role::Server);
