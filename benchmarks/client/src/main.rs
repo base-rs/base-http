@@ -282,7 +282,10 @@ async fn consume_base(mut body: impl ReadableBody) -> Result<()> {
     loop {
         let next = match body.try_read(&mut buffer, usize::MAX)? {
             Some(next) => next,
-            None => body.read(&mut buffer, usize::MAX, &Cancellation::never()).await?,
+            None => {
+                body.read(&mut buffer, usize::MAX, &Cancellation::never())
+                    .await?
+            }
         };
         while !buffer.is_empty() {
             let data = buffer.data();
