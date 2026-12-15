@@ -247,18 +247,9 @@ fn measure(case: &str, budget: Duration) {
 }
 
 fn main() {
-    // Freed buffers would otherwise return memory to the system mid-measurement.
-    // Setting the trim threshold stops glibc raising its mmap threshold as
-    // large blocks are freed, as it otherwise does, so it is set too: blocks
-    // of up to 64 MiB come from the heap and are reused, as they would be in
-    // a process that has freed one, rather than mapped afresh, and faulted
-    // in, each time.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: mallopt only sets allocator parameters, before any thread starts.
-    unsafe {
-        libc::mallopt(libc::M_TRIM_THRESHOLD, i32::MAX);
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 64 << 20);
-    }
+    // The allocator keeps glibc's defaults, as an application's would: its
+    // mmap threshold rises once it frees a large block, so later ones come
+    // from the heap.
     let seconds: f64 = std::env::args()
         .nth(1)
         .map(|seconds| seconds.parse().expect("seconds per case"))
