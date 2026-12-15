@@ -47,6 +47,78 @@ Copies of each received byte, beyond the transport's into the connection:
 | A fragmented message | +1: into the assembly buffer | +1 for each fragment after the first, moved back over the headers before it, and 0 for one within 64 bytes of the front |
 | A message kept | +1: into a vector | 0 when at least 512 bytes and half the input's storage, shared; +1 otherwise, into a block of its own |
 
+## Results: fed only through the input, hana, 2026-12-16
+
+After the decoder's `push` was removed, so that it is fed only through its input, and base-buffer 0.1.1 began moving a block's data to the front only when the data is no longer than the room before it: the same host, protocol and builds of `main` as the round below, five runs alternating, the affected cases only. The JSON lines and the script are in [`results/input-only-20261216`](results/input-only-20261216).
+
+The `codec` benchmark, as built: `decode-*` gives owned chunks with `input().adopt`, `compare-base` reads into the input, and `compare-base-extend`, on this branch only, copies borrowed chunks with `input().extend`:
+
+| Case | Frame | `main` | `websocket-decoder` | Change |
+| --- | --- | --- | --- | --- |
+| decode-event masked | 2 B | 19.3 ns \[19.2 ns–20.7 ns] | 17.9 ns \[17.9 ns–18.1 ns] | -7.1% |
+| decode-message masked | 2 B | 20.4 ns \[20.2 ns–21.5 ns] | 17.4 ns \[17.3 ns–17.5 ns] | -14.9% |
+| decode-event unmasked | 2 B | 15.9 ns \[15.5 ns–16.3 ns] | 14.0 ns \[13.9 ns–14.1 ns] | -11.9% |
+| decode-message unmasked | 2 B | 16.3 ns \[16.2 ns–17.0 ns] | 13.3 ns \[13.2 ns–13.4 ns] | -18.6% |
+| decode-event masked | 16 B | 20.5 ns \[20.5 ns–21.4 ns] | 19.5 ns \[19.5 ns–19.9 ns] | -5.0% |
+| decode-message masked | 16 B | 21.4 ns \[21.1 ns–22.1 ns] | 19.6 ns \[19.6 ns–19.7 ns] | -8.1% |
+| decode-event unmasked | 16 B | 16.1 ns \[15.9 ns–17.3 ns] | 14.3 ns \[14.3 ns–14.6 ns] | -11.0% |
+| decode-message unmasked | 16 B | 16.6 ns \[16.6 ns–17.5 ns] | 14.2 ns \[14.1 ns–14.2 ns] | -14.8% |
+| decode-event masked | 64 B | 22.5 ns \[22.3 ns–23.8 ns] | 21.0 ns \[20.9 ns–21.2 ns] | -6.7% |
+| decode-message masked | 64 B | 23.1 ns \[23.0 ns–24.3 ns] | 22.6 ns \[22.4 ns–23.1 ns] | -2.5%, overlapping |
+| decode-event unmasked | 64 B | 17.7 ns \[17.4 ns–18.0 ns] | 15.8 ns \[15.6 ns–16.0 ns] | -10.9% |
+| decode-message unmasked | 64 B | 18.0 ns \[17.9 ns–18.7 ns] | 16.9 ns \[16.7 ns–17.1 ns] | -5.9% |
+| decode-event masked | 125 B | 26.8 ns \[26.8 ns–27.6 ns] | 26.4 ns \[26.1 ns–26.7 ns] | -1.7% |
+| decode-message masked | 125 B | 28.4 ns \[28.1 ns–30.1 ns] | 29.9 ns \[29.6 ns–30.9 ns] | +5.4%, overlapping |
+| decode-event unmasked | 125 B | 19.6 ns \[19.4 ns–20.7 ns] | 18.4 ns \[18.2 ns–18.7 ns] | -6.4% |
+| decode-message unmasked | 125 B | 20.1 ns \[19.9 ns–21.0 ns] | 20.5 ns \[20.3 ns–21.2 ns] | +2.1%, overlapping |
+| decode-event masked | 1 KiB | 85.8 ns \[85.5 ns–88.6 ns] | 83.5 ns \[83.2 ns–88.1 ns] | -2.6%, overlapping |
+| decode-message masked | 1 KiB | 87.6 ns \[87.2 ns–89.8 ns] | 94.6 ns \[94.3 ns–97.6 ns] | +8.0% |
+| decode-event unmasked | 1 KiB | 40.2 ns \[39.7 ns–42.5 ns] | 42.6 ns \[42.1 ns–44.0 ns] | +6.1%, overlapping |
+| decode-message unmasked | 1 KiB | 42.8 ns \[42.1 ns–44.9 ns] | 71.5 ns \[71.3 ns–72.9 ns] | +67.3% |
+| decode-event masked | 4 KiB | 298.9 ns \[297.5 ns–313.3 ns] | 302.8 ns \[300.1 ns–312.9 ns] | +1.3%, overlapping |
+| decode-message masked | 4 KiB | 308.9 ns \[304.8 ns–316.9 ns] | 344.6 ns \[343.0 ns–347.2 ns] | +11.6% |
+| decode-event unmasked | 4 KiB | 73.3 ns \[73.3 ns–80.0 ns] | 80.5 ns \[79.9 ns–83.3 ns] | +9.7%, overlapping |
+| decode-message unmasked | 4 KiB | 93.2 ns \[92.2 ns–100.1 ns] | 247.9 ns \[244.4 ns–253.6 ns] | +165.9% |
+| decode-event masked | 64 KiB | 4.63 µs \[4.59 µs–4.67 µs] | 4.66 µs \[4.61 µs–4.83 µs] | +0.5%, overlapping |
+| decode-message masked | 64 KiB | 6.17 µs \[6.07 µs–6.43 µs] | 6.69 µs \[6.57 µs–6.85 µs] | +8.5% |
+| decode-event unmasked | 64 KiB | 129.9 ns \[127.2 ns–132.8 ns] | 240.9 ns \[236.9 ns–247.8 ns] | +85.5% |
+| decode-message unmasked | 64 KiB | 3.59 µs \[3.54 µs–3.66 µs] | 4.95 µs \[4.85 µs–5.03 µs] | +37.7% |
+| decode-event masked | 1 MiB | 72.0 µs \[71.6 µs–72.7 µs] | 73.5 µs \[72.8 µs–75.9 µs] | +2.1% |
+| decode-message masked | 1 MiB | 115.6 µs \[115.4 µs–116.3 µs] | 109.6 µs \[108.6 µs–112.1 µs] | -5.2% |
+| decode-event unmasked | 1 MiB | 1.67 µs \[1.63 µs–1.71 µs] | 2.47 µs \[2.43 µs–2.52 µs] | +47.8% |
+| decode-message unmasked | 1 MiB | 77.2 µs \[76.5 µs–78.0 µs] | 78.9 µs \[78.6 µs–81.1 µs] | +2.2% |
+| compare-base | 2 B | 23.7 ns \[23.4 ns–23.7 ns] | 18.3 ns \[18.2 ns–19.5 ns] | -22.5% |
+| compare-base-extend | 2 B | — | 17.8 ns \[17.6 ns–18.9 ns] |  |
+| compare-base | 64 B | 28.9 ns \[28.7 ns–29.1 ns] | 22.5 ns \[22.4 ns–23.5 ns] | -22.1% |
+| compare-base-extend | 64 B | — | 21.9 ns \[21.8 ns–22.6 ns] |  |
+| compare-base | 125 B | 35.3 ns \[35.1 ns–35.4 ns] | 29.2 ns \[29.1 ns–30.5 ns] | -17.2% |
+| compare-base-extend | 125 B | — | 29.1 ns \[28.8 ns–30.6 ns] |  |
+| compare-base | 1 KiB | 102.3 ns \[100.4 ns–104.8 ns] | 88.5 ns \[88.1 ns–92.2 ns] | -13.5% |
+| compare-base-extend | 1 KiB | — | 88.7 ns \[88.5 ns–94.1 ns] |  |
+| compare-base | 4 KiB | 349.4 ns \[343.2 ns–355.8 ns] | 323.4 ns \[317.3 ns–333.9 ns] | -7.5% |
+| compare-base-extend | 4 KiB | — | 316.7 ns \[315.9 ns–343.5 ns] |  |
+| compare-base | 64 KiB | 6.89 µs \[6.87 µs–7.32 µs] | 6.30 µs \[6.21 µs–6.66 µs] | -8.5% |
+| compare-base-extend | 64 KiB | — | 6.28 µs \[6.24 µs–6.56 µs] |  |
+| compare-base | 1 MiB | 110.9 µs \[108.6 µs–112.6 µs] | 89.1 µs \[87.9 µs–91.0 µs] | -19.7% |
+| compare-base-extend | 1 MiB | — | 93.4 µs \[92.4 µs–97.2 µs] |  |
+
+- **Reading into the input**, the comparison with tungstenite and fastwebsockets, costs 8–23% less than `main` at every size, apart, 20% less at 1 MiB, where copying borrowed chunks cost 16% more before the compaction rule; copying them with `extend` now costs 16% less there.
+- **Owned chunks** cost 3–19% less for frames of up to 64 bytes, all but one apart. A stream cut every 64 KiB leaves part of a frame unread at almost every chunk, so `adopt` copies almost every chunk: unmasked messages of 1 KiB to 64 KiB cost up to 2.7 times as much as `main`'s, which took each chunk and copied only a frame spanning two, and pieces of large unmasked frames, which `main` read from the chunk without touching them, 48–86% more. With the compaction rule, 1 MiB messages cost 5.2% less masked and 2.2% more unmasked, where they had cost 30–57% more. Completing a frame from an owned chunk and adopting the rest would close the gap; the user left it for later.
+
+A spot-check of session cases, as built:
+
+| Case | Message | `main` | `websocket-decoder` | Change |
+| --- | --- | --- | --- | --- |
+| binary | 16 B | 22.6 ns \[22.5 ns–23.1 ns] | 20.0 ns \[19.9 ns–21.5 ns] | -11.3% |
+| binary | 1 MiB | 119.7 µs \[116.5 µs–122.9 µs] | 89.6 µs \[87.7 µs–91.8 µs] | -25.1% |
+| binary-kept | 16 B | 34.5 ns \[34.0 ns–35.6 ns] | 38.3 ns \[37.5 ns–41.4 ns] | +11.1% |
+| binary-kept | 1 MiB | 167.0 µs \[164.7 µs–170.6 µs] | 121.8 µs \[119.9 µs–124.3 µs] | -27.1% |
+| fragmented | 16 B | 101.8 ns \[101.2 ns–109.4 ns] | 98.1 ns \[97.2 ns–101.4 ns] | -3.6%, overlapping |
+| fragmented | 1 MiB | 119.7 µs \[118.9 µs–127.2 µs] | 102.4 µs \[101.9 µs–105.8 µs] | -14.5% |
+| text | 1 KiB | 163.3 ns \[158.4 ns–173.9 ns] | 101.9 ns \[99.7 ns–106.3 ns] | -37.6% |
+
+The bodies benchmark, this tree on base-buffer 0.1.0 against 0.1.1 with the compaction rule, five runs alternating: 29 of its 30 cases changed by -3.9% to +2.2%, all overlapping. `respond-owned` at 16 MiB measured +37.4%, overlapping, with both builds' runs spread from 4.8 ms to 8.8 ms where the round below measured 3.1 ms; run again on its own, five times alternating, it measured +0.9%, overlapping, both builds spread alike, so the spread is the host's, not base-buffer's.
+
 ## Results: the decoder's fourth step after the fixes, hana, 2026-12-16
 
 `main` at `6745e2e0` with `main.patch`, against `websocket-decoder` on base-buffer 0.1.1, through a local path patch until it is published, built with Rust 1.99.1 on hana's Intel Xeon E3-1240 v6, pinned to CPU 3, holding the host's benchmark lock with Falcon stopped; five runs alternating between the builds, each case of `session` in a process of its own, 1 second per case; medians, with the range in brackets, and the change marked overlapping where some run of one build does not beat every run of the other. The JSON lines, `perf stat` counts for every session case, the bodies benchmark's runs and the scripts are in [`results/decoder-fixes-20261216`](results/decoder-fixes-20261216).
