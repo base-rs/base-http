@@ -173,9 +173,10 @@ fn compare(size: usize, budget: Duration) {
         ("compare-base", &|input| {
             let mut decoder = Decoder::new(Role::Server);
             let mut messages = 0;
-            // Each chunk is copied, as a body's read would produce it.
+            // Each chunk is copied into the decoder's input, as a body's read
+            // would produce it.
             for chunk in input.chunks(CHUNK) {
-                decoder.push(chunk.to_vec());
+                decoder.push(chunk);
                 while let Some(message) = decoder.next_message().unwrap() {
                     black_box(message);
                     messages += 1;

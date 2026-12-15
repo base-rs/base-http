@@ -1,0 +1,506 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index c12a09fe..c9d80575 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2,6 +2,41 @@
+ # It is not intended for manual editing.
+ version = 4
+ 
++[[package]]
++name = "arrayvec"
++version = "0.7.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
++
++[[package]]
++name = "base-buffer"
++version = "0.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e7311de0e51922bf7d253249e51ea5a96678af72e0752b492001b9045a51959a"
++dependencies = [
++ "base-scheduler",
++]
++
++[[package]]
++name = "base-endpoint"
++version = "0.4.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c5dab860df48ec6e85fb41a11316d937626162f831777beaacda4fffda99f053"
++dependencies = [
++ "base-scheduler",
++]
++
++[[package]]
++name = "base-http"
++version = "0.4.0"
++dependencies = [
++ "arrayvec",
++ "base-buffer",
++ "base-scheduler",
++ "event-listener",
++ "smallvec",
++]
++
+ [[package]]
+ name = "base-http-websocket"
+ version = "0.0.0"
+@@ -13,7 +48,11 @@ dependencies = [
+ name = "base-http-websocket-benchmark"
+ version = "0.0.0"
+ dependencies = [
++ "base-endpoint",
++ "base-http",
+  "base-http-websocket",
++ "base-http1",
++ "base-scheduler",
+  "fastwebsockets",
+  "futures-lite",
+  "libc",
+@@ -21,6 +60,27 @@ dependencies = [
+  "tungstenite",
+ ]
+ 
++[[package]]
++name = "base-http1"
++version = "0.4.0"
++dependencies = [
++ "base-buffer",
++ "base-endpoint",
++ "base-http",
++ "base-scheduler",
++ "httparse",
++ "smallvec",
++]
++
++[[package]]
++name = "base-scheduler"
++version = "0.6.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ff2f3a943ea7c86a439ec39210765c087e232c2cc7ab8b42775feec29dc565b5"
++dependencies = [
++ "event-listener",
++]
++
+ [[package]]
+ name = "bytes"
+ version = "1.12.2"
+@@ -53,6 +113,16 @@ dependencies = [
+  "libc",
+ ]
+ 
++[[package]]
++name = "event-listener"
++version = "5.4.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
++dependencies = [
++ "parking",
++ "pin-project-lite",
++]
++
+ [[package]]
+ name = "fastrand"
+ version = "2.5.0"
+@@ -120,6 +190,12 @@ dependencies = [
+  "rand_core 0.10.1",
+ ]
+ 
++[[package]]
++name = "httparse"
++version = "1.10.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
++
+ [[package]]
+ name = "libc"
+ version = "0.2.191"
+@@ -224,6 +300,12 @@ version = "0.10.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+ 
++[[package]]
++name = "smallvec"
++version = "1.16.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
++
+ [[package]]
+ name = "syn"
+ version = "2.0.119"
+diff --git a/Cargo.toml b/Cargo.toml
+index d19cb6e1..6ba5d91a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -11,7 +11,16 @@ publish = false
+ name = "codec"
+ path = "src/codec.rs"
+ 
++[[bin]]
++name = "session"
++path = "src/session.rs"
++
+ [dependencies]
++# A session's reading through an upgraded HTTP/1 connection.
++base-endpoint = "0.4.2"
++base-http = { path = "../.." }
++base-http1 = { path = "../../crates/http1" }
++base-scheduler = "=0.6.8"
+ base-http-websocket = { path = "../../crates/websocket" }
+ # Compared for decoding and unmasking, as servers receiving masked frames.
+ fastwebsockets = { version = "=0.10.0", default-features = false }
+diff --git a/src/session.rs b/src/session.rs
+new file mode 100644
+index 00000000..baf7495f
+--- /dev/null
++++ b/src/session.rs
+@@ -0,0 +1,270 @@
++// Released under the MIT License.
++// Copyright, 2026, by Samuel Williams.
++
++//! A WebSocket session's reading, as the decoder's fourth step changes it: a
++//! server reads a client's masked frames from an upgraded HTTP/1
++//! connection's input body, from memory, into the decoder, as
++//! [`via`](via.rs) does with this build's decoder. Each round answers an
++//! upgrade request with 101 and reads 32 MiB of frames, messages of 16 bytes
++//! to 1 MiB, in cases:
++//!
++//! - `binary`: binary messages in one frame each, read borrowed.
++//! - `binary-kept`: the same, each kept beyond the next read, as an
++//!   application that queues or forwards it does, and dropped then.
++//! - `text` and `text-unchecked`: text of ASCII, with the decoder checking it
++//!   and not; `text-mixed` and `text-mixed-unchecked`: text of which about
++//!   half the characters take two or three bytes.
++//! - `fragmented`: binary messages in four frames each.
++//!
++//! Input comes at most 256 KiB per read, as a socket's receive buffer would
++//! hold it, and the body is read 16 KiB at a time, or more where the decoder
++//! offers a large frame room. Each case prints one JSON line with nanoseconds
++//! and allocations per message and GiB per second of payload. Run it pinned
++//! to one CPU: `taskset -c 3 target/release/session [SECONDS [FILTER]]`,
++//! where the filter selects cases by a part of their name and size, such as
++//! `text/1024`. Each case runs in a process of its own, as the bodies
++//! benchmark's do; `SESSION_CASE` names the one case a process measures.
++
++mod via;
++
++use std::{
++    alloc::{GlobalAlloc, Layout, System},
++    io,
++    sync::atomic::{AtomicU64, Ordering},
++    time::{Duration, Instant},
++};
++
++use base_endpoint::stream::{ReadableStream, WritableStream};
++use base_http::{Protocol, Response, Status};
++use base_http_websocket::wire::{Encoder, MessageKind, Role, apply_mask};
++use base_http1::{Options, RequestReader, ResponseWriter};
++use base_scheduler::{Cancellation, OperationResult};
++use futures_lite::future::block_on;
++use via::Session;
++
++// Allocations, counted for each message.
++struct Counting;
++
++static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
++
++// SAFETY: forwards to the system allocator, counting.
++unsafe impl GlobalAlloc for Counting {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
++        // SAFETY: the caller's layout, as `GlobalAlloc::alloc` requires.
++        unsafe { System.alloc(layout) }
++    }
++
++    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
++        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
++        // SAFETY: the caller's block, as `GlobalAlloc::realloc` requires.
++        unsafe { System.realloc(pointer, layout, size) }
++    }
++
++    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
++        // SAFETY: the caller's block, as `GlobalAlloc::dealloc` requires.
++        unsafe { System.dealloc(pointer, layout) }
++    }
++}
++
++#[global_allocator]
++static ALLOCATOR: Counting = Counting;
++
++// The most a transport read returns, as a socket's receive buffer holds.
++const STEP: usize = 256 * 1024;
++const KEY: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
++const SIZES: [usize; 6] = [16, 125, 1024, 16 * 1024, 64 * 1024, 1 << 20];
++const KINDS: [&str; 7] = [
++    "binary",
++    "binary-kept",
++    "text",
++    "text-unchecked",
++    "text-mixed",
++    "text-mixed-unchecked",
++    "fragmented",
++];
++const UPGRADE: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
++
++// Input read from memory, at most `STEP` bytes per read.
++struct Memory<'a>(&'a [u8]);
++
++impl ReadableStream for Memory<'_> {
++    async fn read_into(&mut self, buffer: &mut [u8], _: &Cancellation) -> OperationResult<usize> {
++        Ok(self.try_read_into(buffer)?)
++    }
++
++    fn try_read_into(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
++        let n = self.0.len().min(buffer.len()).min(STEP);
++        buffer[..n].copy_from_slice(&self.0[..n]);
++        self.0 = &self.0[n..];
++        Ok(n)
++    }
++
++    async fn close(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++// Output discarded: the only response is the 101.
++struct Discard;
++
++impl WritableStream for Discard {
++    async fn write(&mut self, bytes: &[u8], _: &Cancellation) -> OperationResult<usize> {
++        Ok(bytes.len())
++    }
++
++    async fn write_vectored(
++        &mut self,
++        slices: &[io::IoSlice<'_>],
++        _: &Cancellation,
++    ) -> OperationResult<usize> {
++        Ok(slices.iter().map(|slice| slice.len()).sum())
++    }
++
++    async fn flush(&mut self, _: &Cancellation) -> OperationResult<()> {
++        Ok(())
++    }
++
++    async fn close(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++// A message's payload of `size` bytes: binary, ASCII text, or text of which
++// about half the characters take more than a byte.
++fn payload(kind: &str, size: usize) -> (MessageKind, Vec<u8>) {
++    if kind.starts_with("text-mixed") {
++        let pattern = "a é b € c ü d ∑ ".as_bytes();
++        let mut text: Vec<u8> = pattern.iter().copied().cycle().take(size).collect();
++        // End on a whole character, padding with ASCII.
++        while std::str::from_utf8(&text).is_err() {
++            text.pop();
++        }
++        text.resize(size, b'.');
++        (MessageKind::Text, text)
++    } else if kind.starts_with("text") {
++        let pattern = br#"{"type":"update","id":12345,"value":"abcdefgh"},"#;
++        let text = pattern.iter().copied().cycle().take(size).collect();
++        (MessageKind::Text, text)
++    } else {
++        (MessageKind::Binary, (0..size).map(|i| i as u8).collect())
++    }
++}
++
++// A message of `kind` as a client sends it: masked, in four frames when
++// fragmented.
++fn message(kind: &str, size: usize) -> Vec<u8> {
++    let (message_kind, payload) = payload(kind, size);
++    let fragments = if kind == "fragmented" { 4 } else { 1 };
++    let mut encoder = Encoder::new(Role::Client);
++    let mut wire = Vec::new();
++    let pieces: Vec<&[u8]> = payload.chunks(size.div_ceil(fragments)).collect();
++    for (index, piece) in pieces.iter().enumerate() {
++        let last = index + 1 == pieces.len();
++        let header = encoder.data(message_kind, last, piece.len(), Some(KEY));
++        wire.extend(header.as_ref());
++        let start = wire.len();
++        wire.extend(*piece);
++        apply_mask(&mut wire[start..], KEY, 0);
++    }
++    wire
++}
++
++// Every case, as its name and size, in the order they run.
++fn cases() -> Vec<String> {
++    let mut cases = Vec::new();
++    for kind in KINDS {
++        for size in SIZES {
++            cases.push(format!("{kind}/{size}"));
++        }
++    }
++    cases
++}
++
++// Measure every selected case, each in a process of its own, this program
++// started with the same arguments for it.
++fn run_each_in_a_process() {
++    let filter = std::env::args().nth(2).unwrap_or_default();
++    let program = std::env::current_exe().expect("this program");
++    for case in cases().into_iter().filter(|case| case.contains(&filter)) {
++        let status = std::process::Command::new(&program)
++            .args(std::env::args().skip(1))
++            .env("SESSION_CASE", &case)
++            .status()
++            .expect("start a process for the case");
++        assert!(status.success(), "{case} failed: {status}");
++    }
++}
++
++// Read rounds of the case's input until `budget` passes, and print one JSON
++// line.
++fn measure(case: &str, budget: Duration) {
++    let (kind, size) = case.split_once('/').expect("kind/size");
++    let size: usize = size.parse().expect("a size");
++    let validate = !kind.ends_with("-unchecked");
++    if !validate && !via::UNCHECKED {
++        // This build's decoder always checks text.
++        return;
++    }
++    let keep = kind == "binary-kept";
++    let one = message(kind, size);
++    let count = (32usize << 20).div_ceil(one.len());
++    let mut input = UPGRADE.to_vec();
++    input.extend(one.repeat(count));
++    let mut session = Session::new(64 << 20, validate);
++    let (mut messages, mut bytes, mut elapsed) = (0u64, 0u64, Duration::ZERO);
++    let mut allocations = 0;
++    while elapsed < budget {
++        let before = ALLOCATIONS.load(Ordering::Relaxed);
++        let start = Instant::now();
++        let (read, payload) = block_on(async {
++            let never = Cancellation::never();
++            let mut requests = RequestReader::new(Memory(&input), Options::default()).unwrap();
++            let (mut request, exchange) = requests.read_request(&never).await.unwrap().unwrap();
++            let mut response = Response::empty(Status::SWITCHING_PROTOCOLS);
++            response.protocol = Some(Protocol::new("websocket").unwrap());
++            let mut writer = ResponseWriter::new(Discard);
++            writer
++                .write_response(&exchange, &mut response, &never)
++                .await
++                .unwrap();
++            session.drain(&mut request.body, keep).await
++        });
++        elapsed += start.elapsed();
++        allocations += ALLOCATIONS.load(Ordering::Relaxed) - before;
++        assert_eq!(read, count as u64, "{case} read every message");
++        assert_eq!(payload, (count * size) as u64);
++        messages += read;
++        bytes += payload;
++    }
++    let seconds = elapsed.as_secs_f64();
++    println!(
++        "{{\"case\":\"{kind}\",\"size\":{size},\"messages\":{messages},\"ns_per_message\":{:.2},\"gib_per_second\":{:.3},\"allocations_per_message\":{:.4}}}",
++        seconds * 1e9 / messages as f64,
++        bytes as f64 / seconds / (1u64 << 30) as f64,
++        allocations as f64 / messages as f64,
++    );
++}
++
++fn main() {
++    // Freed buffers would otherwise return memory to the system mid-measurement.
++    // Setting the trim threshold stops glibc raising its mmap threshold as
++    // large blocks are freed, as it otherwise does, so it is set too: blocks
++    // of up to 64 MiB come from the heap and are reused, as they would be in
++    // a process that has freed one, rather than mapped afresh, and faulted
++    // in, each time.
++    #[cfg(all(target_os = "linux", target_env = "gnu"))]
++    // SAFETY: mallopt only sets allocator parameters, before any thread starts.
++    unsafe {
++        libc::mallopt(libc::M_TRIM_THRESHOLD, i32::MAX);
++        libc::mallopt(libc::M_MMAP_THRESHOLD, 64 << 20);
++    }
++    let seconds: f64 = std::env::args()
++        .nth(1)
++        .map(|seconds| seconds.parse().expect("seconds per case"))
++        .unwrap_or(1.0);
++    match std::env::var("SESSION_CASE") {
++        Ok(case) => measure(&case, Duration::from_secs_f64(seconds)),
++        Err(_) => run_each_in_a_process(),
++    }
++}
+diff --git a/src/via.rs b/src/via.rs
+new file mode 100644
+index 00000000..e4414b9a
+--- /dev/null
++++ b/src/via.rs
+@@ -0,0 +1,74 @@
++// Released under the MIT License.
++// Copyright, 2026, by Samuel Williams.
++
++//! How a session reads messages from its input body, with `main`'s decoder,
++//! which takes pushed vectors: each read's data is copied into a vector
++//! pushed to the decoder, and a message kept is copied into a vector of its
++//! own.
++
++use std::{fmt::Debug, hint::black_box};
++
++use base_http::body::{BodyBuffer, ReadableBody};
++use base_http_websocket::wire::{Decoder, Message, Role};
++use base_scheduler::Cancellation;
++
++/// Whether this build's decoder can leave text unchecked.
++pub const UNCHECKED: bool = false;
++
++/// A server's session reading client frames, keeping its decoder and buffer
++/// across connections.
++pub struct Session {
++    decoder: Decoder,
++    buffer: BodyBuffer,
++}
++
++impl Session {
++    pub fn new(limit: usize, validate: bool) -> Self {
++        assert!(validate, "main's decoder always checks text");
++        Self {
++            decoder: Decoder::new(Role::Server).with_message_limit(limit),
++            buffer: BodyBuffer::new(),
++        }
++    }
++
++    /// Read `body` to its end, returning the data messages and their bytes;
++    /// each is kept beyond the next read when `keep`, and dropped then.
++    pub async fn drain<B: ReadableBody>(&mut self, body: &mut B, keep: bool) -> (u64, u64)
++    where
++        B::Error: Debug,
++    {
++        let never = Cancellation::never();
++        let (mut messages, mut bytes) = (0, 0);
++        self.buffer.clear();
++        loop {
++            let read = body
++                .read(&mut self.buffer, usize::MAX, &never)
++                .await
++                .unwrap();
++            if !self.buffer.is_empty() {
++                // An upgraded connection's input reads into the own storage.
++                assert_eq!(self.buffer.data().len(), self.buffer.len());
++                self.decoder.push(self.buffer.data().to_vec());
++                self.buffer.clear();
++            }
++            while let Some(message) = self.decoder.next_message().unwrap() {
++                let payload = match message {
++                    Message::Text(text) => text.as_bytes(),
++                    Message::Binary(data) => data,
++                    other => panic!("{other:?}"),
++                };
++                if keep {
++                    let kept = payload.to_vec();
++                    bytes += kept.len() as u64;
++                    black_box(kept);
++                } else {
++                    bytes += black_box(payload).len() as u64;
++                }
++                messages += 1;
++            }
++            if read.is_end() {
++                return (messages, bytes);
++            }
++        }
++    }
++}

@@ -3,9 +3,45 @@
 version = 4
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
+name = "base-buffer"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7311de0e51922bf7d253249e51ea5a96678af72e0752b492001b9045a51959a"
+dependencies = [
+ "base-scheduler",
+]
+
+[[package]]
+name = "base-endpoint"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c5dab860df48ec6e85fb41a11316d937626162f831777beaacda4fffda99f053"
+dependencies = [
+ "base-scheduler",
+]
+
+[[package]]
+name = "base-http"
+version = "0.4.0"
+dependencies = [
+ "arrayvec",
+ "base-buffer",
+ "base-scheduler",
+ "event-listener",
+ "smallvec",
+]
+
+[[package]]
 name = "base-http-websocket"
 version = "0.0.0"
 dependencies = [
+ "base-buffer",
  "tungstenite",
 ]
 
@@ -13,12 +49,37 @@ dependencies = [
 name = "base-http-websocket-benchmark"
 version = "0.0.0"
 dependencies = [
+ "base-endpoint",
+ "base-http",
  "base-http-websocket",
+ "base-http1",
+ "base-scheduler",
  "fastwebsockets",
  "futures-lite",
  "libc",
  "tokio",
  "tungstenite",
+]
+
+[[package]]
+name = "base-http1"
+version = "0.4.0"
+dependencies = [
+ "base-buffer",
+ "base-endpoint",
+ "base-http",
+ "base-scheduler",
+ "httparse",
+ "smallvec",
+]
+
+[[package]]
+name = "base-scheduler"
+version = "0.6.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff2f3a943ea7c86a439ec39210765c087e232c2cc7ab8b42775feec29dc565b5"
+dependencies = [
+ "event-listener",
 ]
 
 [[package]]
@@ -51,6 +112,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "event-listener"
+version = "5.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
+dependencies = [
+ "parking",
+ "pin-project-lite",
 ]
 
 [[package]]
@@ -119,6 +190,12 @@ dependencies = [
  "r-efi",
  "rand_core 0.10.1",
 ]
+
+[[package]]
+name = "httparse"
+version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "libc"
@@ -223,6 +300,12 @@ name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "smallvec"
+version = "1.16.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "syn"
