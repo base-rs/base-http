@@ -122,9 +122,9 @@ fn decoding_in_steady_state_allocates_nothing_per_frame() {
             let mut by_message = reading != "pieces";
             for chunk in chunks {
                 if owned {
-                    decoder.push(chunk);
+                    decoder.input().adopt(chunk);
                 } else {
-                    decoder.push(&chunk);
+                    decoder.input().extend(&chunk);
                 }
                 loop {
                     let more = if by_message {

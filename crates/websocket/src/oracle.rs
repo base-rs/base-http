@@ -75,8 +75,9 @@ pub(crate) enum Reading {
 
 /// How the `wire` decoder is used besides: whether it checks text, whether
 /// what it finds is kept with `take_payload`, whether input is read into
-/// `input` rather than pushed, and whether pushed input is owned, which the
-/// decoder adopts when it holds nothing unread.
+/// `input`'s spare room rather than added to it, and whether input added is an
+/// owned vector, which the input adopts when it holds nothing unread, or
+/// borrowed bytes, which it copies.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Use {
     pub validate: bool,
@@ -220,7 +221,7 @@ fn model(bytes: &[u8], role: Role, limit: Option<u64>, validate: bool) -> (Outco
     (outcome, failure)
 }
 
-// Read with `decoder`, pushing `chunks` in turn, and check that it keeps its
+// Read with `decoder`, giving it `chunks` in turn, and check that it keeps its
 // contract: it reads all it was given before returning `None`, a failure
 // lasts, and a close ends reading.
 fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> Outcome {
@@ -241,9 +242,9 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                 rest = &rest[n..];
             }
         } else if uses.owned {
-            decoder.push(chunk.to_vec());
+            decoder.input().adopt(chunk.to_vec());
         } else {
-            decoder.push(*chunk);
+            decoder.input().extend(chunk);
         }
         loop {
             let by_event = match reading {
@@ -441,7 +442,7 @@ fn violation() -> Seen {
     Seen::Close(Some((1002, "Protocol violation".to_owned())))
 }
 
-/// Decode `bytes`, pushed in `chunks` that together make them, with the
+/// Decode `bytes`, given in `chunks` that together make them, with the
 /// decoder, the model and tungstenite, and panic if they disagree.
 ///
 /// `limit` applies only when messages alone are read: pieces are not limited,
@@ -515,7 +516,7 @@ pub(crate) fn compare(
 /// Compare the decoders on input the fuzzer chose: its first byte chooses the
 /// role, the reading, whether the second is the limit, and whether the
 /// decoder checks text, keeps what it finds, reads into its input and is
-/// pushed owned chunks, its
+/// given owned chunks, its
 /// third how the rest is split into chunks, 255 meaning not at all, and its
 /// fourth when mixed reading reads pieces.
 pub(crate) fn fuzz(input: &[u8]) {

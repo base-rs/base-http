@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use std::{borrow::Cow, fmt, mem, str};
+use std::{fmt, mem, str};
 
 use base_buffer::{SharedBytes, StreamBuffer};
 
@@ -142,10 +142,11 @@ enum Ready {
 
 /// Decodes the frames one end of a connection receives.
 ///
-/// Its input is a base-buffer [`StreamBuffer`] of its own: a session reads
-/// what it receives into [`input`](Self::input), or gives it chunks with
-/// [`push`](Self::push), which adopts an owned chunk when nothing is unread
-/// and copies anything else. Then it decodes what the input
+/// Its input is a base-buffer [`StreamBuffer`] of its own, the one way it is
+/// fed: a session reads what it receives into [`input`](Self::input), copies
+/// borrowed bytes into it with [`extend`](StreamBuffer::extend), or gives it
+/// an owned vector with [`adopt`](StreamBuffer::adopt), which becomes the
+/// input itself when nothing is unread. Then it decodes what the input
 /// holds, until a call returns `false`, with
 /// [`decode_event`](Self::decode_event), piece by piece, or
 /// [`decode_message`](Self::decode_message), message by message, and reads
@@ -285,12 +286,15 @@ impl Decoder {
         self.validate
     }
 
-    /// The input, for reading what was received into it: with
-    /// [`spare_up_to`](StreamBuffer::spare_up_to) and
-    /// [`filled`](StreamBuffer::filled), or `read_from` with any reader. Its
-    /// spare room is the read size, or, while a message in one frame larger
-    /// than that arrives for [`decode_message`](Self::decode_message), room
-    /// for more of the frame, at most 256 KiB at a time. Only add to it: the
+    /// The input, the one way the decoder is fed: read what was received into
+    /// it with [`spare_up_to`](StreamBuffer::spare_up_to) and
+    /// [`filled`](StreamBuffer::filled), or `read_from` with any reader; copy
+    /// borrowed bytes into it with [`extend`](StreamBuffer::extend); or give
+    /// it an owned vector with [`adopt`](StreamBuffer::adopt), which takes the
+    /// vector as the input without a copy when nothing is unread. Its spare
+    /// room is the read size, or, while a message in one frame larger than
+    /// that arrives for [`decode_message`](Self::decode_message), room for
+    /// more of the frame, at most 256 KiB at a time. Only add to it: the
     /// decoder consumes what it decodes.
     pub fn input(&mut self) -> &mut StreamBuffer {
         self.starved = false;
@@ -305,22 +309,6 @@ impl Decoder {
         };
         self.input.reserve(room);
         &mut self.input
-    }
-
-    /// Give the decoder received bytes. An owned `Vec<u8>` becomes the
-    /// decoder's [`input`](Self::input) itself, without a copy, when the
-    /// input holds nothing unread, as when the last chunk ended with a frame;
-    /// otherwise, and for borrowed bytes, they are copied after the input.
-    /// After a close frame or a failure, received data is ignored.
-    pub fn push<'a>(&mut self, chunk: impl Into<Cow<'a, [u8]>>) {
-        if self.failed.is_some() || self.state == State::Closed {
-            return;
-        }
-        self.starved = false;
-        match chunk.into() {
-            Cow::Owned(chunk) => self.input.adopt(chunk),
-            Cow::Borrowed(chunk) => self.input.extend(chunk),
-        }
     }
 
     /// Whether the decoder has decoded all it can from its input, so that
