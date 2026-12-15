@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use std::{fmt, mem, str};
+use std::{borrow::Cow, fmt, mem, str};
 
 use base_buffer::{SharedBytes, StreamBuffer};
 
@@ -307,14 +307,20 @@ impl Decoder {
         &mut self.input
     }
 
-    /// Give the decoder received bytes, which it copies into its
-    /// [`input`](Self::input). After a close frame or a failure, received
-    /// data is ignored.
-    pub fn push(&mut self, chunk: impl AsRef<[u8]>) {
+    /// Give the decoder received bytes. An owned `Vec<u8>` becomes the
+    /// decoder's [`input`](Self::input) itself, without a copy, when the
+    /// input holds nothing unread, as when the last chunk ended with a frame;
+    /// otherwise, and for borrowed bytes, they are copied after the input.
+    /// After a close frame or a failure, received data is ignored.
+    pub fn push<'a>(&mut self, chunk: impl Into<Cow<'a, [u8]>>) {
         if self.failed.is_some() || self.state == State::Closed {
             return;
         }
-        self.input().extend(chunk.as_ref());
+        self.starved = false;
+        match chunk.into() {
+            Cow::Owned(chunk) => self.input.adopt(chunk),
+            Cow::Borrowed(chunk) => self.input.extend(chunk),
+        }
     }
 
     /// Whether the decoder has decoded all it can from its input, so that

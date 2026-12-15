@@ -74,13 +74,15 @@ pub(crate) enum Reading {
 }
 
 /// How the `wire` decoder is used besides: whether it checks text, whether
-/// what it finds is kept with `take_payload`, and whether input is read into
-/// `input` rather than pushed.
+/// what it finds is kept with `take_payload`, whether input is read into
+/// `input` rather than pushed, and whether pushed input is owned, which the
+/// decoder adopts when it holds nothing unread.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Use {
     pub validate: bool,
     pub take: bool,
     pub read: bool,
+    pub owned: bool,
 }
 
 impl Use {
@@ -88,6 +90,7 @@ impl Use {
         validate: true,
         take: false,
         read: false,
+        owned: false,
     };
 }
 
@@ -237,8 +240,10 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                 input.filled(n);
                 rest = &rest[n..];
             }
+        } else if uses.owned {
+            decoder.push(chunk.to_vec());
         } else {
-            decoder.push(chunk);
+            decoder.push(*chunk);
         }
         loop {
             let by_event = match reading {
@@ -508,7 +513,8 @@ pub(crate) fn compare(
 
 /// Compare the decoders on input the fuzzer chose: its first byte chooses the
 /// role, the reading, whether the second is the limit, and whether the
-/// decoder checks text, keeps what it finds and reads into its input, its
+/// decoder checks text, keeps what it finds, reads into its input and is
+/// pushed owned chunks, its
 /// third how the rest is split into chunks, 255 meaning not at all, and its
 /// fourth when mixed reading reads pieces.
 pub(crate) fn fuzz(input: &[u8]) {
@@ -529,6 +535,7 @@ pub(crate) fn fuzz(input: &[u8]) {
         validate: choice & 0x20 == 0,
         take: choice & 0x40 != 0,
         read: choice & 0x80 != 0,
+        owned: choice & 0x08 != 0,
     };
     let limit = if choice & 0x10 != 0 {
         usize::from(*limit)
@@ -591,11 +598,19 @@ mod tests {
                     validate: false,
                     take: true,
                     read: true,
+                    owned: false,
                 },
                 Use {
                     validate: true,
                     take: true,
                     read: false,
+                    owned: true,
+                },
+                Use {
+                    validate: true,
+                    take: false,
+                    read: false,
+                    owned: true,
                 },
             ] {
                 compare(bytes, &[bytes], role, reading, limit, uses);
@@ -711,7 +726,7 @@ mod tests {
     #[test]
     fn fuzz_input_is_split_and_compared() {
         let bytes = stream(Role::Client, &[(0x81, b"hello"), (0x89, b"")]);
-        for choice in [0u8, 1, 3, 5, 7, 0x13, 0x21, 0x43, 0x85, 0xf3] {
+        for choice in [0u8, 1, 3, 5, 7, 0x0b, 0x13, 0x21, 0x43, 0x4d, 0x85, 0xf3] {
             for seed in [0u8, 1, 7, 255] {
                 fuzz(&[&[choice, 3, seed, 0b1010_0110][..], &bytes].concat());
             }

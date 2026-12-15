@@ -104,15 +104,28 @@ fn decoding_in_steady_state_allocates_nothing_per_frame() {
     let rounds = 100;
     let input: Vec<Vec<Vec<u8>>> = (0..rounds + 1).map(|_| chunks()).collect();
     // By message, by piece, and switching between the two, which hands a
-    // partly assembled message over as a piece.
-    for reading in ["messages", "pieces", "mixed"] {
+    // partly assembled message over as a piece; chunks given borrowed, which
+    // are copied into the decoder's input, and owned, which it adopts when it
+    // holds nothing unread.
+    for (reading, owned) in [
+        ("messages", false),
+        ("pieces", false),
+        ("mixed", false),
+        ("messages", true),
+        ("pieces", true),
+        ("mixed", true),
+    ] {
         let mut input = input.clone().into_iter();
         let mut decoder = Decoder::new(Role::Server);
         let read = |decoder: &mut Decoder, chunks: Vec<Vec<u8>>| {
             let mut count = 0;
             let mut by_message = reading != "pieces";
             for chunk in chunks {
-                decoder.push(chunk);
+                if owned {
+                    decoder.push(chunk);
+                } else {
+                    decoder.push(&chunk);
+                }
                 loop {
                     let more = if by_message {
                         let message = decoder.next_message().unwrap();
@@ -134,15 +147,26 @@ fn decoding_in_steady_state_allocates_nothing_per_frame() {
             }
             count
         };
-        // The first round grows the assembly buffer.
+        // The first round grows the input.
         read(&mut decoder, input.next().unwrap());
         let before = allocations();
         let mut count = 0;
         for chunks in input {
             count += read(&mut decoder, chunks);
         }
-        // Dropping each chunk deallocates, which is not counted.
-        assert_eq!(allocations(), before, "reading {reading}");
+        // Dropping each chunk deallocates, which is not counted. A chunk
+        // adopted costs the handle that shares it, and the next chunk copied
+        // after it a block, since the vector has no room: per chunk, never
+        // per frame.
+        let allocated = allocations() - before;
+        if owned {
+            assert!(
+                allocated <= rounds * 3 * 2,
+                "reading {reading} owned: {allocated}"
+            );
+        } else {
+            assert_eq!(allocated, 0, "reading {reading}");
+        }
         assert!(count >= rounds * 6);
     }
 }

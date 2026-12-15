@@ -351,3 +351,35 @@ fn the_decoder_reads_its_read_size() {
     assert!(decoder.validates_text());
     assert_eq!(decoder.input().spare_up_to(usize::MAX).len(), 4096);
 }
+
+#[test]
+fn an_owned_chunk_is_adopted_when_nothing_is_unread() {
+    let mut decoder = Decoder::new(Role::Client);
+    let chunk = plain(FIN | BINARY, &payload(2000));
+    let address = chunk.as_ptr();
+    decoder.push(chunk);
+    let Some(Message::Binary(bytes)) = decoder.next_message().unwrap() else {
+        panic!("a binary message");
+    };
+    // Read where it was pushed, after its 4-byte header.
+    assert_eq!(bytes.as_ptr(), address.wrapping_add(4));
+    // Kept, it is shared from the pushed vector.
+    assert!(decoder.decode_message().is_ok());
+    let mut wire = plain(FIN | BINARY, &payload(1000));
+    wire.extend(plain(FIN | BINARY, b"split"));
+    let (first, rest) = wire.split_at(wire.len() - 3);
+    let (first, rest) = (first.to_vec(), rest.to_vec());
+    let address = first.as_ptr();
+    decoder.push(first);
+    assert!(decoder.decode_message().unwrap());
+    let kept = decoder.take_payload().unwrap();
+    assert_eq!(kept.as_ptr(), address.wrapping_add(4));
+    // With part of a frame unread, the next chunk is copied after it.
+    assert!(!decoder.decode_message().unwrap());
+    decoder.push(rest);
+    assert_eq!(
+        decoder.next_message().unwrap(),
+        Some(Message::Binary(b"split"))
+    );
+    assert_eq!(kept, payload(1000));
+}
