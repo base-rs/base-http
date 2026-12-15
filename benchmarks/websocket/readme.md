@@ -26,11 +26,11 @@ Decoding frees each chunk as the next is pushed, inside the timed region. On gli
 
 `session` measures a WebSocket session's reading, as the decoder's [fourth step](../../design/body-frames.md#the-websocket-decoder) changes it: a server answers an upgrade request on an HTTP/1 connection with 101 and reads the client's masked frames, 32 MiB of them per round, from the connection's raw input body into the decoder, as [`src/via.rs`](src/via.rs) does. On this branch the body reads into the decoder's own input, swapped in as the body buffer's storage for each read, and a message kept is taken with `take_payload`; [`main.patch`](main.patch) adds the same benchmark to `main`, whose `via.rs` copies each read's data into a vector pushed to the decoder and copies a kept message into a vector.
 
-- **binary**: binary messages of one frame, read borrowed; **binary-kept**: each kept beyond the next read, then dropped.
+- **binary**: binary messages of one frame, read borrowed; **binary-kept**: each kept beyond the next read, as an application queueing messages for another task keeps them, replacing the oldest of the last four kept, which is dropped then.
 - **text** and **text-unchecked**: JSON-like ASCII text, checked by the decoder and not; **text-mixed** and **text-mixed-unchecked**: text of which about half the characters take two or three bytes. `main` always checks text, so it has no unchecked cases.
 - **fragmented**: binary messages in four frames each.
 
-Input comes at most 256 KiB per transport read, and the body is read 16 KiB at a time, or more where the decoder offers a large frame room. Each case runs in a process of its own and prints nanoseconds and allocations per message. Setting glibc's trim threshold, as both benchmarks do, also stops it raising its mmap threshold as large blocks are freed, so `session` sets that to 64 MiB too: without it, every block of 128 KiB or more is mapped afresh and faulted in, which made 1 MiB messages on this branch, whose input returns to its read size after each one, 2.7 times as slow as `main`'s, which keeps its assembly buffer.
+Input comes at most 256 KiB per transport read, and the body is read 16 KiB at a time, or more where the decoder offers a large frame room. Each case runs in a process of its own and prints nanoseconds and allocations per message. The allocator keeps glibc's defaults, as an application's would; the first round, below, set glibc's trim threshold and with it, to keep large blocks on the heap, its mmap threshold.
 
 ```sh
 cargo build --release --locked
@@ -46,6 +46,38 @@ Copies of each received byte, beyond the transport's into the connection:
 | A message spanning reads, assembled | +1: into the assembly buffer | 0: it arrives contiguous, the input growing for it |
 | A fragmented message | +1: into the assembly buffer | +1 for each fragment after the first, moved back over the headers before it, and 0 for one within 64 bytes of the front |
 | A message kept | +1: into a vector | 0 when at least 512 bytes and half the input's storage, shared; +1 otherwise, into a block of its own |
+
+## Results: the decoder's fourth step after the fixes, hana, 2026-12-16
+
+`main` at `6745e2e0` with `main.patch`, against `websocket-decoder` on base-buffer 0.1.1, through a local path patch until it is published, built with Rust 1.99.1 on hana's Intel Xeon E3-1240 v6, pinned to CPU 3, holding the host's benchmark lock with Falcon stopped; five runs alternating between the builds, each case of `session` in a process of its own, 1 second per case; medians, with the range in brackets, and the change marked overlapping where some run of one build does not beat every run of the other. The JSON lines, `perf stat` counts for every session case, the bodies benchmark's runs and the scripts are in [`results/decoder-fixes-20261216`](results/decoder-fixes-20261216).
+
+hana's Kaby Lake penalises a jump that crosses a 32-byte boundary, under the microcode fix for its jump erratum, so where a hot loop lands moves it by up to 20% between builds with the same work: `from_utf8`'s loop, for text with characters beyond ASCII, took 19% more cycles in this build than in `main`'s with 1% fewer instructions, while builds differing only in code nothing in that case runs moved it either way. Each build was therefore measured twice, as built and with LLVM's `-x86-branches-within-32B-boundaries`, which keeps branches within those boundaries; the last column is the change between the aligned builds.
+
+Reading a session's messages, per message, as built:
+
+
+
+- **Every case but small kept messages** costs less than on `main` with branches aligned: 13–31% for messages of one frame, read borrowed or kept from 1 KiB, 6–22% for fragmented ones, 33–42% for ASCII text and 12–27% for mixed text, all apart. As built, mixed text from 125 bytes measures 6–20% more, the jump erratum's layout effect above.
+- **Small messages kept** cost 7–10% more at 16 bytes, apart, and 1–4% more at 125 bytes, overlapping. `perf stat` counts 35 more instructions and 5 more loads blocked from store forwarding per message at 16 bytes: `take_payload`'s 64-byte `SharedBytes` is built and then moved, where `main`'s 24-byte vector is.
+- **Large messages kept** cost 21–27% less from 16 KiB: shared without a copy, and the next message moves to storage as large rather than growing it again.
+
+| Case | Instructions, `main` → `websocket-decoder` | Cycles | Loads blocked from store forwarding | Page faults |
+| --- | --- | --- | --- | --- |
+
+
+Checking text, on this branch, against the same text unchecked, branches aligned:
+
+
+
+Masked ASCII text is unmasked and checked in one pass, so checking is 16–21% of the time for ASCII messages of up to 125 bytes and 1–6% from 1 KiB; text beyond ASCII is checked by std's `str::from_utf8`, at about 1.2 GB/s, which is 79–90% of its time from 125 bytes.
+
+The `codec` benchmark, which pushes owned 64 KiB chunks, as built:
+
+
+
+The codec's chunks are a stream cut every 64 KiB, so a chunk almost never ends with a frame and the decoder adopts almost none: it copies each chunk after the part of a frame the last one left, where `main` took each chunk and copied only a frame spanning two into its assembly buffer. Frames of up to 125 bytes cost 1–31% less, and messages of 1 KiB to 1 MiB up to 2.6 times as much, unmasked ones most, which `main` read without touching. `compare-base`, which pushes borrowed slices copied on both builds, costs 5–34% less up to 64 KiB and 16% more at 1 MiB, where a frame assembled across sixteen chunks is moved to the front of the input whenever it needs room. A session reading its body into the input, as above, copies neither way.
+
+The bodies benchmark, five runs alternating between this tree on base-buffer 0.1.0 and on 0.1.1, measured no difference: .
 
 ## Results: the decoder's fourth step, hana, 2026-12-15
 
