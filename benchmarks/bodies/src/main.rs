@@ -30,6 +30,13 @@
 //! as system calls would be. Each case prints one JSON line. Run it
 //! pinned to one CPU:
 //! `taskset -c 3 target/release/base-http-bodies-benchmark [SECONDS [FILTER]]`.
+//!
+//! Each case runs in a process of its own, which the benchmark starts for
+//! every case whose name and size, such as `respond-owned/65536`, contain the
+//! filter, so that no case runs after another has left the heap in a state
+//! that decides where its data lands. `BODIES_CASE` names the one case a
+//! process measures; with `BODIES_SAME_PROCESS` set, every selected case runs
+//! in this process, one after another, as earlier rounds did.
 
 mod reads;
 
@@ -143,14 +150,90 @@ impl WritableStream for &mut Sink {
     }
 }
 
+// The cases' parameters, which the measurements and the list of cases share.
+const READ_FRAMINGS: [(&str, Option<usize>); 3] = [
+    ("length", None),
+    ("chunked-8k", Some(8 * 1024)),
+    ("chunked-64k", Some(64 * 1024)),
+];
+const READ_SIZES: [usize; 2] = [16 * 1024, 64 * 1024];
+const FORWARD_FRAMINGS: [(&str, Option<usize>); 3] = [
+    ("length", None),
+    ("chunked", Some(64 * 1024)),
+    ("chunked-8k", Some(8 * 1024)),
+];
+const SMALL_FRAMINGS: [(&str, Option<usize>); 2] = [("length", None), ("chunked", Some(1024))];
+const RESPOND_SIZES: [usize; 4] = [1024, 64 * 1024, 1 << 20, 16 << 20];
+const RESPOND_KINDS: [&str; 3] = ["respond-owned", "respond-shared", "respond-static"];
+const CHANNEL_PIECES: [usize; 5] = [64, 1024, 4 * 1024, 8 * 1024, 16 * 1024];
+
+// Every case, as its name and size, in the order they run.
+fn cases() -> Vec<String> {
+    let mut cases = Vec::new();
+    for (framing, _) in READ_FRAMINGS {
+        for size in READ_SIZES {
+            cases.push(format!("read-{framing}/{size}"));
+        }
+    }
+    for (framing, _) in FORWARD_FRAMINGS {
+        cases.push(format!("forward-{framing}/0"));
+    }
+    for (framing, _) in SMALL_FRAMINGS {
+        for kept in ["kept", "each"] {
+            cases.push(format!("small-{framing}-{kept}/1024"));
+        }
+    }
+    for size in RESPOND_SIZES {
+        for kind in RESPOND_KINDS {
+            cases.push(format!("{kind}/{size}"));
+        }
+    }
+    for piece in CHANNEL_PIECES {
+        cases.push(format!("channel-{piece}/{piece}"));
+    }
+    cases
+}
+
+// The one case this process measures, when it was started for it.
+fn only_case() -> Option<&'static str> {
+    static CASE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CASE.get_or_init(|| std::env::var("BODIES_CASE").ok())
+        .as_deref()
+}
+
+// Whether the case named `case`, as its name and size, is measured here.
 fn selected(case: &str) -> bool {
-    case.contains(&std::env::args().nth(2).unwrap_or_default())
+    match only_case() {
+        Some(only) => only == case,
+        None => case.contains(&std::env::args().nth(2).unwrap_or_default()),
+    }
+}
+
+// Whether a case whose name begins with `prefix` may be measured here, so
+// that a process started for one case prepares no other.
+fn wanted(prefix: &str) -> bool {
+    only_case().is_none_or(|only| only.starts_with(prefix))
+}
+
+// Measure every selected case, each in a process of its own, this program
+// started with the same arguments for it.
+fn run_each_in_a_process() {
+    let filter = std::env::args().nth(2).unwrap_or_default();
+    let program = std::env::current_exe().expect("this program");
+    for case in cases().into_iter().filter(|case| case.contains(&filter)) {
+        let status = std::process::Command::new(&program)
+            .args(std::env::args().skip(1))
+            .env("BODIES_CASE", &case)
+            .status()
+            .expect("start a process for the case");
+        assert!(status.success(), "{case} failed: {status}");
+    }
 }
 
 // Run `round` until `budget` passes, each returning units and bytes, and
 // print one JSON line.
 fn measure(case: &str, size: usize, budget: Duration, mut round: impl FnMut() -> (u64, u64)) {
-    if !selected(case) {
+    if !selected(&format!("{case}/{size}")) {
         return;
     }
     let (mut units, mut bytes, mut elapsed) = (0, 0, Duration::ZERO);
@@ -195,15 +278,17 @@ fn request(body: &[u8], chunk: Option<usize>) -> Vec<u8> {
 }
 
 fn read(budget: Duration) {
+    if !wanted("read-") {
+        return;
+    }
     let body = vec![7u8; 64 << 20];
     let bytes = body.len() as u64;
-    for (framing, chunk) in [
-        ("length", None),
-        ("chunked-8k", Some(8 * 1024)),
-        ("chunked-64k", Some(64 * 1024)),
-    ] {
+    for (framing, chunk) in READ_FRAMINGS {
+        if !wanted(&format!("read-{framing}/")) {
+            continue;
+        }
         let input = request(&body, chunk);
-        for size in [16 * 1024, 64 * 1024] {
+        for size in READ_SIZES {
             let mut reader = Reader::new(size);
             measure(&format!("read-{framing}"), size, budget, || {
                 block_on(async {
@@ -227,13 +312,15 @@ fn read(budget: Duration) {
 }
 
 fn forward(budget: Duration) {
+    if !wanted("forward-") {
+        return;
+    }
     let body = vec![7u8; 64 << 20];
     let bytes = body.len() as u64;
-    for (framing, chunk) in [
-        ("length", None),
-        ("chunked", Some(64 * 1024)),
-        ("chunked-8k", Some(8 * 1024)),
-    ] {
+    for (framing, chunk) in FORWARD_FRAMINGS {
+        if !wanted(&format!("forward-{framing}/")) {
+            continue;
+        }
         let input = request(&body, chunk);
         let mut sink = Sink::new();
         measure(&format!("forward-{framing}"), 0, budget, || {
@@ -261,7 +348,10 @@ fn small(budget: Duration) {
     let body = vec![7u8; 1024];
     let count = 1024;
     let bytes = (count * body.len()) as u64;
-    for (framing, chunk) in [("length", None), ("chunked", Some(1024))] {
+    for (framing, chunk) in SMALL_FRAMINGS {
+        if !wanted(&format!("small-{framing}-")) {
+            continue;
+        }
         let input = request(&body, chunk).repeat(count);
         for kept in [true, false] {
             let case = format!("small-{framing}-{}", if kept { "kept" } else { "each" });
@@ -300,7 +390,13 @@ fn small(budget: Duration) {
 const GET: &[u8] = b"GET / HTTP/1.1\r\nhost: example\r\n\r\n";
 
 fn respond(budget: Duration) {
-    for size in [1024, 64 * 1024, 1 << 20, 16 << 20] {
+    for size in RESPOND_SIZES {
+        if !RESPOND_KINDS
+            .iter()
+            .any(|kind| wanted(&format!("{kind}/{size}")))
+        {
+            continue;
+        }
         let cached: Arc<[u8]> = Arc::from(vec![7u8; size]);
         let fixed: &'static [u8] = Vec::leak(vec![7u8; size]);
         // Built by the application for each response.
@@ -373,7 +469,10 @@ pub fn kept_buffer(read_size: usize) -> BodyBuffer {
 
 fn channel(budget: Duration) {
     let bytes = 64u64 << 20;
-    for piece in [64, 1024, 4 * 1024, 8 * 1024, 16 * 1024] {
+    for piece in CHANNEL_PIECES {
+        if !wanted(&format!("channel-{piece}/")) {
+            continue;
+        }
         let input = GET.to_vec();
         let mut sink = Sink::new();
         let mut buffer = kept_buffer(StreamBuffer::READ_SIZE);
@@ -422,6 +521,10 @@ fn main() {
         .map(|seconds| seconds.parse().expect("seconds per case"))
         .unwrap_or(1.0);
     let budget = Duration::from_secs_f64(seconds);
+    if only_case().is_none() && std::env::var_os("BODIES_SAME_PROCESS").is_none() {
+        run_each_in_a_process();
+        return;
+    }
     read(budget);
     forward(budget);
     small(budget);
