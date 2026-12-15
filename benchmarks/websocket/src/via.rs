@@ -12,7 +12,7 @@
 use std::{fmt::Debug, hint::black_box, mem};
 
 use base_http::body::{BodyBuffer, ReadableBody};
-use base_http_websocket::wire::{Decoder, Message, Role};
+use base_http_websocket::wire::{Decoder, Message, Role, SharedBytes};
 use base_scheduler::Cancellation;
 
 /// Whether this build's decoder can leave text unchecked.
@@ -23,7 +23,14 @@ pub const UNCHECKED: bool = true;
 pub struct Session {
     decoder: Decoder,
     buffer: BodyBuffer,
+    // The last messages kept, as an application queueing them for another
+    // task holds a few: each replaces the oldest, which is dropped then.
+    kept: Vec<SharedBytes>,
+    next: usize,
 }
+
+// How many messages are kept at once.
+const KEPT_AT_ONCE: usize = 4;
 
 impl Session {
     pub fn new(limit: usize, validate: bool) -> Self {
@@ -32,11 +39,14 @@ impl Session {
                 .with_message_limit(limit)
                 .with_text_validation(validate),
             buffer: BodyBuffer::new(),
+            kept: Vec::new(),
+            next: 0,
         }
     }
 
     /// Read `body` to its end, returning the data messages and their bytes;
-    /// each is kept beyond the next read when `keep`, and dropped then.
+    /// when `keep`, each is kept beyond the next read, replacing the oldest
+    /// of the last four kept, which is dropped then.
     pub async fn drain<B: ReadableBody>(&mut self, body: &mut B, keep: bool) -> (u64, u64)
     where
         B::Error: Debug,
@@ -55,7 +65,12 @@ impl Session {
                 if keep {
                     let kept = self.decoder.take_payload().expect("a message");
                     bytes += kept.len() as u64;
-                    black_box(kept);
+                    if self.kept.len() < KEPT_AT_ONCE {
+                        self.kept.push(kept);
+                    } else {
+                        self.kept[self.next] = kept;
+                    }
+                    self.next = (self.next + 1) % KEPT_AT_ONCE;
                 } else {
                     bytes += match self.decoder.message().expect("a message") {
                         Message::Text(text) => black_box(text).len(),

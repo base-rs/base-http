@@ -150,10 +150,10 @@ index d19cb6e1..6ba5d91a 100644
  fastwebsockets = { version = "=0.10.0", default-features = false }
 diff --git a/src/session.rs b/src/session.rs
 new file mode 100644
-index 00000000..baf7495f
+index 00000000..f72e7cfe
 --- /dev/null
 +++ b/src/session.rs
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,261 @@
 +// Released under the MIT License.
 +// Copyright, 2026, by Samuel Williams.
 +
@@ -403,18 +403,9 @@ index 00000000..baf7495f
 +}
 +
 +fn main() {
-+    // Freed buffers would otherwise return memory to the system mid-measurement.
-+    // Setting the trim threshold stops glibc raising its mmap threshold as
-+    // large blocks are freed, as it otherwise does, so it is set too: blocks
-+    // of up to 64 MiB come from the heap and are reused, as they would be in
-+    // a process that has freed one, rather than mapped afresh, and faulted
-+    // in, each time.
-+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-+    // SAFETY: mallopt only sets allocator parameters, before any thread starts.
-+    unsafe {
-+        libc::mallopt(libc::M_TRIM_THRESHOLD, i32::MAX);
-+        libc::mallopt(libc::M_MMAP_THRESHOLD, 64 << 20);
-+    }
++    // The allocator keeps glibc's defaults, as an application's would: its
++    // mmap threshold rises once it frees a large block, so later ones come
++    // from the heap.
 +    let seconds: f64 = std::env::args()
 +        .nth(1)
 +        .map(|seconds| seconds.parse().expect("seconds per case"))
@@ -426,10 +417,10 @@ index 00000000..baf7495f
 +}
 diff --git a/src/via.rs b/src/via.rs
 new file mode 100644
-index 00000000..e4414b9a
+index 00000000..702d5c41
 --- /dev/null
 +++ b/src/via.rs
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,89 @@
 +// Released under the MIT License.
 +// Copyright, 2026, by Samuel Williams.
 +
@@ -452,7 +443,14 @@ index 00000000..e4414b9a
 +pub struct Session {
 +    decoder: Decoder,
 +    buffer: BodyBuffer,
++    // The last messages kept, as an application queueing them for another
++    // task holds a few: each replaces the oldest, which is dropped then.
++    kept: Vec<Vec<u8>>,
++    next: usize,
 +}
++
++// How many messages are kept at once.
++const KEPT_AT_ONCE: usize = 4;
 +
 +impl Session {
 +    pub fn new(limit: usize, validate: bool) -> Self {
@@ -460,11 +458,14 @@ index 00000000..e4414b9a
 +        Self {
 +            decoder: Decoder::new(Role::Server).with_message_limit(limit),
 +            buffer: BodyBuffer::new(),
++            kept: Vec::new(),
++            next: 0,
 +        }
 +    }
 +
 +    /// Read `body` to its end, returning the data messages and their bytes;
-+    /// each is kept beyond the next read when `keep`, and dropped then.
++    /// when `keep`, each is kept beyond the next read, replacing the oldest
++    /// of the last four kept, which is dropped then.
 +    pub async fn drain<B: ReadableBody>(&mut self, body: &mut B, keep: bool) -> (u64, u64)
 +    where
 +        B::Error: Debug,
@@ -492,7 +493,12 @@ index 00000000..e4414b9a
 +                if keep {
 +                    let kept = payload.to_vec();
 +                    bytes += kept.len() as u64;
-+                    black_box(kept);
++                    if self.kept.len() < KEPT_AT_ONCE {
++                        self.kept.push(kept);
++                    } else {
++                        self.kept[self.next] = kept;
++                    }
++                    self.next = (self.next + 1) % KEPT_AT_ONCE;
 +                } else {
 +                    bytes += black_box(payload).len() as u64;
 +                }
