@@ -1,0 +1,353 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! The decoder's input: reading into it as a session reads its body, frames
+//! of every size arriving however they are read, large frames growing it in
+//! bounded steps and kept without a copy, fragmented messages assembled in
+//! place, and text left unchecked when asked.
+use base_http_websocket::wire::{
+    CloseCode, Data, Decoder, Encoder, Event, Message, MessageKind, Payload, Role, apply_mask,
+};
+
+const FIN: u8 = 0x80;
+const CONTINUATION: u8 = 0x0;
+const TEXT: u8 = 0x1;
+const BINARY: u8 = 0x2;
+const CLOSE: u8 = 0x8;
+const PING: u8 = 0x9;
+
+// The most room the decoder reserves for a frame at a time.
+const STEP: usize = 256 * 1024;
+
+// A client's frame: its header, then its payload masked with `key`.
+fn masked(first: u8, payload: &[u8], key: [u8; 4]) -> Vec<u8> {
+    let mut encoder = Encoder::new(Role::Client);
+    let kind = if first & 0xf == TEXT {
+        MessageKind::Text
+    } else {
+        MessageKind::Binary
+    };
+    let header = encoder.data(kind, first & FIN != 0, payload.len(), Some(key));
+    let mut bytes = header.as_ref().to_vec();
+    bytes[0] = first | (bytes[0] & 0x70);
+    let mut payload = payload.to_vec();
+    apply_mask(&mut payload, key, 0);
+    bytes.extend(payload);
+    bytes
+}
+
+// A server's frame, unmasked, of any opcode.
+fn plain(first: u8, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![first];
+    match payload.len() {
+        length @ 0..=125 => bytes.push(length as u8),
+        length @ 126..=65_535 => {
+            bytes.push(126);
+            bytes.extend((length as u16).to_be_bytes());
+        }
+        length => {
+            bytes.push(127);
+            bytes.extend((length as u64).to_be_bytes());
+        }
+    }
+    bytes.extend(payload);
+    bytes
+}
+
+fn payload(length: usize) -> Vec<u8> {
+    (0..length).map(|i| (i % 251) as u8).collect()
+}
+
+// Read up to `step` bytes of `wire` from `at` into the decoder's input,
+// returning how many.
+fn read(decoder: &mut Decoder, wire: &[u8], at: usize, step: usize) -> usize {
+    let input = decoder.input();
+    let spare = input.spare_up_to(step.min(wire.len() - at));
+    let n = spare.len();
+    spare.copy_from_slice(&wire[at..at + n]);
+    input.filled(n);
+    n
+}
+
+#[test]
+fn frames_of_every_size_arrive_whole_however_they_are_read() {
+    let lengths = [0, 1, 125, 126, 65_535, 65_536, 1 << 20];
+    let mut wire = Vec::new();
+    for (index, &length) in lengths.iter().enumerate() {
+        wire.extend(masked(
+            FIN | BINARY,
+            &payload(length),
+            [index as u8, 2, 3, 4],
+        ));
+    }
+    for step in [1, 7, 4096, usize::MAX] {
+        let mut decoder = Decoder::new(Role::Server);
+        let mut at = 0;
+        let mut found = Vec::new();
+        while found.len() < lengths.len() {
+            if decoder.decode_message().unwrap() {
+                let Some(Message::Binary(bytes)) = decoder.message() else {
+                    panic!("a binary message");
+                };
+                found.push(bytes.to_vec());
+                continue;
+            }
+            at += read(&mut decoder, &wire, at, step);
+        }
+        for (bytes, &length) in found.iter().zip(&lengths) {
+            assert_eq!(*bytes, payload(length), "step {step}");
+        }
+    }
+}
+
+#[test]
+fn a_large_message_is_kept_without_a_copy() {
+    let length = 1 << 20;
+    let wire = masked(FIN | BINARY, &payload(length), [9, 8, 7, 6]);
+    let mut decoder = Decoder::new(Role::Server);
+    let mut at = 0;
+    while !decoder.decode_message().unwrap() {
+        // Room for the frame is offered at most a step at a time.
+        let n = read(&mut decoder, &wire, at, usize::MAX);
+        assert!(n <= STEP.max(decoder.read_size()));
+        at += n;
+    }
+    assert_eq!(at, wire.len());
+    let Some(Message::Binary(bytes)) = decoder.message() else {
+        panic!("a binary message");
+    };
+    let address = bytes.as_ptr();
+    let kept = decoder.take_payload().expect("the message");
+    // Shared where it arrived, unmasked in place.
+    assert_eq!(kept.as_ptr(), address);
+    assert_eq!(kept, payload(length));
+    assert_eq!(decoder.message(), None);
+    assert!(!decoder.decode_message().unwrap());
+    // The decoder reads on, while the kept message is unchanged.
+    decoder.push(masked(FIN | BINARY, b"next", [1, 1, 1, 1]));
+    assert_eq!(
+        decoder.next_message().unwrap(),
+        Some(Message::Binary(b"next"))
+    );
+    assert_eq!(kept, payload(length));
+}
+
+#[test]
+fn a_small_message_kept_is_copied() {
+    let mut decoder = Decoder::new(Role::Client);
+    decoder.push(plain(FIN | TEXT, b"small"));
+    assert!(decoder.decode_message().unwrap());
+    let address = decoder.message().map(|message| match message {
+        Message::Text(text) => text.as_ptr(),
+        _ => panic!("text"),
+    });
+    let kept = decoder.take_payload().unwrap();
+    assert_eq!(kept, b"small");
+    assert_ne!(Some(kept.as_ptr()), address);
+    // Nothing is found once taken, nor before anything is decoded.
+    assert_eq!(decoder.take_payload(), None);
+    assert_eq!(Decoder::new(Role::Client).take_payload(), None);
+}
+
+#[test]
+fn a_header_alone_commits_at_most_a_step() {
+    let mut encoder = Encoder::new(Role::Client);
+    let header = encoder.data(MessageKind::Binary, true, 1 << 40, Some([1, 2, 3, 4]));
+    let mut decoder = Decoder::new(Role::Server).with_message_limit(usize::MAX);
+    decoder.push(header.as_ref());
+    assert!(!decoder.decode_message().unwrap());
+    let input = decoder.input();
+    assert!(input.capacity() <= 2 * STEP);
+    assert!(input.spare_up_to(usize::MAX).len() <= 2 * STEP);
+}
+
+#[test]
+fn invalid_text_fails_before_its_frame_is_whole() {
+    let mut text = "valid ".repeat(1000).into_bytes();
+    text.extend(b"\xff");
+    text.extend(vec![b'a'; 100_000]);
+    let wire = masked(FIN | TEXT, &text, [1, 2, 3, 4]);
+    let mut decoder = Decoder::new(Role::Server);
+    let mut at = 0;
+    let error = loop {
+        match decoder.decode_message() {
+            Err(error) => break error,
+            Ok(found) => assert!(!found, "invalid text accepted"),
+        }
+        at += read(&mut decoder, &wire, at, 8192);
+    };
+    assert_eq!(error.code(), CloseCode::INVALID_DATA);
+    assert!(at < wire.len() / 2, "failed after {at} of {}", wire.len());
+}
+
+#[test]
+fn text_split_within_a_character_is_whole_once_it_arrives() {
+    let text = "é".repeat(5000);
+    let wire = masked(FIN | TEXT, text.as_bytes(), [5, 6, 7, 8]);
+    for by_event in [false, true] {
+        let mut decoder = Decoder::new(Role::Server);
+        let mut at = 0;
+        let mut got = String::new();
+        loop {
+            if by_event {
+                if decoder.decode_event().unwrap() {
+                    let Some(Event::Data(Data {
+                        payload: Payload::Text(piece),
+                        message_end,
+                        ..
+                    })) = decoder.event()
+                    else {
+                        panic!("text");
+                    };
+                    got.push_str(piece);
+                    if message_end {
+                        break;
+                    }
+                    continue;
+                }
+            } else if decoder.decode_message().unwrap() {
+                let Some(Message::Text(whole)) = decoder.message() else {
+                    panic!("text");
+                };
+                got.push_str(whole);
+                break;
+            }
+            at += read(&mut decoder, &wire, at, 3);
+        }
+        assert_eq!(got, text);
+    }
+}
+
+#[test]
+fn fragmented_messages_are_assembled_in_place() {
+    // Fragments longer than a short message's, so that later ones are moved
+    // back over the headers and control frames between them.
+    let first = payload(300);
+    let second = payload(200);
+    let mut wire = plain(BINARY, &first);
+    wire.extend(plain(FIN | PING, b"between"));
+    wire.extend(plain(CONTINUATION, &second));
+    wire.extend(plain(CONTINUATION, b""));
+    wire.extend(plain(FIN | CONTINUATION, b"end"));
+    wire.extend(plain(FIN | TEXT, "€ after".as_bytes()));
+    let whole = [first.as_slice(), &second, b"end"].concat();
+    for step in [1, 3, 64, 1000, usize::MAX] {
+        let mut decoder = Decoder::new(Role::Client);
+        let mut at = 0;
+        let mut found = Vec::new();
+        while found.len() < 3 {
+            if decoder.decode_message().unwrap() {
+                found.push(match decoder.message().unwrap() {
+                    Message::Binary(bytes) => bytes.to_vec(),
+                    Message::Ping(payload) => [b"ping:", payload].concat(),
+                    Message::Text(text) => text.as_bytes().to_vec(),
+                    other => panic!("{other:?}"),
+                });
+                continue;
+            }
+            at += read(&mut decoder, &wire, at, step);
+        }
+        assert_eq!(found[0], b"ping:between", "step {step}");
+        assert_eq!(found[1], whole, "step {step}");
+        assert_eq!(found[2], "€ after".as_bytes(), "step {step}");
+    }
+}
+
+#[test]
+fn reading_pieces_after_a_long_assembly_hands_it_out_first() {
+    let first = vec![b'a'; 100];
+    let mut wire = plain(TEXT, &first);
+    wire.extend(plain(FIN | PING, b"!"));
+    wire.extend(plain(CONTINUATION, "é".as_bytes()));
+    let mut decoder = Decoder::new(Role::Client);
+    decoder.push(&wire);
+    // The ping between the fragments, then the assembly waits for more.
+    assert_eq!(decoder.next_message().unwrap(), Some(Message::Ping(b"!")));
+    assert_eq!(decoder.next_message().unwrap(), None);
+    // As pieces: what was assembled of the frames that ended, as one.
+    let Some(Event::Data(data)) = decoder.next_event().unwrap() else {
+        panic!("a piece");
+    };
+    let assembled = String::from_utf8(first).unwrap() + "é";
+    assert_eq!(data.payload, Payload::Text(&assembled));
+    assert!(data.frame_end && !data.message_end);
+    assert_eq!(decoder.next_event().unwrap(), None);
+    decoder.push(plain(FIN | CONTINUATION, b"z"));
+    let Some(Event::Data(data)) = decoder.next_event().unwrap() else {
+        panic!("a piece");
+    };
+    assert_eq!(data.payload, Payload::Text("z"));
+    assert!(data.message_end);
+}
+
+#[test]
+fn a_character_across_frames_after_an_assembly_joins_the_next_piece() {
+    // A message assembled as far as a character split between frames, read
+    // on as pieces.
+    let mut wire = plain(TEXT, &[b'a'; 70]);
+    wire.extend(plain(CONTINUATION, &[0xe2]));
+    wire.extend(plain(FIN | CONTINUATION, &[0x82, 0xac]));
+    let mut decoder = Decoder::new(Role::Client);
+    decoder.push(&wire[..wire.len() - 2]);
+    assert_eq!(decoder.next_message().unwrap(), None);
+    let Some(Event::Data(data)) = decoder.next_event().unwrap() else {
+        panic!("a piece");
+    };
+    assert_eq!(data.payload.as_bytes(), [b'a'; 70]);
+    assert!(data.frame_end && !data.message_end);
+    // The character begun in the second frame is not cut.
+    assert_eq!(decoder.next_event().unwrap(), None);
+    decoder.push(&wire[wire.len() - 2..]);
+    let Some(Event::Data(data)) = decoder.next_event().unwrap() else {
+        panic!("a piece");
+    };
+    assert_eq!(data.payload, Payload::Text("€"));
+    assert!(data.message_end);
+}
+
+#[test]
+fn text_left_unchecked_is_offered_as_bytes() {
+    let mut wire = plain(FIN | TEXT, b"ok\xff");
+    wire.extend(plain(TEXT, b"a\xe2"));
+    wire.extend(plain(FIN | CONTINUATION, b"\x82\xac"));
+    let mut decoder = Decoder::new(Role::Client).with_text_validation(false);
+    assert!(!decoder.validates_text());
+    decoder.push(&wire);
+    assert_eq!(
+        decoder.next_message().unwrap(),
+        Some(Message::UncheckedText(b"ok\xff"))
+    );
+    // As pieces, a piece can end within a character.
+    let Some(Event::Data(data)) = decoder.next_event().unwrap() else {
+        panic!("a piece");
+    };
+    assert_eq!(data.payload, Payload::UncheckedText(b"a\xe2"));
+    assert_eq!(data.payload.kind(), MessageKind::Text);
+    assert_eq!(data.payload.as_bytes(), b"a\xe2");
+    // A close reason is still checked.
+    let mut decoder = Decoder::new(Role::Client).with_text_validation(false);
+    decoder.push(plain(FIN | CLOSE, b"\x03\xe8\xff"));
+    assert_eq!(
+        decoder.next_message().unwrap_err().code(),
+        CloseCode::INVALID_DATA
+    );
+}
+
+#[test]
+fn a_control_frame_kept_is_copied() {
+    let mut decoder = Decoder::new(Role::Client);
+    decoder.push(plain(FIN | PING, b"ping"));
+    assert!(decoder.decode_event().unwrap());
+    assert_eq!(decoder.message(), Some(Message::Ping(b"ping")));
+    assert_eq!(decoder.take_payload().unwrap(), b"ping");
+    assert_eq!(decoder.event(), None);
+    assert!(!decoder.decode_event().unwrap());
+}
+
+#[test]
+fn the_decoder_reads_its_read_size() {
+    let mut decoder = Decoder::new(Role::Client).with_read_size(4096);
+    assert_eq!(decoder.read_size(), 4096);
+    assert!(decoder.validates_text());
+    assert_eq!(decoder.input().spare_up_to(usize::MAX).len(), 4096);
+}

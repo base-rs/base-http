@@ -33,6 +33,8 @@ use crate::wire::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Seen {
     Text(String),
+    // Text read without checking.
+    UncheckedText(Vec<u8>),
     Binary(Vec<u8>),
     Ping(Vec<u8>),
     Pong(Vec<u8>),
@@ -71,6 +73,24 @@ pub(crate) enum Reading {
     Mixed(u8),
 }
 
+/// How the `wire` decoder is used besides: whether it checks text, whether
+/// what it finds is kept with `take_payload`, and whether input is read into
+/// `input` rather than pushed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Use {
+    pub validate: bool,
+    pub take: bool,
+    pub read: bool,
+}
+
+impl Use {
+    pub(crate) const PLAIN: Self = Self {
+        validate: true,
+        take: false,
+        read: false,
+    };
+}
+
 // Whether `bytes` are text, or the start of it.
 fn text_prefix(bytes: &[u8]) -> bool {
     match str::from_utf8(bytes) {
@@ -79,8 +99,9 @@ fn text_prefix(bytes: &[u8]) -> bool {
     }
 }
 
-// Decode `bytes` as `role` receives them, limiting data messages to `limit`.
-fn model(bytes: &[u8], role: Role, limit: Option<u64>) -> (Outcome, Failure) {
+// Decode `bytes` as `role` receives them, limiting data messages to `limit`,
+// and checking text when `validate`.
+fn model(bytes: &[u8], role: Role, limit: Option<u64>, validate: bool) -> (Outcome, Failure) {
     let mut outcome = Outcome::default();
     let mut failure = Failure::default();
     // The data message in progress: whether it is text, and its data.
@@ -144,7 +165,7 @@ fn model(bytes: &[u8], role: Role, limit: Option<u64>) -> (Outcome, Failure) {
             let (text, data) = message.get_or_insert((opcode == 1, Vec::new()));
             data.extend(payload);
             // Text fails at the first byte that no continuation can make text.
-            if *text && !text_prefix(data) {
+            if validate && *text && !text_prefix(data) {
                 break fail(1007, whole, false);
             }
             if !whole {
@@ -152,7 +173,9 @@ fn model(bytes: &[u8], role: Role, limit: Option<u64>) -> (Outcome, Failure) {
             }
             if fin {
                 let (text, data) = message.take().unwrap();
-                outcome.seen.push(if text {
+                outcome.seen.push(if text && !validate {
+                    Seen::UncheckedText(data)
+                } else if text {
                     match String::from_utf8(data) {
                         Ok(text) => Seen::Text(text),
                         Err(_) => break fail(1007, true, false),
@@ -197,13 +220,26 @@ fn model(bytes: &[u8], role: Role, limit: Option<u64>) -> (Outcome, Failure) {
 // Read with `decoder`, pushing `chunks` in turn, and check that it keeps its
 // contract: it reads all it was given before returning `None`, a failure
 // lasts, and a close ends reading.
-fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading) -> Outcome {
+fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> Outcome {
     let mut outcome = Outcome::default();
     // Pieces read so far of an unfinished message.
     let mut pieces = Vec::new();
     let mut turn = 0u32;
     for chunk in chunks {
-        decoder.push(chunk.to_vec());
+        if uses.read {
+            // Into the input's spare room, as much as it offers at a time.
+            let mut rest = *chunk;
+            while !rest.is_empty() && !decoder.is_closed() {
+                let input = decoder.input();
+                let spare = input.spare_up_to(rest.len());
+                let n = spare.len();
+                spare.copy_from_slice(&rest[..n]);
+                input.filled(n);
+                rest = &rest[n..];
+            }
+        } else {
+            decoder.push(chunk);
+        }
         loop {
             let by_event = match reading {
                 Reading::Events => true,
@@ -211,35 +247,83 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading) -> Outcome {
                 Reading::Mixed(pattern) => pattern.rotate_right(turn) & 1 != 0,
             };
             turn += 1;
+            let validate = uses.validate;
             let result = if by_event {
-                decoder.next_event().map(|event| {
-                    event.map(|event| match event {
-                        Event::Data(data) => {
-                            pieces.extend_from_slice(data.payload.as_bytes());
-                            data.message_end
-                                .then(|| whole(&mut pieces, data.payload.kind()))
+                decoder.decode_event().map(|found| {
+                    found.then(|| {
+                        // Kept with `take_payload` when asked, which must give
+                        // the same bytes.
+                        // What the event holds, owned, so that it can be
+                        // taken afterwards.
+                        let (bytes, data, seen) = match decoder.event().expect("an event found") {
+                            Event::Data(data) => (
+                                data.payload.as_bytes().to_vec(),
+                                Some((data.message_end, data.payload.kind())),
+                                None,
+                            ),
+                            Event::Ping(payload) => {
+                                (payload.to_vec(), None, Some(Seen::Ping(payload.to_vec())))
+                            }
+                            Event::Pong(payload) => {
+                                (payload.to_vec(), None, Some(Seen::Pong(payload.to_vec())))
+                            }
+                            Event::Close(frame) => (Vec::new(), None, Some(close(frame))),
+                        };
+                        if uses.take {
+                            let kept = decoder.take_payload().expect("a payload to take");
+                            if !matches!(seen, Some(Seen::Close(_))) {
+                                assert_eq!(kept, bytes);
+                            }
+                            assert!(decoder.event().is_none());
                         }
-                        Event::Ping(payload) => Some(Seen::Ping(payload.to_vec())),
-                        Event::Pong(payload) => Some(Seen::Pong(payload.to_vec())),
-                        Event::Close(frame) => Some(close(frame)),
+                        match data {
+                            Some((message_end, kind)) => {
+                                pieces.extend_from_slice(&bytes);
+                                message_end.then(|| whole(&mut pieces, kind, validate))
+                            }
+                            None => seen,
+                        }
                     })
                 })
             } else {
-                decoder.next_message().map(|message| {
-                    message.map(|message| {
-                        Some(match message {
+                decoder.decode_message().map(|found| {
+                    found.then(|| {
+                        let message = decoder.message().expect("a message found");
+                        // The bytes this read found, which pieces read before
+                        // it do not include.
+                        let found = match message {
+                            Message::Text(text) => Some(text.as_bytes().to_vec()),
+                            Message::Binary(bytes)
+                            | Message::UncheckedText(bytes)
+                            | Message::Ping(bytes)
+                            | Message::Pong(bytes) => Some(bytes.to_vec()),
+                            Message::Close(_) => None,
+                        };
+                        let seen = match message {
                             Message::Text(text) => {
                                 pieces.extend_from_slice(text.as_bytes());
-                                whole(&mut pieces, MessageKind::Text)
+                                whole(&mut pieces, MessageKind::Text, validate)
                             }
                             Message::Binary(bytes) => {
                                 pieces.extend_from_slice(bytes);
-                                whole(&mut pieces, MessageKind::Binary)
+                                whole(&mut pieces, MessageKind::Binary, validate)
+                            }
+                            Message::UncheckedText(bytes) => {
+                                pieces.extend_from_slice(bytes);
+                                whole(&mut pieces, MessageKind::Text, validate)
                             }
                             Message::Ping(payload) => Seen::Ping(payload.to_vec()),
                             Message::Pong(payload) => Seen::Pong(payload.to_vec()),
                             Message::Close(frame) => close(frame),
-                        })
+                        };
+                        if uses.take {
+                            let kept = decoder.take_payload().expect("a payload to take");
+                            if let Some(found) = found {
+                                assert_eq!(kept, found);
+                            }
+                            assert!(decoder.message().is_none());
+                        }
+                        Some(seen)
                     })
                 })
             };
@@ -265,10 +349,13 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading) -> Outcome {
 }
 
 // A finished message from the pieces read of it.
-fn whole(pieces: &mut Vec<u8>, kind: MessageKind) -> Seen {
+fn whole(pieces: &mut Vec<u8>, kind: MessageKind, validate: bool) -> Seen {
     let bytes = std::mem::take(pieces);
     match kind {
-        MessageKind::Text => Seen::Text(String::from_utf8(bytes).expect("checked text")),
+        MessageKind::Text if validate => {
+            Seen::Text(String::from_utf8(bytes).expect("checked text"))
+        }
+        MessageKind::Text => Seen::UncheckedText(bytes),
         MessageKind::Binary => Seen::Binary(bytes),
     }
 }
@@ -354,18 +441,31 @@ fn violation() -> Seen {
 /// `limit` applies only when messages alone are read: pieces are not limited,
 /// and whether a message read partly as pieces is depends on which read met
 /// its header.
-pub(crate) fn compare(bytes: &[u8], chunks: &[&[u8]], role: Role, reading: Reading, limit: usize) {
+pub(crate) fn compare(
+    bytes: &[u8],
+    chunks: &[&[u8]],
+    role: Role,
+    reading: Reading,
+    limit: usize,
+    uses: Use,
+) {
     let limited = matches!(reading, Reading::Messages);
-    let decoder =
-        Decoder::new(role).with_message_size_limit(if limited { limit } else { usize::MAX });
-    let ours = ours(decoder, chunks, reading);
-    let (model, failure) = model(bytes, role, limited.then_some(limit as u64));
+    let decoder = Decoder::new(role)
+        .with_message_limit(if limited { limit } else { usize::MAX })
+        .with_text_validation(uses.validate)
+        .with_read_size(64);
+    let ours = ours(decoder, chunks, reading, uses);
+    let (model, failure) = model(bytes, role, limited.then_some(limit as u64), uses.validate);
     assert_eq!(
         ours,
         model,
-        "the decoder disagrees with the model on {bytes:?} in {} chunks, {reading:?} as {role:?} limited to {limit}",
+        "the decoder disagrees with the model on {bytes:?} in {} chunks, {reading:?} as {role:?} limited to {limit}, {uses:?}",
         chunks.len()
     );
+    // Tungstenite always checks text.
+    if !uses.validate {
+        return;
+    }
     // Tungstenite must be limited, so read as pieces it may fail on a frame
     // longer than it allows that the model waits for.
     let theirs = theirs(
@@ -407,9 +507,10 @@ pub(crate) fn compare(bytes: &[u8], chunks: &[&[u8]], role: Role, reading: Readi
 }
 
 /// Compare the decoders on input the fuzzer chose: its first byte chooses the
-/// role, the reading and whether the second is the limit, its third how the
-/// rest is split into chunks, 255 meaning not at all, and its fourth when
-/// mixed reading reads pieces.
+/// role, the reading, whether the second is the limit, and whether the
+/// decoder checks text, keeps what it finds and reads into its input, its
+/// third how the rest is split into chunks, 255 meaning not at all, and its
+/// fourth when mixed reading reads pieces.
 pub(crate) fn fuzz(input: &[u8]) {
     let [choice, limit, seed, pattern, bytes @ ..] = input else {
         return;
@@ -419,10 +520,15 @@ pub(crate) fn fuzz(input: &[u8]) {
     } else {
         Role::Client
     };
-    let reading = match (choice >> 1) % 3 {
+    let reading = match (choice >> 1) & 3 {
         0 => Reading::Events,
         1 => Reading::Messages,
         _ => Reading::Mixed(*pattern),
+    };
+    let uses = Use {
+        validate: choice & 0x20 == 0,
+        take: choice & 0x40 != 0,
+        read: choice & 0x80 != 0,
     };
     let limit = if choice & 0x10 != 0 {
         usize::from(*limit)
@@ -442,7 +548,7 @@ pub(crate) fn fuzz(input: &[u8]) {
             rest = after;
         }
     }
-    compare(bytes, &chunks, role, reading, limit);
+    compare(bytes, &chunks, role, reading, limit, uses);
 }
 
 #[cfg(test)]
@@ -479,13 +585,27 @@ mod tests {
             Reading::Mixed(0b0101_0101),
             Reading::Mixed(0b0011_1001),
         ] {
-            compare(bytes, &[bytes], role, reading, limit);
-            for split in 0..=bytes.len() {
-                let (head, tail) = bytes.split_at(split);
-                compare(bytes, &[head, tail], role, reading, limit);
+            for uses in [
+                Use::PLAIN,
+                Use {
+                    validate: false,
+                    take: true,
+                    read: true,
+                },
+                Use {
+                    validate: true,
+                    take: true,
+                    read: false,
+                },
+            ] {
+                compare(bytes, &[bytes], role, reading, limit, uses);
+                for split in 0..=bytes.len() {
+                    let (head, tail) = bytes.split_at(split);
+                    compare(bytes, &[head, tail], role, reading, limit, uses);
+                }
+                let singles: Vec<&[u8]> = bytes.chunks(1).collect();
+                compare(bytes, &singles, role, reading, limit, uses);
             }
-            let singles: Vec<&[u8]> = bytes.chunks(1).collect();
-            compare(bytes, &singles, role, reading, limit);
         }
     }
 
@@ -591,7 +711,7 @@ mod tests {
     #[test]
     fn fuzz_input_is_split_and_compared() {
         let bytes = stream(Role::Client, &[(0x81, b"hello"), (0x89, b"")]);
-        for choice in [0u8, 1, 3, 5, 0x13, 0x21, 0xf3] {
+        for choice in [0u8, 1, 3, 5, 7, 0x13, 0x21, 0x43, 0x85, 0xf3] {
             for seed in [0u8, 1, 7, 255] {
                 fuzz(&[&[choice, 3, seed, 0b1010_0110][..], &bytes].concat());
             }

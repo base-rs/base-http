@@ -14,10 +14,11 @@ categories = ["web-programming::websocket", "network-programming"]
 publish = false
 
 [dependencies]
+# The decoder's input is a base-buffer `StreamBuffer`, and a message kept
+# beyond the next read is its `SharedBytes`.
+base-buffer = "0.2"
 
 [dev-dependencies]
-# The prototype of the fourth step's input reads into a base-buffer buffer.
-base-buffer = "0.2"
 futures-lite = "2.6.1"
 tungstenite = { version = "0.30.0", default-features = false }
 

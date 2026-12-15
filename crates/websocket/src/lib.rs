@@ -3,7 +3,9 @@
 
 //! WebSocket ([RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html)) over Base HTTP bodies. The [`wire`] module is the protocol without I/O: a frame decoder and encoder that any I/O model can drive.
 #![doc = include_str!("../readme.md")]
-#![forbid(unsafe_code)]
+// One function makes a `&str` of text the decoder checked as it arrived,
+// without checking it twice; nothing else is unsafe.
+#![deny(unsafe_code)]
 
 pub mod wire;
 

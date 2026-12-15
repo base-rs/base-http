@@ -21,22 +21,31 @@ let mut received = header.as_ref().to_vec();
 received.extend(payload);
 
 let mut decoder = Decoder::new(Role::Server);
-decoder.push(received);
-assert_eq!(decoder.next_message()?, Some(Message::Text("Hello")));
-// `None` until the next chunk is pushed.
-assert_eq!(decoder.next_message()?, None);
+// Read into the decoder's input, as a session reads its body, or push.
+let input = decoder.input();
+let spare = input.spare_up_to(received.len());
+spare.copy_from_slice(&received);
+input.filled(received.len());
+assert!(decoder.decode_message()?);
+assert_eq!(decoder.message(), Some(Message::Text("Hello")));
+// Kept beyond the next read: shared without a copy when large.
+let kept = decoder.take_payload().unwrap();
+assert_eq!(kept, b"Hello");
+// Nothing more until more input arrives.
+assert!(!decoder.decode_message()?);
 # Ok::<(), ProtocolError>(())
 ```
 
-The decoder is given each received chunk, owned, and unmasks it in place:
+The decoder's input is a base-buffer `StreamBuffer` of its own, which a session reads what it receives into with `input()`, or which `push` copies chunks into. It unmasks payload in place there:
 
-- `next_message` returns whole messages and control frames. A message that arrived as one frame within one chunk is borrowed from the chunk; any other is assembled in a buffer the decoder reuses, up to a limit of 16 MiB by default.
-- `next_event` returns pieces of messages as they arrive, borrowed from the chunk, so a message larger than any buffer streams through without being held whole.
+- `decode_message` finds whole messages and control frames, which `message` borrows until the next call to decode. A message in one frame is borrowed where it arrived, the input growing in steps of at most 256 KiB while a large one arrives; a fragmented one is assembled in place; both up to a limit of 16 MiB by default. `take_payload` keeps one beyond the next read, shared where it arrived when large and copied when small.
+- `decode_event` finds pieces of messages as they arrive, which `event` borrows, so a message larger than any buffer streams through without being held whole.
+- `next_message` and `next_event` decode and borrow in one call.
 
-Text is checked as UTF-8 as each piece arrives. A violation of the protocol, including text that is not UTF-8 and a message over the limit, fails the decoder with a `ProtocolError` carrying the close code with which to fail the connection, and every later call returns it again. After the peer's close frame, the decoder reads nothing more.
+Text is checked as UTF-8 as each piece arrives, each byte once, unless `with_text_validation(false)` leaves it to the application, which then sees it only as bytes, `UncheckedText`, and must fail the connection with 1007 on text that is not UTF-8. A violation of the protocol, including text that is not UTF-8 and a message over the limit, fails the decoder with a `ProtocolError` carrying the close code with which to fail the connection, and every later call returns it again. After the peer's close frame, the decoder reads nothing more.
 
 The encoder writes frame headers as `FrameHeader` values of at most 14 bytes, which are `base-http` body data, so sending a frame allocates nothing. It continues fragmented messages and checks the rules a sender must keep. `ClosePayload` holds a close frame's code and reason inline.
 
-A fuzz target in `fuzz` compares the decoder with tungstenite on arbitrary input, split into arbitrary chunks and read either way; run `cargo fuzz run decode corpus/decode seeds/decode -- -dict=decode.dict` there with a nightly toolchain, so that it starts from the seed inputs and the dictionary of the rules' edges. Tests check that steady-state decoding and encoding allocate nothing, and [`benchmarks/websocket`](../../benchmarks/websocket/readme.md) measures the codec.
+A fuzz target in `fuzz` compares the decoder with a model of the rules and with tungstenite on arbitrary input, split into arbitrary chunks, pushed or read into the input and read either way, with text checked or not; run `cargo fuzz run decode corpus/decode seeds/decode -- -dict=decode.dict` there with a nightly toolchain, so that it starts from the seed inputs and the dictionary of the rules' edges. Tests check that steady-state decoding and encoding allocate nothing, and [`benchmarks/websocket`](../../benchmarks/websocket/readme.md) measures the codec.
 
-Neither performs I/O nor uses a scheduler, so a session over Base HTTP bodies, a blocking thread or any other I/O model can drive them. Rust 1.92 is the declared minimum, and the crate forbids `unsafe` code.
+Neither performs I/O nor uses a scheduler, so a session over Base HTTP bodies, a blocking thread or any other I/O model can drive them. Rust 1.92 is the declared minimum. The crate denies `unsafe` code, allowing it in one function, which offers text the decoder checked as it arrived as `&str` without checking it again.
