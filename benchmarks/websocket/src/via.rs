@@ -6,7 +6,7 @@
 //! body buffer's storage for the read, and a message kept is taken with
 //! `take_payload`, shared where it arrived when it is large.
 //! [`main.patch`](../main.patch) replaces this file with `main`'s way: each
-//! read's data copied into a vector pushed to the decoder, and a message kept
+//! read's data copied into a vector pushed to `main`'s decoder, and a message kept
 //! copied into a vector of its own.
 
 use std::{fmt::Debug, hint::black_box, mem};

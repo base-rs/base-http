@@ -4,8 +4,8 @@
 
 `codec` measures `base-http-websocket`'s `wire` module without I/O, as the [WebSocket design](../../design/websocket.md#conformance-interoperability-and-performance-evidence) requires of its codec microbenchmark:
 
-- **Decoding**, per frame size from 2 bytes to 1 MiB, masked as a server receives frames and unmasked as a client does, read as pieces with `next_event` and as messages with `next_message`. The input, 32 MiB of single-frame binary messages, is cut into 64 KiB chunks, as transport reads would arrive, and copied before each round outside the timed region. Frames larger than a chunk span chunks, so `next_message` assembles them, while `next_event` streams them.
-- **Comparing** decoding with tungstenite 0.30 and fastwebsockets 0.10, as servers receiving the same 32 MiB of masked single-frame binary messages. They read from an in-memory stream, so each read copies, as a socket's would; to match, this case times copying each 64 KiB chunk for `next_message`, as a body's read would produce it. Each implementation unmasks, and each round checks that it read every message.
+- **Decoding**, per frame size from 2 bytes to 1 MiB, masked as a server receives frames and unmasked as a client does, read as pieces with `next_event` and as messages with `next_message`. The input, 32 MiB of single-frame binary messages, is cut into 64 KiB chunks, as transport reads would arrive, and copied before each round outside the timed region. Each owned chunk is given to the decoder's input with `adopt`, which takes it without a copy when nothing is unread and copies it after unread input otherwise; `main.patch` keeps `main`'s `push`, which took each chunk. Frames larger than a chunk span chunks, so `next_message` assembles them, while `next_event` streams them.
+- **Comparing** decoding with tungstenite 0.30 and fastwebsockets 0.10, as servers receiving the same 32 MiB of masked single-frame binary messages. They read from an in-memory stream, so each read copies, as a socket's would; to match, `compare-base` reads the stream into the decoder's input, 64 KiB at a time or as much as a large frame's room allows, as a session reads its body, and `compare-base-extend`, on this branch only, copies each 64 KiB chunk after the unread input with `extend`; `main`'s `compare-base` copies each chunk into a vector it pushes. Each implementation unmasks, and each round checks that it read every message.
 - **Encoding** a masked data frame's header.
 - **Unmasking** 64 bytes, 4 KiB and 64 KiB in place with `apply_mask`, with fastwebsockets' `unmask`, and with a byte-at-a-time loop.
 
@@ -20,7 +20,7 @@ taskset -c 3 target/release/codec 1 compare-
 taskset -c 3 target/release/codec 1 "decode-message 64 masked"
 ```
 
-Decoding frees each chunk as the next is pushed, inside the timed region. On glibc, the benchmark stops the allocator returning freed memory to the system, which otherwise made a case run alone far slower than the same case within a full run, 38 times for unmasked 64 KiB frames on a development machine, so that both measure decoding.
+Decoding frees each chunk as the next is given, inside the timed region. On glibc, the benchmark stops the allocator returning freed memory to the system, which otherwise made a case run alone far slower than the same case within a full run, 38 times for unmasked 64 KiB frames on a development machine, so that both measure decoding.
 
 ## Session
 
