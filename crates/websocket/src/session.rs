@@ -77,7 +77,7 @@ struct Lent<'a> {
 impl<'a> Lent<'a> {
     fn new(decoder: &'a mut Decoder) -> Self {
         let mut buffer = BodyBuffer::new();
-        mem::swap(buffer.own_mut(), decoder.buffer());
+        *buffer.own_mut() = mem::take(decoder.buffer());
         Self { decoder, buffer }
     }
 }
@@ -89,7 +89,7 @@ impl Drop for Lent<'_> {
         if own.len() == total {
             // All of it is the input's own storage: what it held, then what
             // the read added.
-            mem::swap(own, self.decoder.storage());
+            *self.decoder.storage() = mem::take(own);
         } else {
             // Given data, which the buffer keeps before its own storage's
             // data, having moved the input's unread data among it first:
@@ -100,6 +100,5 @@ impl Drop for Lent<'_> {
             }
             *self.decoder.storage() = input;
         }
-        self.buffer.clear();
     }
 }
