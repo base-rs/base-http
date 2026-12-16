@@ -3,7 +3,7 @@
 
 use std::{fmt, mem, str};
 
-use base_buffer::{SharedBytes, StreamBuffer};
+use base_buffer::{SharedBytes, StreamBuffer, StreamBufferAppender};
 
 use super::{
     ControlKind, DEFAULT_MESSAGE_LIMIT, MAX_CONTROL_PAYLOAD, MessageKind, ProtocolError, Role,
@@ -154,9 +154,12 @@ enum Ready {
 /// What was found stays the decoder's, borrowed until the next call to
 /// decode, unless [`take_payload`](Self::take_payload) keeps it beyond that.
 /// [`next_event`](Self::next_event) and [`next_message`](Self::next_message)
-/// do both in one call. The decoder keeps its position between calls, so a
-/// session can stop reading at any point, as when a read is cancelled, and
-/// continue later without losing anything.
+/// do both in one call. The decoder keeps its position between calls, and
+/// its input keeps what was added to it, so a session can stop between reads
+/// and continue later without losing anything; a read dropped before it
+/// completes loses nothing either when it reads into the input as
+/// [`session::read`](crate::session::read) does, or adds to it only once it
+/// has its data.
 ///
 /// Payload is unmasked in place as it arrives. A message in one frame is
 /// returned where it arrived, after its header; a fragmented one is
@@ -286,17 +289,45 @@ impl Decoder {
         self.validate
     }
 
-    /// The input, the one way the decoder is fed: read what was received into
-    /// it with [`spare_up_to`](StreamBuffer::spare_up_to) and
-    /// [`filled`](StreamBuffer::filled), or `read_from` with any reader; copy
-    /// borrowed bytes into it with [`extend`](StreamBuffer::extend); or give
-    /// it an owned vector with [`adopt`](StreamBuffer::adopt), which takes the
-    /// vector as the input without a copy when nothing is unread. Its spare
-    /// room is the read size, or, while a message in one frame larger than
-    /// that arrives for [`decode_message`](Self::decode_message), room for
-    /// more of the frame, at most 256 KiB at a time. Only add to it: the
-    /// decoder consumes what it decodes.
-    pub fn input(&mut self) -> &mut StreamBuffer {
+    /// The input, the one way the decoder is fed, lent for adding data only:
+    /// read what was received into it with
+    /// [`spare_up_to`](StreamBufferAppender::spare_up_to) and
+    /// [`filled`](StreamBufferAppender::filled), `read_from` with any reader,
+    /// or a loan; copy borrowed bytes into it with
+    /// [`extend`](StreamBufferAppender::extend); or give it an owned vector
+    /// with [`adopt`](StreamBufferAppender::adopt), which takes the vector as
+    /// the input without a copy when nothing is unread. Its spare room is the
+    /// read size, or, while a message in one frame larger than that arrives
+    /// for [`decode_message`](Self::decode_message), room for more of the
+    /// frame, at most 256 KiB at a time. The appender cannot change or
+    /// consume what the input holds, which the decoder has parsed, unmasked
+    /// and checked.
+    pub fn input(&mut self) -> StreamBufferAppender<'_> {
+        self.buffer().appender()
+    }
+
+    // Whether the input keeps little beyond the message bytes it holds: the
+    // held bytes, the consumed bytes after them, which `settle` keeps no
+    // longer than the held bytes or the read size, and an incomplete header
+    // or control frame. The oracle checks it whenever more input is needed.
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn retains_little(&self) -> bool {
+        let bound = self.held
+            + self.held.max(self.input.read_size())
+            + super::frame::MAX_HEADER
+            + MAX_CONTROL_PAYLOAD;
+        self.failed.is_some() || self.state == State::Closed || self.input.len() <= bound
+    }
+
+    // The input itself, as it is, for the session layer to take back the
+    // storage it lent; only ever added to.
+    pub(crate) fn storage(&mut self) -> &mut StreamBuffer {
+        &mut self.input
+    }
+
+    // The input itself, with room reserved for a large frame in progress,
+    // for the session layer's reads; only ever added to.
+    pub(crate) fn buffer(&mut self) -> &mut StreamBuffer {
         self.starved = false;
         let room = if self.assembling && self.state == State::Payload {
             let arrived = self.input.len() - self.held - self.gap;
@@ -437,7 +468,7 @@ impl Decoder {
     /// copied. `None` when nothing was found. What was found is released, so
     /// [`message`](Self::message) and [`event`](Self::event) then return
     /// `None`.
-    #[inline(always)]
+    #[inline]
     pub fn take_payload(&mut self) -> Option<SharedBytes> {
         match mem::replace(&mut self.ready, Ready::Nothing) {
             Ready::Nothing => None,
@@ -615,14 +646,26 @@ impl Decoder {
         self.settle();
     }
 
-    // Consume the gap after the held bytes once nothing is held. While a
-    // message is held, its later fragments are moved back over the gap as
-    // they arrive instead.
+    // Consume the gap after the held bytes once nothing is held, or once it
+    // is longer than both the held bytes and the read size, moving the held
+    // bytes forward past it first. While a message is held, its later
+    // fragments are moved back over the gap as they arrive, so the gap holds
+    // only consumed headers and control frames, which a peer could otherwise
+    // send without end between fragments; releasing it moves at most the
+    // gap's length, so movement stays proportional to what arrives.
     fn settle(&mut self) {
-        if self.gap != 0 && self.held == 0 {
-            self.input.advance(self.gap);
-            self.gap = 0;
+        if self.gap == 0 {
+            return;
         }
+        if self.held != 0 {
+            if self.gap <= self.held.max(self.input.read_size()) {
+                return;
+            }
+            // Within the gap, which is at least as long as the held bytes.
+            self.input.data_mut().copy_within(..self.held, self.gap);
+        }
+        self.input.advance(self.gap);
+        self.gap = 0;
     }
 
     // Decode what the input holds until something is found, or more input
@@ -951,13 +994,15 @@ fn unmask(data: &mut [u8], key: Option<[u8; 4]>, offset: usize, fuse: bool) -> b
     }
 }
 
-// Text frames unmasked and checked in two passes after the fused pass finds
-// text that is not all ASCII: such text is checked in full anyway, and the
-// fused pass would only add its own work; the fused pass is tried again after
-// them, in case the text has turned to ASCII.
+// Arrivals of masked text, each a frame or the part of one that a read
+// brought, unmasked and checked in two passes after the fused pass finds text
+// that is not all ASCII: such text is checked in full anyway, and the fused
+// pass would only add its own work; the fused pass is tried again after them,
+// in case the text has turned to ASCII. Counting arrivals rather than frames
+// keeps the retry as frequent, in bytes, for a large frame read in pieces.
 const PLAIN_RUN: u8 = 64;
 
-// How many masked text frames are left to unmask in two passes, after one
+// How many arrivals of masked text are left to unmask in two passes, after one
 // unmasked with the fused pass, `fused`, or not, that found `ascii` text.
 #[inline]
 fn plain_after(plain: u8, fused: bool, ascii: bool) -> u8 {
@@ -981,8 +1026,13 @@ fn checked(bytes: &[u8]) -> &str {
     // text is at most `checked` bytes of the held bytes, the prefix that
     // `utf8::split` or the ASCII pass accepted, ending on a character
     // boundary, or a prefix of it cut at a character boundary by `earlier`.
-    // Nothing changes held bytes once they are checked: unmasking, moving
-    // fragments and reads touch only bytes after them.
+    // Nothing changes checked bytes afterwards. Outside the decoder, the
+    // input is lent only as a `StreamBufferAppender`, which can add after the
+    // data but can neither change nor consume it, and the session layer's
+    // reads, the one other way in, only add too. Inside it, unmasking and
+    // moving fragments back touch only bytes after the held ones, and
+    // releasing a gap moves the held bytes whole, keeping their content and
+    // their offsets from the front, which `held` and `checked` count.
     unsafe { str::from_utf8_unchecked(bytes) }
 }
 

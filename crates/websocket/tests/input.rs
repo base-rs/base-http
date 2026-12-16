@@ -65,7 +65,7 @@ fn payload(length: usize) -> Vec<u8> {
 // Read up to `step` bytes of `wire` from `at` into the decoder's input,
 // returning how many.
 fn read(decoder: &mut Decoder, wire: &[u8], at: usize, step: usize) -> usize {
-    let input = decoder.input();
+    let mut input = decoder.input();
     let spare = input.spare_up_to(step.min(wire.len() - at));
     let n = spare.len();
     spare.copy_from_slice(&wire[at..at + n]);
@@ -167,7 +167,7 @@ fn a_header_alone_commits_at_most_a_step() {
     let mut decoder = Decoder::new(Role::Server).with_message_limit(usize::MAX);
     decoder.input().extend(header.as_ref());
     assert!(!decoder.decode_message().unwrap());
-    let input = decoder.input();
+    let mut input = decoder.input();
     assert!(input.capacity() <= 2 * STEP);
     assert!(input.spare_up_to(usize::MAX).len() <= 2 * STEP);
 }
@@ -439,4 +439,52 @@ fn text_beyond_ascii_is_checked_alike_however_it_is_unmasked() {
         decoder.next_message().unwrap_err().code(),
         CloseCode::INVALID_DATA
     );
+}
+
+#[test]
+fn headers_and_control_frames_between_fragments_do_not_grow_the_input() {
+    // A fragment, then megabytes of empty continuations and pings, then the
+    // last fragment: the input keeps no more than a bounded amount of what it
+    // consumed between the fragments, by message and by piece, with a
+    // character split between the fragments so that a byte stays held.
+    for by_event in [false, true] {
+        let (first, last): (&[u8], &[u8]) = if by_event {
+            (&[0xc3], &[0xa9])
+        } else {
+            (b"a", b"b")
+        };
+        let mut wire = plain(TEXT, first);
+        let filler = [plain(CONTINUATION, b""), plain(FIN | PING, b"!")].concat();
+        for _ in 0..(2 << 20) / filler.len() {
+            wire.extend(&filler);
+        }
+        wire.extend(plain(FIN | CONTINUATION, last));
+        let mut decoder = Decoder::new(Role::Client).with_message_limit(16);
+        let mut text: Vec<u8> = Vec::new();
+        let (mut pings, mut largest) = (0, 0);
+        for chunk in wire.chunks(64 * 1024) {
+            decoder.input().extend(chunk);
+            largest = largest.max(decoder.input().capacity());
+            loop {
+                if by_event {
+                    match decoder.next_event().unwrap() {
+                        Some(Event::Data(data)) => text.extend(data.payload.as_bytes()),
+                        Some(Event::Ping(_)) => pings += 1,
+                        Some(other) => panic!("{other:?}"),
+                        None => break,
+                    }
+                } else {
+                    match decoder.next_message().unwrap() {
+                        Some(Message::Text(whole)) => text.extend(whole.as_bytes()),
+                        Some(Message::Ping(_)) => pings += 1,
+                        Some(other) => panic!("{other:?}"),
+                        None => break,
+                    }
+                }
+            }
+        }
+        assert_eq!(text, [first, last].concat(), "by event {by_event}");
+        assert_eq!(pings, (2 << 20) / filler.len());
+        assert!(largest <= 256 * 1024, "the input grew to {largest} bytes");
+    }
 }

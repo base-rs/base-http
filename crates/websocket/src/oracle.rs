@@ -27,7 +27,7 @@ use std::{
 use tungstenite::protocol::{Role as TheirRole, WebSocket, WebSocketConfig};
 
 use crate::wire::{
-    CloseFrame, DEFAULT_MESSAGE_SIZE_LIMIT, Decoder, Event, Message, MessageKind, Role,
+    CloseFrame, DEFAULT_MESSAGE_LIMIT, Decoder, Event, Message, MessageKind, Payload, Role,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,24 +75,49 @@ pub(crate) enum Reading {
 
 /// How the `wire` decoder is used besides: whether it checks text, whether
 /// what it finds is kept with `take_payload`, whether input is read into
-/// `input`'s spare room rather than added to it, and whether input added is an
+/// `input`'s spare room rather than added to it, whether input added is an
 /// owned vector, which the input adopts when it holds nothing unread, or
-/// borrowed bytes, which it copies.
+/// borrowed bytes, which it copies, and whether the next chunk is added as
+/// soon as something is found, before what was found is read.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Use {
     pub validate: bool,
     pub take: bool,
     pub read: bool,
     pub owned: bool,
+    pub early: bool,
 }
 
 impl Use {
+    #[cfg(test)]
     pub(crate) const PLAIN: Self = Self {
         validate: true,
         take: false,
         read: false,
         owned: false,
+        early: false,
     };
+}
+
+// Give `decoder` a chunk as `uses` says: read into its input's spare room,
+// adopted as an owned vector, or copied.
+fn give(decoder: &mut Decoder, chunk: &[u8], uses: Use) {
+    if uses.read {
+        // Into the input's spare room, as much as it offers at a time.
+        let mut rest = chunk;
+        while !rest.is_empty() && !decoder.is_closed() {
+            let mut input = decoder.input();
+            let spare = input.spare_up_to(rest.len());
+            let n = spare.len();
+            spare.copy_from_slice(&rest[..n]);
+            input.filled(n);
+            rest = &rest[n..];
+        }
+    } else if uses.owned {
+        decoder.input().adopt(chunk.to_vec());
+    } else {
+        decoder.input().extend(chunk);
+    }
 }
 
 // Whether `bytes` are text, or the start of it.
@@ -229,23 +254,13 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
     // Pieces read so far of an unfinished message.
     let mut pieces = Vec::new();
     let mut turn = 0u32;
-    for chunk in chunks {
-        if uses.read {
-            // Into the input's spare room, as much as it offers at a time.
-            let mut rest = *chunk;
-            while !rest.is_empty() && !decoder.is_closed() {
-                let input = decoder.input();
-                let spare = input.spare_up_to(rest.len());
-                let n = spare.len();
-                spare.copy_from_slice(&rest[..n]);
-                input.filled(n);
-                rest = &rest[n..];
-            }
-        } else if uses.owned {
-            decoder.input().adopt(chunk.to_vec());
-        } else {
-            decoder.input().extend(chunk);
-        }
+    // The variant of the pieces read so far of an unfinished message.
+    let mut variant = None;
+    // The next chunk to give.
+    let mut next = 0;
+    while next < chunks.len() {
+        give(&mut decoder, chunks[next], uses);
+        next += 1;
         loop {
             let by_event = match reading {
                 Reading::Events => true,
@@ -257,16 +272,36 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
             let result = if by_event {
                 decoder.decode_event().map(|found| {
                     found.then(|| {
+                        // Adding input while what was found is to be read
+                        // must not change it.
+                        if uses.early && next < chunks.len() {
+                            give(&mut decoder, chunks[next], uses);
+                            next += 1;
+                        }
                         // Kept with `take_payload` when asked, which must give
                         // the same bytes.
                         // What the event holds, owned, so that it can be
                         // taken afterwards.
                         let (bytes, data, seen) = match decoder.event().expect("an event found") {
-                            Event::Data(data) => (
-                                data.payload.as_bytes().to_vec(),
-                                Some((data.message_end, data.payload.kind())),
-                                None,
-                            ),
+                            Event::Data(data) => {
+                                // Every piece of a message is of the same
+                                // variant, text only when it is checked.
+                                let piece = match data.payload {
+                                    Payload::Text(_) => 0,
+                                    Payload::UncheckedText(_) => 1,
+                                    Payload::Binary(_) => 2,
+                                };
+                                assert_ne!(piece, if validate { 1 } else { 0 });
+                                assert_eq!(*variant.get_or_insert(piece), piece);
+                                if data.message_end {
+                                    variant = None;
+                                }
+                                (
+                                    data.payload.as_bytes().to_vec(),
+                                    Some((data.message_end, data.payload.kind())),
+                                    None,
+                                )
+                            }
                             Event::Ping(payload) => {
                                 (payload.to_vec(), None, Some(Seen::Ping(payload.to_vec())))
                             }
@@ -275,6 +310,8 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                             }
                             Event::Close(frame) => (Vec::new(), None, Some(close(frame))),
                         };
+                        // A piece is not a message; a control frame is.
+                        assert_eq!(decoder.message().is_none(), data.is_some());
                         if uses.take {
                             let kept = decoder.take_payload().expect("a payload to take");
                             if !matches!(seen, Some(Seen::Close(_))) {
@@ -295,7 +332,18 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
             } else {
                 decoder.decode_message().map(|found| {
                     found.then(|| {
+                        if uses.early && next < chunks.len() {
+                            give(&mut decoder, chunks[next], uses);
+                            next += 1;
+                        }
                         let message = decoder.message().expect("a message found");
+                        // A data message ends any pieces read of it before.
+                        if !matches!(
+                            message,
+                            Message::Ping(_) | Message::Pong(_) | Message::Close(_)
+                        ) {
+                            variant = None;
+                        }
                         // The bytes this read found, which pieces read before
                         // it do not include.
                         let found = match message {
@@ -338,6 +386,9 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                 Ok(Some(seen)) => outcome.seen.extend(seen),
                 Ok(None) => {
                     assert!(decoder.needs_input() || decoder.is_closed());
+                    // What the input keeps is bounded by what it holds of a
+                    // message, however much was consumed between fragments.
+                    assert!(decoder.retains_little(), "the input grew: {decoder:?}");
                     break;
                 }
                 Err(error) => {
@@ -516,9 +567,10 @@ pub(crate) fn compare(
 /// Compare the decoders on input the fuzzer chose: its first byte chooses the
 /// role, the reading, whether the second is the limit, and whether the
 /// decoder checks text, keeps what it finds, reads into its input and is
-/// given owned chunks, its
-/// third how the rest is split into chunks, 255 meaning not at all, and its
-/// fourth when mixed reading reads pieces.
+/// given owned chunks, its third how the rest is split into chunks, 255
+/// meaning not at all, its bit 0x40 also whether the next chunk is given as
+/// soon as something is found, and its fourth when mixed reading reads
+/// pieces.
 pub(crate) fn fuzz(input: &[u8]) {
     let [choice, limit, seed, pattern, bytes @ ..] = input else {
         return;
@@ -538,6 +590,7 @@ pub(crate) fn fuzz(input: &[u8]) {
         take: choice & 0x40 != 0,
         read: choice & 0x80 != 0,
         owned: choice & 0x08 != 0,
+        early: seed & 0x40 != 0,
     };
     let limit = if choice & 0x10 != 0 {
         usize::from(*limit)
@@ -601,18 +654,21 @@ mod tests {
                     take: true,
                     read: true,
                     owned: false,
+                    early: true,
                 },
                 Use {
                     validate: true,
                     take: true,
                     read: false,
                     owned: true,
+                    early: false,
                 },
                 Use {
                     validate: true,
                     take: false,
                     read: false,
                     owned: true,
+                    early: true,
                 },
             ] {
                 compare(bytes, &[bytes], role, reading, limit, uses);

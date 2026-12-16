@@ -23,7 +23,7 @@ received.extend(payload);
 let mut decoder = Decoder::new(Role::Server);
 // Read into the decoder's input, as a session reads its body; `extend`
 // copies borrowed bytes into it, and `adopt` takes an owned vector.
-let input = decoder.input();
+let mut input = decoder.input();
 let spare = input.spare_up_to(received.len());
 spare.copy_from_slice(&received);
 input.filled(received.len());
@@ -37,13 +37,13 @@ assert!(!decoder.decode_message()?);
 # Ok::<(), ProtocolError>(())
 ```
 
-The decoder's input is a base-buffer `StreamBuffer` of its own, which is the one way it is fed: a session reads what it receives into `input()`, copies borrowed bytes into it with `extend`, or gives it an owned `Vec<u8>` with `adopt`, which becomes the input itself, without a copy, when nothing is unread. It unmasks payload in place there:
+The decoder's input is a base-buffer `StreamBuffer` of its own, which is the one way it is fed, lent by `input()` as a `StreamBufferAppender` that adds data but cannot change or consume what the decoder has checked: a session reads what it receives into it, with `session::read` for a Base HTTP body, which is safe to drop while it waits, copies borrowed bytes into it with `extend`, or gives it an owned `Vec<u8>` with `adopt`, which becomes the input itself, without a copy, when nothing is unread. It unmasks payload in place there:
 
 - `decode_message` finds whole messages and control frames, which `message` borrows until the next call to decode. A message in one frame is borrowed where it arrived, the input growing in steps of at most 256 KiB while a large one arrives; a fragmented one is assembled in place; both up to a limit of 16 MiB by default. `take_payload` keeps one beyond the next read, shared where it arrived when large and copied when small.
 - `decode_event` finds pieces of messages as they arrive, which `event` borrows, so a message larger than any buffer streams through without being held whole.
 - `next_message` and `next_event` decode and borrow in one call.
 
-Text is checked as UTF-8 as each piece arrives, each byte once, unless `with_text_validation(false)` leaves it to the application, which then sees it only as bytes, `UncheckedText`, and must fail the connection with 1007 on text that is not UTF-8. A violation of the protocol, including text that is not UTF-8 and a message over the limit, fails the decoder with a `ProtocolError` carrying the close code with which to fail the connection, and every later call returns it again. After the peer's close frame, the decoder reads nothing more.
+Text is checked as UTF-8 as each piece arrives, and not again when it is returned as `&str`, unless `with_text_validation(false)` leaves it to the application, which then sees it only as bytes, `UncheckedText`, and must fail the connection with 1007 on text that is not UTF-8. A violation of the protocol, including text that is not UTF-8 and a message over the limit, fails the decoder with a `ProtocolError` carrying the close code with which to fail the connection, and every later call returns it again. After the peer's close frame, the decoder reads nothing more.
 
 The encoder writes frame headers as `FrameHeader` values of at most 14 bytes, which are `base-http` body data, so sending a frame allocates nothing. It continues fragmented messages and checks the rules a sender must keep. `ClosePayload` holds a close frame's code and reason inline.
 

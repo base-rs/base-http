@@ -2,27 +2,30 @@
 // Copyright, 2026, by Samuel Williams.
 
 //! How a session reads messages from its input body, with the decoder of this
-//! build: the body is read into the decoder's own input, swapped in as the
-//! body buffer's storage for the read, and a message kept is taken with
+//! build: the body is read into the decoder's own input with
+//! `session::read`, which lends the input's storage to the body buffer for the
+//! read, and a message kept is taken with
 //! `take_payload`, shared where it arrived when it is large.
 //! [`main.patch`](../main.patch) replaces this file with `main`'s way: each
 //! read's data copied into a vector pushed to `main`'s decoder, and a message kept
 //! copied into a vector of its own.
 
-use std::{fmt::Debug, hint::black_box, mem};
+use std::{fmt::Debug, hint::black_box};
 
-use base_http::body::{BodyBuffer, ReadableBody};
-use base_http_websocket::wire::{Decoder, Message, Role, SharedBytes};
+use base_http::body::ReadableBody;
+use base_http_websocket::{
+    session,
+    wire::{Decoder, Message, Role, SharedBytes},
+};
 use base_scheduler::Cancellation;
 
 /// Whether this build's decoder can leave text unchecked.
 pub const UNCHECKED: bool = true;
 
-/// A server's session reading client frames, keeping its decoder and buffer
-/// across connections.
+/// A server's session reading client frames, keeping its decoder across
+/// connections.
 pub struct Session {
     decoder: Decoder,
-    buffer: BodyBuffer,
     // The last messages kept, as an application queueing them for another
     // task holds a few: each replaces the oldest, which is dropped then.
     kept: Vec<SharedBytes>,
@@ -38,7 +41,6 @@ impl Session {
             decoder: Decoder::new(Role::Server)
                 .with_message_limit(limit)
                 .with_text_validation(validate),
-            buffer: BodyBuffer::new(),
             kept: Vec::new(),
             next: 0,
         }
@@ -56,11 +58,9 @@ impl Session {
         loop {
             // The body reads into the decoder's input, which offers a large
             // frame room for more of it.
-            let input = self.decoder.input();
-            mem::swap(self.buffer.own_mut(), input);
-            let read = body.read(&mut self.buffer, usize::MAX, &never).await;
-            mem::swap(self.buffer.own_mut(), input);
-            let read = read.unwrap();
+            let read = session::read(&mut self.decoder, body, &never)
+                .await
+                .unwrap();
             while self.decoder.decode_message().unwrap() {
                 if keep {
                     let kept = self.decoder.take_payload().expect("a message");
