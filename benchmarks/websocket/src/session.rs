@@ -15,6 +15,9 @@
 //!   and not; `text-mixed` and `text-mixed-unchecked`: text of which about
 //!   half the characters take two or three bytes.
 //! - `fragmented`: binary messages in four frames each.
+//! - `text-kept` and `fragmented-text`: ASCII text kept as `binary-kept` keeps
+//!   binary, and in four frames each, as the decoder's checked text is taken
+//!   out of its input as it is checked.
 //!
 //! Input comes at most 256 KiB per read, as a socket's receive buffer would
 //! hold it, and the body is read 16 KiB at a time, or more where the decoder
@@ -74,7 +77,7 @@ static ALLOCATOR: Counting = Counting;
 const STEP: usize = 256 * 1024;
 const KEY: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
 const SIZES: [usize; 6] = [16, 125, 1024, 16 * 1024, 64 * 1024, 1 << 20];
-const KINDS: [&str; 7] = [
+const KINDS: [&str; 9] = [
     "binary",
     "binary-kept",
     "text",
@@ -82,6 +85,8 @@ const KINDS: [&str; 7] = [
     "text-mixed",
     "text-mixed-unchecked",
     "fragmented",
+    "text-kept",
+    "fragmented-text",
 ];
 const UPGRADE: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
 
@@ -142,7 +147,7 @@ fn payload(kind: &str, size: usize) -> (MessageKind, Vec<u8>) {
         }
         text.resize(size, b'.');
         (MessageKind::Text, text)
-    } else if kind.starts_with("text") {
+    } else if kind.starts_with("text") || kind == "fragmented-text" {
         let pattern = br#"{"type":"update","id":12345,"value":"abcdefgh"},"#;
         let text = pattern.iter().copied().cycle().take(size).collect();
         (MessageKind::Text, text)
@@ -155,7 +160,7 @@ fn payload(kind: &str, size: usize) -> (MessageKind, Vec<u8>) {
 // fragmented.
 fn message(kind: &str, size: usize) -> Vec<u8> {
     let (message_kind, payload) = payload(kind, size);
-    let fragments = if kind == "fragmented" { 4 } else { 1 };
+    let fragments = if kind.starts_with("fragmented") { 4 } else { 1 };
     let mut encoder = Encoder::new(Role::Client);
     let mut wire = Vec::new();
     let pieces: Vec<&[u8]> = payload.chunks(size.div_ceil(fragments)).collect();
@@ -206,7 +211,7 @@ fn measure(case: &str, budget: Duration) {
         // This build's decoder always checks text.
         return;
     }
-    let keep = kind == "binary-kept";
+    let keep = kind.ends_with("-kept");
     let one = message(kind, size);
     let count = (32usize << 20).div_ceil(one.len());
     let mut input = UPGRADE.to_vec();
