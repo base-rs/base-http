@@ -34,7 +34,7 @@ async fn wait<F: Future>(future: F, cancellation: &Cancellation) -> Result<F::Ou
 // Bound batched output independently of the number or size of body chunks:
 // a batch is sent before the next body read once it holds this much. Reads
 // have no limit, so a body holding its data gives each chunk whole.
-const OUTPUT_BATCH_LIMIT: usize = 16 * 1024;
+const OUTPUT_BATCH_SIZE_LIMIT: usize = 16 * 1024;
 
 // A read of at most this much, of a body not sent as chunks, into a body
 // buffer holding nothing earlier, is copied into the head's batch: a small
@@ -291,10 +291,10 @@ impl<W: WritableStream> ResponseWriter<W> {
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
         cancellation.check()?;
-        if bytes.len() > OUTPUT_BATCH_LIMIT.saturating_sub(self.pending()) {
+        if bytes.len() > OUTPUT_BATCH_SIZE_LIMIT.saturating_sub(self.pending()) {
             self.send_pending(cancellation).await?;
         }
-        if bytes.len() >= OUTPUT_BATCH_LIMIT {
+        if bytes.len() >= OUTPUT_BATCH_SIZE_LIMIT {
             // Large chunks retain their existing owner and are not copied.
             return send_all(&mut self.writer, bytes, cancellation).await;
         }
@@ -428,7 +428,7 @@ impl<W: WritableStream> ResponseWriter<W> {
     #[inline]
     fn try_field(&mut self, name: &str, value: &[u8]) -> bool {
         let size = name.len().saturating_add(value.len()).saturating_add(4);
-        if size <= OUTPUT_BATCH_LIMIT.saturating_sub(self.pending()) {
+        if size <= OUTPUT_BATCH_SIZE_LIMIT.saturating_sub(self.pending()) {
             self.buffer_field(name.as_bytes(), value);
             return true;
         }
@@ -493,7 +493,7 @@ impl<W: WritableStream> ResponseWriter<W> {
         {
             self.write_field("Connection", option, cancellation).await?;
         }
-        if self.pending() < OUTPUT_BATCH_LIMIT - 1 {
+        if self.pending() < OUTPUT_BATCH_SIZE_LIMIT - 1 {
             self.buffer(b"\r\n");
             return Ok(());
         }
@@ -733,7 +733,7 @@ impl<W: WritableStream> ResponseWriter<W> {
             }
             // A full batch is sent before the next read, so that it holds no
             // more than a batch's worth of data at a time.
-            if self.pending() >= OUTPUT_BATCH_LIMIT {
+            if self.pending() >= OUTPUT_BATCH_SIZE_LIMIT {
                 self.send_pending(cancellation).await?;
             }
         }
@@ -967,7 +967,7 @@ impl BodyEncoder {
         }
         for field in trailers.pairs() {
             let (name, value) = (field.name(), field.value());
-            if name.len().saturating_add(value.len()).saturating_add(4) <= OUTPUT_BATCH_LIMIT {
+            if name.len().saturating_add(value.len()).saturating_add(4) <= OUTPUT_BATCH_SIZE_LIMIT {
                 output.buffer_field(name.as_bytes(), value);
             } else {
                 // Boxed, as such a field is rare, so that every write's
@@ -1248,7 +1248,7 @@ mod tests {
         const OK: usize = b"HTTP/1.1 200 OK\r\n".len();
         const SWITCHING: usize = b"HTTP/1.1 101 Switching Protocols\r\n".len();
         // Each response leaves one free byte in the batch before the generated field.
-        let full = |start: usize| filler(OUTPUT_BATCH_LIMIT - 1 - start);
+        let full = |start: usize| filler(OUTPUT_BATCH_SIZE_LIMIT - 1 - start);
         type Case = (&'static [u8], Response<BufferedBody>);
         let mut cases: Vec<Case> = Vec::new();
 
@@ -1280,25 +1280,26 @@ mod tests {
         let mut value = Response::new(Status::OK, BufferedBody::default());
         value
             .fields
-            .add("x", vec![b'v'; OUTPUT_BATCH_LIMIT + 1])
+            .add("x", vec![b'v'; OUTPUT_BATCH_SIZE_LIMIT + 1])
             .unwrap();
         cases.push((GET, value));
         let mut name = Response::new(Status::OK, BufferedBody::default());
         name.fields
-            .add("x".repeat(OUTPUT_BATCH_LIMIT), "v")
+            .add("x".repeat(OUTPUT_BATCH_SIZE_LIMIT), "v")
             .unwrap();
         cases.push((GET, name));
         let mut separator = Response::new(Status::OK, BufferedBody::default());
         separator
             .fields
-            .add("x".repeat(OUTPUT_BATCH_LIMIT - 1 - OK), "v")
+            .add("x".repeat(OUTPUT_BATCH_SIZE_LIMIT - 1 - OK), "v")
             .unwrap();
         cases.push((GET, separator));
         // A head one byte short of the batch, so that its last line is sent
         // after it.
         let mut last = Response::new(Status::OK, BufferedBody::default());
         last.fields.add("Content-Length", "0").unwrap();
-        let (name, value) = filler(OUTPUT_BATCH_LIMIT - 1 - OK - "Content-Length: 0\r\n".len());
+        let (name, value) =
+            filler(OUTPUT_BATCH_SIZE_LIMIT - 1 - OK - "Content-Length: 0\r\n".len());
         last.fields.add(name, value).unwrap();
         cases.push((GET, last));
 
@@ -1328,8 +1329,8 @@ mod tests {
     #[test]
     fn interim_heads_crossing_the_batch_limit_send_the_batch_first() {
         const EARLY_HINTS: usize = b"HTTP/1.1 103 Early Hints\r\n".len();
-        let large = ("link", vec![b'v'; OUTPUT_BATCH_LIMIT + 1]);
-        let full = filler(OUTPUT_BATCH_LIMIT - 1 - EARLY_HINTS);
+        let large = ("link", vec![b'v'; OUTPUT_BATCH_SIZE_LIMIT + 1]);
+        let full = filler(OUTPUT_BATCH_SIZE_LIMIT - 1 - EARLY_HINTS);
         for (name, value) in [large, full] {
             let mut output = ResponseWriter::new(Refusing);
             let mut response = ResponseMetadata::new(Status::new(103).unwrap());
@@ -1357,23 +1358,35 @@ mod tests {
         let data = |bytes: &[u8]| (BodyBuffer::from(bytes.to_vec()), None);
         let mut trailers = Fields::new();
         trailers
-            .add("x-digest", vec![b'v'; OUTPUT_BATCH_LIMIT + 1])
+            .add("x-digest", vec![b'v'; OUTPUT_BATCH_SIZE_LIMIT + 1])
             .unwrap();
-        let large = vec![b'v'; OUTPUT_BATCH_LIMIT];
+        let large = vec![b'v'; OUTPUT_BATCH_SIZE_LIMIT];
         // Each case batches `pending` bytes from earlier writes before writing its data.
         let cases = [
-            (Framing::Chunked(None), OUTPUT_BATCH_LIMIT - 2, data(b"abc")),
-            (Framing::Chunked(None), 1, data(&large)),
-            (Framing::Chunked(None), OUTPUT_BATCH_LIMIT - 7, data(b"abc")),
-            (Framing::Fixed(OUTPUT_BATCH_LIMIT as u64), 1, data(&large)),
             (
                 Framing::Chunked(None),
-                OUTPUT_BATCH_LIMIT - 2,
+                OUTPUT_BATCH_SIZE_LIMIT - 2,
+                data(b"abc"),
+            ),
+            (Framing::Chunked(None), 1, data(&large)),
+            (
+                Framing::Chunked(None),
+                OUTPUT_BATCH_SIZE_LIMIT - 7,
+                data(b"abc"),
+            ),
+            (
+                Framing::Fixed(OUTPUT_BATCH_SIZE_LIMIT as u64),
+                1,
+                data(&large),
+            ),
+            (
+                Framing::Chunked(None),
+                OUTPUT_BATCH_SIZE_LIMIT - 2,
                 ended(b"", None),
             ),
             (
                 Framing::Chunked(None),
-                OUTPUT_BATCH_LIMIT - 4,
+                OUTPUT_BATCH_SIZE_LIMIT - 4,
                 ended(b"", None),
             ),
             (Framing::Chunked(None), 1, ended(b"", Some(trailers))),
@@ -1395,7 +1408,7 @@ mod tests {
         let (body, mut writer) = base_http::body::BodyReader::bounded(1 << 20, 4);
         let mut trailers = Fields::new();
         trailers
-            .add("x-digest", vec![b'v'; OUTPUT_BATCH_LIMIT + 1])
+            .add("x-digest", vec![b'v'; OUTPUT_BATCH_SIZE_LIMIT + 1])
             .unwrap();
         block_on(writer.write(
             &mut BodyBuffer::new(),
@@ -1423,7 +1436,7 @@ mod tests {
     fn a_last_chunk_that_cannot_be_sent_fails() {
         let never = Cancellation::never();
         let mut output = ResponseWriter::new(Refusing);
-        block_on(output.write_all(&vec![b'.'; OUTPUT_BATCH_LIMIT - 1], &never)).unwrap();
+        block_on(output.write_all(&vec![b'.'; OUTPUT_BATCH_SIZE_LIMIT - 1], &never)).unwrap();
         let mut encoder = BodyEncoder::new(Framing::Chunked(None), false);
         block_on(encoder.write_end(&mut output, false, &never)).unwrap();
         assert!(is_broken_pipe(block_on(output.flush(&never))));

@@ -17,7 +17,7 @@
 use crate::DecodeError;
 
 /// The most continuation bytes an integer may use. Five carry 35 bits, enough for any value up to [`VALUE_LIMIT`] with a few non-minimal zero bytes, while bounding the work for each integer.
-const CONTINUATION_LIMIT: usize = 5;
+const CONTINUATION_COUNT_LIMIT: usize = 5;
 
 /// The largest value an integer may have. Every HPACK integer, an index, a string length or a table size, is checked against a smaller configured bound afterwards.
 const VALUE_LIMIT: u64 = u32::MAX as u64;
@@ -40,7 +40,7 @@ pub(crate) fn encode(output: &mut Vec<u8>, pattern: u8, prefix_bits: u32, value:
 
 /// Decodes an integer with a `prefix_bits` prefix from the start of `input`, returning its value and the number of bytes it used, or `None` if `input` ends first.
 ///
-/// Fails with [`DecodeError::IntegerOverflow`] if the integer uses more than [`CONTINUATION_LIMIT`] continuation bytes or exceeds [`VALUE_LIMIT`].
+/// Fails with [`DecodeError::IntegerOverflow`] if the integer uses more than [`CONTINUATION_COUNT_LIMIT`] continuation bytes or exceeds [`VALUE_LIMIT`].
 pub(crate) fn decode(
     input: &[u8],
     prefix_bits: u32,
@@ -54,7 +54,7 @@ pub(crate) fn decode(
         return Ok(Some((usize::from(prefix), 1)));
     }
     let mut value = u64::from(prefix);
-    for (position, &byte) in input[1..].iter().take(CONTINUATION_LIMIT).enumerate() {
+    for (position, &byte) in input[1..].iter().take(CONTINUATION_COUNT_LIMIT).enumerate() {
         value += u64::from(byte & 0x7f) << (7 * position);
         if byte & 0x80 == 0 {
             if value > VALUE_LIMIT {
@@ -63,7 +63,7 @@ pub(crate) fn decode(
             return Ok(Some((value as usize, position + 2)));
         }
     }
-    if input.len() > CONTINUATION_LIMIT {
+    if input.len() > CONTINUATION_COUNT_LIMIT {
         Err(DecodeError::IntegerOverflow)
     } else {
         Ok(None)
