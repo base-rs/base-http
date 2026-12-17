@@ -303,3 +303,93 @@ fn what_was_found_in_input_consumed_since_is_not_offered() {
     decoder.input().clear();
     assert_eq!(decoder.message(), Some(Message::Text("héllo")));
 }
+
+#[test]
+fn text_found_then_exposed_is_taken_out_first() {
+    // Found, then the input handed out before the text is read: the text is
+    // taken out of the input, frozen when large, and stays as it was however
+    // the input is changed.
+    for length in [300, 3000] {
+        for keep_in_large in [false, true] {
+            let content = text(length);
+            let mut decoder = Decoder::new(Role::Client);
+            if keep_in_large {
+                decoder.input().extend(&frame(0x82, &[0; 40_000]));
+                assert!(decoder.decode_message().unwrap());
+            }
+            decoder.input().extend(&frame(0x81, content.as_bytes()));
+            assert!(decoder.decode_message().unwrap());
+            let data = decoder.input().data_mut();
+            data.fill(0xff);
+            assert_eq!(decoder.message(), Some(Message::Text(&content)));
+            let kept = decoder.take_payload().unwrap();
+            assert_eq!(kept, content.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn a_message_ending_with_its_text_out_of_the_input_is_found() {
+    // The first fragment's text taken out when the input is handed out,
+    // then an empty last fragment.
+    let content = text(3000);
+    let mut decoder = Decoder::new(Role::Client);
+    decoder.input().extend(&frame(0x01, content.as_bytes()));
+    assert_eq!(message(&mut decoder), None);
+    decoder.input().extend(&frame(0x80, b""));
+    assert_eq!(message(&mut decoder).as_deref(), Some(&content[..]));
+}
+
+#[test]
+fn frozen_text_is_read_on_by_piece_where_frames_end() {
+    // A large first fragment frozen when the input is handed out, then
+    // read by piece: its text first, then the rest.
+    let content = text(8000);
+    let wire = [
+        frame(0x01, &content.as_bytes()[..4000]),
+        frame(0x80, &content.as_bytes()[4000..]),
+    ]
+    .concat();
+    let mut decoder = Decoder::new(Role::Client);
+    decoder.input().extend(&wire[..6000]);
+    assert_eq!(message(&mut decoder), None);
+    decoder.input().extend(&wire[6000..6001]);
+    let Some(Event::Data(data)) = decoder.next_event().unwrap() else {
+        panic!("a piece");
+    };
+    assert_eq!(data.payload.as_bytes(), &content.as_bytes()[..4000]);
+    let mut rest: Vec<u8> = Vec::new();
+    loop {
+        match decoder.next_event().unwrap() {
+            Some(Event::Data(data)) => {
+                rest.extend(data.payload.as_bytes());
+                if data.message_end {
+                    break;
+                }
+            }
+            Some(other) => panic!("{other:?}"),
+            None => decoder.input().extend(&wire[6001..]),
+        }
+    }
+    assert_eq!(rest, &content.as_bytes()[4000..]);
+}
+
+#[test]
+fn a_large_copied_message_is_kept_as_its_copy() {
+    // Small fragments, copied as the input is handed out between them, to
+    // more than 16 KiB: kept, the copy itself is taken.
+    let content = text(20_000);
+    let mut decoder = Decoder::new(Role::Client);
+    let pieces: Vec<&[u8]> = content.as_bytes().chunks(1000).collect();
+    for (index, piece) in pieces.iter().enumerate() {
+        let opcode = if index == 0 { 0x01 } else { 0x00 };
+        let fin = if index + 1 == pieces.len() { 0x80 } else { 0 };
+        decoder.input().extend(&frame(opcode | fin, piece));
+        if decoder.decode_message().unwrap() {
+            let kept = decoder.take_payload().unwrap();
+            assert_eq!(kept, content.as_bytes());
+            return;
+        }
+    }
+    panic!("no message");
+}

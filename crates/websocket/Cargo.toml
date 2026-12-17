@@ -17,6 +17,9 @@ publish = false
 # The decoder's input is a base-buffer `StreamBuffer`, and a message kept
 # beyond the next read is its `SharedBytes`.
 base-buffer = "0.2"
+# Sessions read Base HTTP bodies; the `wire` module uses neither.
+base-http = { version = "0.4.0", path = "../.." }
+base-scheduler = "0.7.0"
 
 [dev-dependencies]
 futures-lite = "2.6.1"

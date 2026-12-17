@@ -27,7 +27,11 @@
 //! where the filter selects cases by a part of their name and size, such as
 //! `text/1024`. Each case runs in a process of its own, as the bodies
 //! benchmark's do; `SESSION_CASE` names the one case a process measures.
+//! With `SESSION_DECODER=floor`, it measures [`floor`](floor.rs) instead: the
+//! least work any decoder must do on the same input, over a plain buffer,
+//! against which this build's session is compared.
 
+mod floor;
 mod via;
 
 use std::{
@@ -217,24 +221,32 @@ fn measure(case: &str, budget: Duration) {
     let mut input = UPGRADE.to_vec();
     input.extend(one.repeat(count));
     let mut session = Session::new(64 << 20, validate);
+    let mut floor = floor::Floor::new(64 << 20, validate);
+    let measure_floor = std::env::var("SESSION_DECODER").as_deref() == Ok("floor");
     let (mut messages, mut bytes, mut elapsed) = (0u64, 0u64, Duration::ZERO);
     let mut allocations = 0;
     while elapsed < budget {
         let before = ALLOCATIONS.load(Ordering::Relaxed);
         let start = Instant::now();
-        let (read, payload) = block_on(async {
-            let never = Cancellation::never();
-            let mut requests = RequestReader::new(Memory(&input), Options::default()).unwrap();
-            let (mut request, exchange) = requests.read_request(&never).await.unwrap().unwrap();
-            let mut response = Response::empty(Status::SWITCHING_PROTOCOLS);
-            response.protocol = Some(Protocol::new("websocket").unwrap());
-            let mut writer = ResponseWriter::new(Discard);
-            writer
-                .write_response(&exchange, &mut response, &never)
-                .await
-                .unwrap();
-            session.drain(&mut request.body, keep).await
-        });
+        let (read, payload) = if measure_floor {
+            floor
+                .drain(&input[UPGRADE.len()..], keep, |_| {})
+                .expect("valid input")
+        } else {
+            block_on(async {
+                let never = Cancellation::never();
+                let mut requests = RequestReader::new(Memory(&input), Options::default()).unwrap();
+                let (mut request, exchange) = requests.read_request(&never).await.unwrap().unwrap();
+                let mut response = Response::empty(Status::SWITCHING_PROTOCOLS);
+                response.protocol = Some(Protocol::new("websocket").unwrap());
+                let mut writer = ResponseWriter::new(Discard);
+                writer
+                    .write_response(&exchange, &mut response, &never)
+                    .await
+                    .unwrap();
+                session.drain(&mut request.body, keep).await
+            })
+        };
         elapsed += start.elapsed();
         allocations += ALLOCATIONS.load(Ordering::Relaxed) - before;
         assert_eq!(read, count as u64, "{case} read every message");
@@ -262,5 +274,84 @@ fn main() {
     match std::env::var("SESSION_CASE") {
         Ok(case) => measure(&case, Duration::from_secs_f64(seconds)),
         Err(_) => run_each_in_a_process(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The floor delivers every message of every case, as the input carries
+    // them, and so does this build's session.
+    #[test]
+    fn the_floor_and_the_session_read_every_message() {
+        for kind in KINDS {
+            for size in [16, 1024, 70_000] {
+                let validate = !kind.ends_with("-unchecked");
+                let keep = kind.ends_with("-kept");
+                let one = message(kind, size);
+                let count = 5;
+                let wire = one.repeat(count);
+                let (_, expected) = payload(kind, size);
+                let mut seen = Vec::new();
+                let mut floor = floor::Floor::new(64 << 20, validate);
+                let read = floor
+                    .drain(&wire, keep, |message| seen.push(message.to_vec()))
+                    .unwrap();
+                assert_eq!(read, (count as u64, (count * size) as u64), "{kind}/{size}");
+                assert!(
+                    seen.iter().all(|message| *message == expected),
+                    "{kind}/{size}"
+                );
+                if validate || via::UNCHECKED {
+                    let mut input = UPGRADE.to_vec();
+                    input.extend(&wire);
+                    let mut session = Session::new(64 << 20, validate);
+                    let read = block_on(async {
+                        let never = Cancellation::never();
+                        let mut requests =
+                            RequestReader::new(Memory(&input), Options::default()).unwrap();
+                        let (mut request, exchange) =
+                            requests.read_request(&never).await.unwrap().unwrap();
+                        let mut response = Response::empty(Status::SWITCHING_PROTOCOLS);
+                        response.protocol = Some(Protocol::new("websocket").unwrap());
+                        let mut writer = ResponseWriter::new(Discard);
+                        writer
+                            .write_response(&exchange, &mut response, &never)
+                            .await
+                            .unwrap();
+                        session.drain(&mut request.body, keep).await
+                    });
+                    assert_eq!(read, (count as u64, (count * size) as u64), "{kind}/{size}");
+                }
+            }
+        }
+    }
+
+    // The floor checks what the decoder checks.
+    #[test]
+    fn the_floor_fails_what_the_decoder_fails() {
+        let mut invalid = message("text", 64);
+        // A byte that cannot be UTF-8, masked as the client masks it.
+        let at = invalid.len() - 10;
+        invalid[at] ^= 0xff ^ b'"';
+        let unmasked = [0x82, 0x01, 0x00];
+        let fragmented_invalid = message("fragmented-text", 4096);
+        let mut fragmented_invalid = fragmented_invalid.clone();
+        let at = fragmented_invalid.len() - 1;
+        fragmented_invalid[at] ^= 0x80;
+        for (wire, failure) in [
+            (&invalid[..], floor::Failure::InvalidText),
+            (&unmasked[..], floor::Failure::Protocol),
+            (&fragmented_invalid[..], floor::Failure::InvalidText),
+        ] {
+            let mut floor = floor::Floor::new(64 << 20, true);
+            assert_eq!(floor.drain(wire, false, |_| {}), Err(failure));
+        }
+        let mut floor = floor::Floor::new(10, true);
+        assert_eq!(
+            floor.drain(&message("binary", 64), false, |_| {}),
+            Err(floor::Failure::TooBig)
+        );
     }
 }

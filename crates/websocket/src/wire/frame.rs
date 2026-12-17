@@ -27,9 +27,12 @@ pub(crate) struct Header {
 impl Header {
     // Parse the header at the start of `bytes`, and its size, or `None` until
     // all of it is there.
-    pub fn parse(bytes: &[u8]) -> Result<Option<(Self, usize)>, ProtocolError> {
+    // A length with its top bit set is returned as it is, for `Self::check`
+    // to refuse.
+    #[inline]
+    pub fn parse(bytes: &[u8]) -> Option<(Self, usize)> {
         let [first, second, ..] = *bytes else {
-            return Ok(None);
+            return None;
         };
         let masked = second & 0x80 != 0;
         let extended = match second & 0x7f {
@@ -39,20 +42,14 @@ impl Header {
         };
         let size = 2 + extended + if masked { 4 } else { 0 };
         if bytes.len() < size {
-            return Ok(None);
+            return None;
         }
         let length = match extended {
             2 => u64::from(u16::from_be_bytes([bytes[2], bytes[3]])),
             8 => {
                 let mut length = [0; 8];
                 length.copy_from_slice(&bytes[2..10]);
-                let length = u64::from_be_bytes(length);
-                if length >> 63 != 0 {
-                    return Err(ProtocolError::protocol(
-                        "frame length has its most significant bit set",
-                    ));
-                }
-                length
+                u64::from_be_bytes(length)
             }
             _ => u64::from(second & 0x7f),
         };
@@ -68,6 +65,17 @@ impl Header {
             mask,
             length,
         };
-        Ok(Some((header, size)))
+        Some((header, size))
+    }
+
+    // Refuse a length with its most significant bit set, which RFC 6455
+    // reserves.
+    pub fn check_length(&self) -> Result<(), ProtocolError> {
+        if self.length >> 63 != 0 {
+            return Err(ProtocolError::protocol(
+                "frame length has its most significant bit set",
+            ));
+        }
+        Ok(())
     }
 }
