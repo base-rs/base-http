@@ -1,0 +1,9 @@
+falcon: inactive
+ 11:08:45 up 44 days,  1:32,  7 users,  load average: 0.63, 0.89, 0.95
+run 1 11:15:41
+run 2 11:22:36
+run 3 11:29:32
+run 4 11:36:27
+run 5 11:43:22
+perf done
+falcon: active
