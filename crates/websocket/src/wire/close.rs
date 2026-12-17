@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use super::{MAX_CONTROL_PAYLOAD, ProtocolError};
+use super::{CONTROL_PAYLOAD_SIZE_LIMIT, ProtocolError};
 
 /// A close frame's status code.
 ///
@@ -105,17 +105,17 @@ pub(crate) fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame<'_>>, Prot
 /// [`apply_mask`](super::apply_mask).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ClosePayload {
-    bytes: [u8; MAX_CONTROL_PAYLOAD],
+    bytes: [u8; CONTROL_PAYLOAD_SIZE_LIMIT],
     length: u8,
 }
 
 impl ClosePayload {
-    /// The longest reason a close frame carries, in bytes.
-    pub const MAX_REASON: usize = MAX_CONTROL_PAYLOAD - 2;
+    /// The length limit on the reason a close frame carries, in bytes.
+    pub const REASON_LENGTH_LIMIT: usize = CONTROL_PAYLOAD_SIZE_LIMIT - 2;
 
     /// The payload for `code` and `reason`. A reason longer than
-    /// [`MAX_REASON`](Self::MAX_REASON) bytes is cut at the last character
-    /// that fits.
+    /// [`REASON_LENGTH_LIMIT`](Self::REASON_LENGTH_LIMIT) bytes is cut at the
+    /// last character that fits.
     ///
     /// # Panics
     ///
@@ -123,11 +123,11 @@ impl ClosePayload {
     /// decides.
     pub fn new(code: CloseCode, reason: &str) -> Self {
         assert!(code.is_valid(), "close code {} cannot be sent", code.0);
-        let mut end = reason.len().min(Self::MAX_REASON);
+        let mut end = reason.len().min(Self::REASON_LENGTH_LIMIT);
         while !reason.is_char_boundary(end) {
             end -= 1;
         }
-        let mut bytes = [0; MAX_CONTROL_PAYLOAD];
+        let mut bytes = [0; CONTROL_PAYLOAD_SIZE_LIMIT];
         bytes[..2].copy_from_slice(&code.0.to_be_bytes());
         bytes[2..2 + end].copy_from_slice(&reason.as_bytes()[..end]);
         Self {

@@ -4,8 +4,8 @@
 use std::fmt;
 
 use super::{
-    ControlKind, MAX_CONTROL_PAYLOAD, MessageKind, Role,
-    frame::{BINARY, CLOSE, CONTINUATION, MAX_HEADER, PING, PONG, TEXT},
+    CONTROL_PAYLOAD_SIZE_LIMIT, ControlKind, MessageKind, Role,
+    frame::{BINARY, CLOSE, CONTINUATION, HEADER_SIZE_LIMIT, PING, PONG, TEXT},
 };
 
 /// A frame's header, held inline: at most 14 bytes, so that sending one
@@ -13,14 +13,14 @@ use super::{
 /// the frame's payload.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
-    bytes: [u8; MAX_HEADER],
+    bytes: [u8; HEADER_SIZE_LIMIT],
     length: u8,
 }
 
 impl FrameHeader {
     // Encode a header, with the payload's length in its shortest form.
     fn new(fin: bool, opcode: u8, length: usize, mask: Option<[u8; 4]>) -> Self {
-        let mut bytes = [0; MAX_HEADER];
+        let mut bytes = [0; HEADER_SIZE_LIMIT];
         bytes[0] = (u8::from(fin) << 7) | opcode;
         let masked = if mask.is_some() { 0x80 } else { 0 };
         let mut size = 2;
@@ -129,12 +129,13 @@ impl Encoder {
     ///
     /// # Panics
     ///
-    /// When `length` exceeds [`MAX_CONTROL_PAYLOAD`], is one byte for a close
-    /// frame, or when `mask` is given by a server or missing for a client.
+    /// When `length` exceeds [`CONTROL_PAYLOAD_SIZE_LIMIT`], is one byte for a
+    /// close frame, or when `mask` is given by a server or missing for a
+    /// client.
     pub fn control(&self, kind: ControlKind, length: usize, mask: Option<[u8; 4]>) -> FrameHeader {
         self.check_mask(mask);
         assert!(
-            length <= MAX_CONTROL_PAYLOAD,
+            length <= CONTROL_PAYLOAD_SIZE_LIMIT,
             "a control frame's payload is at most 125 bytes"
         );
         assert!(

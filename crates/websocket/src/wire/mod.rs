@@ -67,8 +67,8 @@ pub enum ControlKind {
     Pong,
 }
 
-/// The default limit on a message the [`Decoder`] assembles: 16 MiB.
-pub const DEFAULT_MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
+/// The default size limit on a message the [`Decoder`] assembles: 16 MiB.
+pub const DEFAULT_MESSAGE_SIZE_LIMIT: usize = 16 * 1024 * 1024;
 
-/// The largest payload of a control frame.
-pub const MAX_CONTROL_PAYLOAD: usize = 125;
+/// The size limit on a control frame's payload, in bytes.
+pub const CONTROL_PAYLOAD_SIZE_LIMIT: usize = 125;

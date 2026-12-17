@@ -4,10 +4,10 @@
 use std::{fmt, mem, str};
 
 use super::{
-    DEFAULT_MESSAGE_LIMIT, MAX_CONTROL_PAYLOAD, MessageKind, ProtocolError, Role,
+    CONTROL_PAYLOAD_SIZE_LIMIT, DEFAULT_MESSAGE_SIZE_LIMIT, MessageKind, ProtocolError, Role,
     close::{CloseCode, CloseFrame, parse_close},
     error::fail,
-    frame::{BINARY, CLOSE, CONTINUATION, Header, MAX_HEADER, PING, PONG, TEXT},
+    frame::{BINARY, CLOSE, CONTINUATION, HEADER_SIZE_LIMIT, Header, PING, PONG, TEXT},
     mask::apply_mask,
     utf8,
 };
@@ -134,7 +134,7 @@ struct Frames {
     state: State,
     failed: Option<ProtocolError>,
     // A header split between chunks.
-    header: [u8; MAX_HEADER],
+    header: [u8; HEADER_SIZE_LIMIT],
     header_length: usize,
     // The frame being read.
     kind: Kind,
@@ -151,7 +151,7 @@ struct Frames {
     character: [u8; 4],
     character_length: usize,
     // A control frame's payload split between chunks.
-    control: [u8; MAX_CONTROL_PAYLOAD],
+    control: [u8; CONTROL_PAYLOAD_SIZE_LIMIT],
     control_length: usize,
 }
 
@@ -165,7 +165,7 @@ impl Frames {
             unmasked: 0,
             state: State::Header,
             failed: None,
-            header: [0; MAX_HEADER],
+            header: [0; HEADER_SIZE_LIMIT],
             header_length: 0,
             kind: Kind::Binary,
             fin: false,
@@ -178,7 +178,7 @@ impl Frames {
             message_length: 0,
             character: [0; 4],
             character_length: 0,
-            control: [0; MAX_CONTROL_PAYLOAD],
+            control: [0; CONTROL_PAYLOAD_SIZE_LIMIT],
             control_length: 0,
         }
     }
@@ -238,7 +238,7 @@ impl Frames {
             }
         } else {
             let had = self.header_length;
-            let taken = rest.len().min(MAX_HEADER - had);
+            let taken = rest.len().min(HEADER_SIZE_LIMIT - had);
             self.header[had..had + taken].copy_from_slice(&rest[..taken]);
             self.header_length += taken;
             match Header::parse(&self.header[..self.header_length])? {
@@ -308,7 +308,7 @@ impl Frames {
             if !header.fin {
                 return Err(ProtocolError::protocol("fragmented control frame"));
             }
-            if header.length > MAX_CONTROL_PAYLOAD as u64 {
+            if header.length > CONTROL_PAYLOAD_SIZE_LIMIT as u64 {
                 return Err(ProtocolError::protocol(
                     "control frame payload over 125 bytes",
                 ));
@@ -548,23 +548,23 @@ pub struct Decoder {
     // Whether the buffer was handed out, to be cleared by the next call.
     delivered: bool,
     // A control frame met while assembling.
-    control: [u8; MAX_CONTROL_PAYLOAD],
+    control: [u8; CONTROL_PAYLOAD_SIZE_LIMIT],
     control_length: usize,
 }
 
 impl Decoder {
     /// A decoder for the frames `role` receives, assembling messages of up to
-    /// [`DEFAULT_MESSAGE_LIMIT`] bytes.
+    /// [`DEFAULT_MESSAGE_SIZE_LIMIT`] bytes.
     pub fn new(role: Role) -> Self {
         Self {
             frames: Frames::new(role),
-            limit: DEFAULT_MESSAGE_LIMIT,
+            limit: DEFAULT_MESSAGE_SIZE_LIMIT,
             bytes: Vec::new(),
             text: String::new(),
             assembling: None,
             assembled_frame_end: false,
             delivered: false,
-            control: [0; MAX_CONTROL_PAYLOAD],
+            control: [0; CONTROL_PAYLOAD_SIZE_LIMIT],
             control_length: 0,
         }
     }
@@ -572,7 +572,7 @@ impl Decoder {
     /// Limit the messages [`next_message`](Self::next_message) assembles to
     /// `limit` bytes. Pieces read with [`next_event`](Self::next_event) are not
     /// limited.
-    pub fn with_message_limit(mut self, limit: usize) -> Self {
+    pub fn with_message_size_limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
     }
@@ -582,8 +582,8 @@ impl Decoder {
         self.frames.role
     }
 
-    /// The limit on assembled messages, in bytes.
-    pub fn message_limit(&self) -> usize {
+    /// The size limit on assembled messages, in bytes.
+    pub fn message_size_limit(&self) -> usize {
         self.limit
     }
 
@@ -781,7 +781,7 @@ impl Decoder {
 }
 
 // Keep a control frame's payload met while assembling, returning its length.
-fn keep(control: &mut [u8; MAX_CONTROL_PAYLOAD], payload: &[u8]) -> usize {
+fn keep(control: &mut [u8; CONTROL_PAYLOAD_SIZE_LIMIT], payload: &[u8]) -> usize {
     control[..payload.len()].copy_from_slice(payload);
     payload.len()
 }
@@ -801,7 +801,7 @@ impl fmt::Debug for Decoder {
         formatter
             .debug_struct("Decoder")
             .field("role", &self.frames.role)
-            .field("message_limit", &self.limit)
+            .field("message_size_limit", &self.limit)
             .field("closed", &self.is_closed())
             .field("failed", &self.frames.failed)
             .finish_non_exhaustive()

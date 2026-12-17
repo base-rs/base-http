@@ -4,8 +4,8 @@
 //! The `wire` codec: every rule of RFC 6455's framing that the decoder enforces,
 //! at every split of its input between chunks, and the encoder's output.
 use base_http_websocket::wire::{
-    CloseCode, ClosePayload, ControlKind, Data, Decoder, Encoder, Event, MAX_CONTROL_PAYLOAD,
-    Message, MessageKind, Payload, ProtocolError, Role, apply_mask, mask_into,
+    CONTROL_PAYLOAD_SIZE_LIMIT, CloseCode, ClosePayload, ControlKind, Data, Decoder, Encoder,
+    Event, Message, MessageKind, Payload, ProtocolError, Role, apply_mask, mask_into,
 };
 
 const KEY: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
@@ -356,10 +356,10 @@ fn pushing_before_reading_the_last_chunk_panics() {
 
 #[test]
 fn messages_over_the_limit_fail_with_1009() {
-    let decoder = || Decoder::new(Role::Client).with_message_limit(10);
+    let decoder = || Decoder::new(Role::Client).with_message_size_limit(10);
     // One frame announcing more than the limit fails at its header.
     let mut one = decoder();
-    assert_eq!(one.message_limit(), 10);
+    assert_eq!(one.message_size_limit(), 10);
     one.push(raw(FIN | BINARY, &[0; 11], None)[..2].to_vec());
     let failure = one.next_message().unwrap_err();
     assert_eq!(failure.code(), CloseCode::MESSAGE_TOO_BIG);
@@ -435,7 +435,7 @@ fn the_decoder_describes_itself() {
     assert_eq!(decoder.role(), Role::Server);
     assert_eq!(
         format!("{decoder:?}"),
-        "Decoder { role: Server, message_limit: 16777216, closed: false, failed: None, .. }"
+        "Decoder { role: Server, message_size_limit: 16777216, closed: false, failed: None, .. }"
     );
 }
 
@@ -492,7 +492,7 @@ fn fragments_continue_their_message() {
     assert_eq!(middle.as_ref()[0], CONTINUATION);
     assert_eq!(last.as_ref()[0], FIN | CONTINUATION);
     let close = encoder.control(ControlKind::Close, 2, None);
-    let pong = encoder.control(ControlKind::Pong, MAX_CONTROL_PAYLOAD, None);
+    let pong = encoder.control(ControlKind::Pong, CONTROL_PAYLOAD_SIZE_LIMIT, None);
     assert_eq!(close.as_ref(), [FIN | CLOSE, 2]);
     assert_eq!(pong.as_ref(), [FIN | PONG, 125]);
 }
@@ -571,7 +571,7 @@ fn close_payloads_cut_long_reasons_at_a_character() {
     let reason = format!("{}€", "a".repeat(122));
     let payload = ClosePayload::new(CloseCode::new(4000), &reason);
     assert_eq!(payload.as_ref().len(), 2 + 122);
-    assert_eq!(ClosePayload::MAX_REASON, 123);
+    assert_eq!(ClosePayload::REASON_LENGTH_LIMIT, 123);
 }
 
 #[test]
@@ -735,7 +735,7 @@ fn a_message_the_close_interrupts_is_never_handed_out() {
 
 #[test]
 fn a_header_read_as_a_piece_is_still_limited_as_a_message() {
-    let mut decoder = Decoder::new(Role::Client).with_message_limit(10);
+    let mut decoder = Decoder::new(Role::Client).with_message_size_limit(10);
     let frame = raw(FIN | BINARY, &[9; 20], None);
     decoder.push(frame[..2].to_vec());
     assert_eq!(decoder.next_event().unwrap(), None);
@@ -769,7 +769,7 @@ fn failures_after_an_assembled_message_are_reported() {
 
 #[test]
 fn pieces_read_after_a_message_are_not_limited() {
-    let mut decoder = Decoder::new(Role::Client).with_message_limit(4);
+    let mut decoder = Decoder::new(Role::Client).with_message_size_limit(4);
     let mut bytes = raw(FIN | TEXT, b"ok", None);
     bytes.extend(raw(FIN | BINARY, &[1; 10], None));
     decoder.push(bytes);
