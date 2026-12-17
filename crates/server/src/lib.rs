@@ -366,7 +366,7 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// failure which completes without suspending would otherwise spin within one
 /// poll, starving connections and cancellation, if it persists rather than
 /// belonging to one peer.
-const ACCEPT_RETRIES: u32 = 16;
+const ACCEPT_RETRY_COUNT_LIMIT: u32 = 16;
 
 /// How a listener responds to a failed accept.
 #[derive(Debug, PartialEq, Eq)]
@@ -452,7 +452,7 @@ async fn accept<S: SocketAccept + Clock>(
         let backoff = match accept_failure(&error) {
             AcceptFailure::Retry => {
                 retries += 1;
-                retries > ACCEPT_RETRIES
+                retries > ACCEPT_RETRY_COUNT_LIMIT
             }
             AcceptFailure::Backoff => true,
             AcceptFailure::Fatal => return Err(error.into()),

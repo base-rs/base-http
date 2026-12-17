@@ -421,7 +421,7 @@ fn result_json(
         "latency_us": {"p50": measured.value_at_quantile(0.5) as f64 / 1000.0,
             "p90": measured.value_at_quantile(0.9) as f64 / 1000.0,
             "p99": measured.value_at_quantile(0.99) as f64 / 1000.0,
-            "mean": measured.mean() / 1000.0, "max": measured.max() as f64 / 1000.0},
+            "mean": measured.mean() / 1000.0, "maximum": measured.max() as f64 / 1000.0},
     })
 }
 // Given the scheduler, the driver polls every connection within its own future; given a scope,

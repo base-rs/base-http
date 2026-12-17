@@ -165,7 +165,7 @@ def summarize(rows):
             if not all(metric in row for row in samples):
                 continue
             values = [row[metric] for row in samples]
-            entry[metric] = dict(median=statistics.median(values), min=min(values), max=max(values))
+            entry[metric] = dict(median=statistics.median(values), minimum=min(values), maximum=max(values))
         entry["p50_us_median"] = statistics.median(row["latency_us"]["p50"] for row in samples)
         entry["p99_us_median"] = statistics.median(row["latency_us"]["p99"] for row in samples)
         entry["accepted_connections"] = [row["server"]["connections"] for row in samples]

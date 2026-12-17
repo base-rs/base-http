@@ -48,7 +48,7 @@ pub(crate) struct Queue<'scope> {
     state: Mutex<State<'scope>>,
     pub changed: Event,
     pub handles: AtomicUsize,
-    limit: usize,
+    request_count_limit: usize,
 }
 impl<'scope> Queue<'scope> {
     pub(crate) fn push_work(&self, work: Work<'scope, ()>) -> Result<(), Error> {
@@ -111,7 +111,7 @@ impl<'scope> Pending<'scope> {
             if state.closed {
                 return Err(Error::Closed);
             }
-            if state.pending >= queue.limit {
+            if state.pending >= queue.request_count_limit {
                 return Err(Error::Busy);
             }
             state.pending += 1;
@@ -368,7 +368,7 @@ where
         }),
         changed: Event::new(),
         handles: AtomicUsize::new(1),
-        limit: options.request_count_limit,
+        request_count_limit: options.request_count_limit,
     });
     let weak_queue = Arc::downgrade(&queue);
     let factory = Box::new(move |build, cancelled: Cancellation, lifetime: Lifetime| {
@@ -647,7 +647,7 @@ mod tests {
             }),
             changed: Event::new(),
             handles: AtomicUsize::new(1),
-            limit: 2,
+            request_count_limit: 2,
         });
         let wakes = Arc::new(Wakes::default());
         let waker = Waker::from(wakes.clone());

@@ -12,7 +12,8 @@
 //!   read: pieces of messages as [`Event`]s, borrowed from the chunk, or whole
 //!   [`Message`]s, assembled when they span frames or chunks. It unmasks payload
 //!   in place, checks text as UTF-8 as it arrives, and enforces RFC 6455's rules
-//!   and a message limit, failing with the close code each violation calls for.
+//!   and a message size limit, failing with the close code each violation calls
+//!   for.
 //! - An [`Encoder`] writes frame headers, as [`FrameHeader`] values that are
 //!   body data without allocating. [`apply_mask`] masks a client's payload in
 //!   place, and [`mask_into`] copies a borrowed one once while masking it.

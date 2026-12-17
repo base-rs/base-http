@@ -672,9 +672,9 @@ impl Decoder {
     ///
     /// A message that arrived as one frame within one chunk is borrowed from
     /// the chunk. Any other is assembled in a buffer the decoder reuses, which
-    /// keeps its capacity between messages, up to the message limit. A message
-    /// over the limit fails with 1009 as soon as a frame header announces a
-    /// length that would exceed it. Called after pieces of a message were read
+    /// keeps its capacity between messages, up to the message size limit. A
+    /// message over the limit fails with 1009 as soon as a frame header
+    /// announces a length that would exceed it. Called after pieces of a message were read
     /// with [`next_event`](Self::next_event), it returns the rest of it.
     pub fn next_message(&mut self) -> Result<Option<Message<'_>>, ProtocolError> {
         self.frames.limit = self.limit as u64;
