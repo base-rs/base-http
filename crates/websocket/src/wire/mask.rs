@@ -43,6 +43,38 @@ pub fn apply_mask(data: &mut [u8], key: [u8; 4], offset: usize) {
 // rather than one to unmask and one to check them.
 #[inline]
 pub(crate) fn unmask_ascii(data: &mut [u8], key: [u8; 4], offset: usize) -> bool {
+    if data.len() < 32 {
+        // No whole block: words, then bytes, where the caller is.
+        let shift = offset % 4;
+        let key = [
+            key[shift],
+            key[(shift + 1) % 4],
+            key[(shift + 2) % 4],
+            key[(shift + 3) % 4],
+        ];
+        let word = u32::from_ne_bytes(key);
+        let mut any = 0;
+        let (words, rest) = data.as_chunks_mut::<4>();
+        for bytes in words {
+            let unmasked = u32::from_ne_bytes(*bytes) ^ word;
+            *bytes = unmasked.to_ne_bytes();
+            any |= unmasked;
+        }
+        let mut any = any.to_ne_bytes().iter().fold(0, |any, byte| any | byte);
+        for (byte, key) in rest.iter_mut().zip(key) {
+            *byte ^= key;
+            any |= *byte;
+        }
+        return any & 0x80 == 0;
+    }
+    unmask_ascii_blocks(data, key, offset)
+}
+
+// Kept out of line: inlined into a large caller, its accumulator is kept on
+// the stack, and each block waits for it, which costs 1 KiB of text more than
+// twice the cycles.
+#[inline(never)]
+fn unmask_ascii_blocks(data: &mut [u8], key: [u8; 4], offset: usize) -> bool {
     let shift = offset % 4;
     let key = [
         key[shift],
