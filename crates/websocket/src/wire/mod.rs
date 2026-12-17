@@ -37,9 +37,9 @@ pub use encoder::{Encoder, FrameHeader};
 pub use error::ProtocolError;
 pub use mask::{apply_mask, mask_into};
 
-/// The decoder's input, lent for adding data, and the bytes of a message kept
-/// beyond the next read, from base-buffer.
-pub use base_buffer::{SharedBytes, StreamBuffer, StreamBufferAppender};
+/// The decoder's input, and the bytes of a message kept beyond the next read,
+/// from base-buffer.
+pub use base_buffer::{SharedBytes, StreamBuffer};
 
 /// Which end of a connection this is. It decides masking: a client masks every
 /// frame it sends and a server none, and each rejects frames masked the other

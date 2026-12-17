@@ -18,6 +18,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "hostile"
+path = "fuzz_targets/hostile.rs"
+test = false
+doc = false
+bench = false
+
 # Fuzzing needs a nightly toolchain, so this stays outside the main workspace.
 [workspace]
 members = ["."]

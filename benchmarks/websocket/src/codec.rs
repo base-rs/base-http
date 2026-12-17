@@ -182,7 +182,7 @@ fn compare(size: usize, budget: Duration) {
             let mut messages = 0;
             let mut rest = input;
             while !rest.is_empty() {
-                let mut buffer = decoder.input();
+                let buffer = decoder.input();
                 let spare = buffer.spare_up_to(rest.len());
                 let n = spare.len();
                 spare.copy_from_slice(&rest[..n]);

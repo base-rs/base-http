@@ -3,7 +3,7 @@
 
 use std::{fmt, mem, str};
 
-use base_buffer::{SharedBytes, StreamBuffer, StreamBufferAppender};
+use base_buffer::{SharedBytes, StreamBuffer};
 
 use super::{
     ControlKind, DEFAULT_MESSAGE_LIMIT, MAX_CONTROL_PAYLOAD, MessageKind, ProtocolError, Role,
@@ -109,19 +109,32 @@ enum State {
     Closed,
 }
 
+// Checked text kept at least this long, and at least half the input's
+// storage, is shared where it arrived when taken; shorter text is copied, so
+// that it does not keep the storage alive. As `StreamBuffer::take_front`.
+const SHARED_TEXT: usize = 512;
+
 // What a decode found, which the next call to decode releases.
 #[derive(Clone, Copy)]
 enum Ready {
     Nothing,
-    // A message in one frame, whole in the input with nothing before it but
-    // its header: its `length` bytes at `start`.
+    // Checked text, frozen out of the input: a piece, or a whole message,
+    // in `found`.
+    Text {
+        frame_end: bool,
+        message_end: bool,
+        message: bool,
+    },
+    // A message in one frame, binary or unchecked text, whole in the input
+    // with nothing before it but its header: its `length` bytes at `start`.
     Frame {
         kind: MessageKind,
         start: usize,
         length: usize,
         message: bool,
     },
-    // The first `length` bytes of the input: a piece, or a whole message.
+    // The first `length` bytes of the input, binary or unchecked text: a
+    // piece, or a whole message.
     Data {
         kind: MessageKind,
         length: usize,
@@ -138,6 +151,14 @@ enum Ready {
         start: usize,
         length: usize,
     },
+}
+
+// Checked text found: frozen out of the input, and whether it was copied
+// there, so that keeping it keeps none of the input's storage alive; or the
+// first bytes of the decoder's own copy.
+enum Found {
+    Frozen(SharedBytes, bool),
+    Copy(usize),
 }
 
 /// Decodes the frames one end of a connection receives.
@@ -188,10 +209,24 @@ pub struct Decoder {
     message_length: u64,
     // The message's bytes held at the front of the input, unmasked: how
     // many, how many of them are checked as text, ending on a character
-    // boundary, and how many belong to frames before the one being read.
+    // boundary, and how many, with the checked text, belong to frames before
+    // the one being read. Checked text leaves the input for `text` as soon
+    // as it is checked, so for checked text only an incomplete character is
+    // held, and none of it is checked.
     held: usize,
     checked: usize,
     frame_start: usize,
+    // The checked text of the message in progress, out of the input: frozen
+    // where it arrived, pieces joined as they lie one after another, or,
+    // when `copying`, in `copy`, after any text found there. A message
+    // that needs more input moves to the copy, so that the input's storage
+    // is free to be reused, and so does one whose pieces do not lie
+    // together.
+    text: SharedBytes,
+    copy: Vec<u8>,
+    copying: bool,
+    // Checked text found.
+    found: Found,
     // Bytes consumed after the held bytes, which the rest of the message is
     // moved back over as it arrives.
     gap: usize,
@@ -203,6 +238,10 @@ pub struct Decoder {
     // Masked text frames left to unmask and check in two passes, after the
     // fused pass last found text that is not all ASCII.
     plain: u8,
+    // Whether the last body the session layer read into the input gave its
+    // data rather than reading it into the input's storage, so that the next
+    // read copies only what it adds.
+    pub(crate) gives: bool,
 }
 
 impl Decoder {
@@ -227,11 +266,16 @@ impl Decoder {
             held: 0,
             checked: 0,
             frame_start: 0,
+            text: SharedBytes::default(),
+            copy: Vec::new(),
+            copying: false,
+            found: Found::Frozen(SharedBytes::default(), false),
             gap: 0,
             ready: Ready::Nothing,
             assembling: true,
             starved: true,
             plain: 0,
+            gives: false,
         }
     }
 
@@ -289,21 +333,25 @@ impl Decoder {
         self.validate
     }
 
-    /// The input, the one way the decoder is fed, lent for adding data only:
-    /// read what was received into it with
-    /// [`spare_up_to`](StreamBufferAppender::spare_up_to) and
-    /// [`filled`](StreamBufferAppender::filled), `read_from` with any reader,
-    /// or a loan; copy borrowed bytes into it with
-    /// [`extend`](StreamBufferAppender::extend); or give it an owned vector
-    /// with [`adopt`](StreamBufferAppender::adopt), which takes the vector as
-    /// the input without a copy when nothing is unread. Its spare room is the
-    /// read size, or, while a message in one frame larger than that arrives
-    /// for [`decode_message`](Self::decode_message), room for more of the
-    /// frame, at most 256 KiB at a time. The appender cannot change or
-    /// consume what the input holds, which the decoder has parsed, unmasked
-    /// and checked.
-    pub fn input(&mut self) -> StreamBufferAppender<'_> {
-        self.buffer().appender()
+    /// The input, the one way the decoder is fed: read what was received into
+    /// it with [`spare_up_to`](StreamBuffer::spare_up_to) and
+    /// [`filled`](StreamBuffer::filled), `read_from` with any reader, or a
+    /// loan; copy borrowed bytes into it with
+    /// [`extend`](StreamBuffer::extend); or give it an owned vector with
+    /// [`adopt`](StreamBuffer::adopt), which takes the vector as the input
+    /// without a copy when nothing is unread. Its spare room is the read
+    /// size, or, while a message in one frame larger than that arrives for
+    /// [`decode_message`](Self::decode_message), room for more of the frame,
+    /// at most 256 KiB at a time.
+    ///
+    /// Only add to it. The decoder takes checked text out of the input as
+    /// soon as it checks it, so changing or consuming what the input holds,
+    /// as [`data_mut`](StreamBuffer::data_mut), [`advance`](StreamBuffer::advance)
+    /// or [`clear`](StreamBuffer::clear) would, never changes text it offers
+    /// as `&str`: it changes what the decoder reads next, or, when the decoder
+    /// finds input it counted missing, fails it with a protocol error.
+    pub fn input(&mut self) -> &mut StreamBuffer {
+        self.buffer()
     }
 
     // Whether the input keeps little beyond the message bytes it holds: the
@@ -320,17 +368,16 @@ impl Decoder {
     }
 
     // The input itself, as it is, for the session layer to take back the
-    // storage it lent; only ever added to.
+    // storage it lent.
     pub(crate) fn storage(&mut self) -> &mut StreamBuffer {
         &mut self.input
     }
 
-    // The input itself, with room reserved for a large frame in progress,
-    // for the session layer's reads; only ever added to.
+    // The input itself, with room reserved for a large frame in progress.
     pub(crate) fn buffer(&mut self) -> &mut StreamBuffer {
         self.starved = false;
         let room = if self.assembling && self.state == State::Payload {
-            let arrived = self.input.len() - self.held - self.gap;
+            let arrived = self.input.len().saturating_sub(self.held + self.gap);
             usize::try_from(self.remaining)
                 .unwrap_or(usize::MAX)
                 .saturating_sub(arrived)
@@ -371,8 +418,20 @@ impl Decoder {
     /// piece; `None` when it found nothing.
     #[inline]
     pub fn event(&self) -> Option<Event<'_>> {
+        if self.consumed_outside() {
+            return None;
+        }
         Some(match self.ready {
             Ready::Nothing => return None,
+            Ready::Text {
+                frame_end,
+                message_end,
+                ..
+            } => Event::Data(Data {
+                payload: Payload::Text(checked(self.found_text())),
+                frame_end,
+                message_end,
+            }),
             Ready::Frame {
                 kind,
                 start,
@@ -430,7 +489,13 @@ impl Decoder {
     /// or when [`decode_event`](Self::decode_event) found a piece.
     #[inline]
     pub fn message(&self) -> Option<Message<'_>> {
+        if self.consumed_outside() {
+            return None;
+        }
         let (kind, start, length) = match self.ready {
+            Ready::Text { message: true, .. } => {
+                return Some(Message::Text(checked(self.found_text())));
+            }
             Ready::Frame {
                 kind,
                 start,
@@ -454,9 +519,9 @@ impl Decoder {
             _ => return None,
         };
         Some(match self.payload(kind, start, length) {
-            Payload::Text(text) => Message::Text(text),
             Payload::Binary(bytes) => Message::Binary(bytes),
             Payload::UncheckedText(bytes) => Message::UncheckedText(bytes),
+            Payload::Text(_) => unreachable!("checked text is found frozen"),
         })
     }
 
@@ -470,8 +535,35 @@ impl Decoder {
     /// `None`.
     #[inline]
     pub fn take_payload(&mut self) -> Option<SharedBytes> {
+        if self.consumed_outside() {
+            return None;
+        }
         match mem::replace(&mut self.ready, Ready::Nothing) {
             Ready::Nothing => None,
+            Ready::Text { .. } => Some(
+                match mem::replace(
+                    &mut self.found,
+                    Found::Frozen(SharedBytes::default(), false),
+                ) {
+                    Found::Frozen(text, alone)
+                        if alone
+                            || (text.len() >= SHARED_TEXT
+                                && text.len().saturating_mul(2) >= self.input.capacity()) =>
+                    {
+                        text
+                    }
+                    Found::Frozen(text, _) => SharedBytes::copy_from_slice(&text),
+                    // All of the copy, when large, is taken as it is.
+                    Found::Copy(length) if length >= SHARED_TEXT && length == self.copy.len() => {
+                        SharedBytes::from(mem::take(&mut self.copy))
+                    }
+                    Found::Copy(length) => {
+                        let text = SharedBytes::copy_from_slice(&self.copy[..length]);
+                        self.copy.drain(..length);
+                        text
+                    }
+                },
+            ),
             Ready::Frame { start, length, .. } => {
                 self.input.advance(start);
                 Some(self.input.take_front(length))
@@ -521,18 +613,42 @@ impl Decoder {
         })
     }
 
-    // The input's `length` bytes at `start` as a payload of `kind`.
+    // The input's `length` bytes at `start` as a payload of `kind`, binary or
+    // unchecked text: checked text is found frozen, never in the input.
     #[inline]
     fn payload(&self, kind: MessageKind, start: usize, length: usize) -> Payload<'_> {
         let bytes = &self.input.data()[start..start + length];
         match kind {
             MessageKind::Binary => Payload::Binary(bytes),
-            MessageKind::Text if self.validate => Payload::Text(checked(bytes)),
-            MessageKind::Text => Payload::UncheckedText(bytes),
+            MessageKind::Text => {
+                debug_assert!(!self.validate, "checked text in the input");
+                Payload::UncheckedText(bytes)
+            }
         }
     }
 
+    // Whether input the decoder counted is missing, consumed by whoever was
+    // given the input: what was found, the held bytes and the gap after
+    // them. The next decode fails, and what was found is not offered.
+    #[inline]
+    fn consumed_outside(&self) -> bool {
+        let found = match self.ready {
+            Ready::Frame { start, length, .. } => start + length,
+            Ready::Control { offset, size, .. } => offset + size,
+            _ => 0,
+        };
+        self.input.len() < (self.held + self.gap).max(found)
+    }
+
     fn decode(&mut self, assembling: bool) -> Result<bool, ProtocolError> {
+        if self.consumed_outside() {
+            self.ready = Ready::Nothing;
+            self.release_text();
+            return Err(fail(
+                &mut self.failed,
+                ProtocolError::protocol("input consumed outside the decoder"),
+            ));
+        }
         if let Some(found) = self.quickly(assembling) {
             return found;
         }
@@ -548,7 +664,56 @@ impl Decoder {
                 .map_err(|error| fail(&mut self.failed, error))?,
         };
         self.starved = !found;
+        if !found && !self.text.is_empty() {
+            self.spill();
+        }
         Ok(found)
+    }
+
+    // The checked text found.
+    #[inline]
+    fn found_text(&self) -> &[u8] {
+        match &self.found {
+            Found::Frozen(text, _) => text,
+            Found::Copy(length) => &self.copy[..*length],
+        }
+    }
+
+    // Release the checked text found.
+    #[inline]
+    fn release_text(&mut self) {
+        match mem::replace(
+            &mut self.found,
+            Found::Frozen(SharedBytes::default(), false),
+        ) {
+            Found::Frozen(..) => {}
+            Found::Copy(length) => {
+                self.copy.drain(..length);
+            }
+        }
+    }
+
+    // The checked text of the message in progress.
+    fn text_bytes(&self) -> &[u8] {
+        if self.copying {
+            let found = match self.found {
+                Found::Copy(length) => length,
+                Found::Frozen(..) => 0,
+            };
+            &self.copy[found..]
+        } else {
+            &self.text
+        }
+    }
+
+    // Move the frozen text of a message that needs more input to the copy,
+    // so that the input's storage is free to be reused as more arrives.
+    #[cold]
+    fn spill(&mut self) {
+        debug_assert!(!self.copying && self.copy.is_empty(), "nothing copied");
+        self.copy.extend_from_slice(&self.text);
+        self.text = SharedBytes::default();
+        self.copying = true;
     }
 
     // Decode the common case without the general path's bookkeeping: with
@@ -564,6 +729,10 @@ impl Decoder {
             Ready::Frame { start, length, .. } => {
                 self.ready = Ready::Nothing;
                 self.input.advance(start + length);
+            }
+            Ready::Text { .. } => {
+                self.ready = Ready::Nothing;
+                self.release_text();
             }
             Ready::Nothing => {}
             _ => return None,
@@ -607,12 +776,7 @@ impl Decoder {
         if checking && !ascii && str::from_utf8(payload).is_err() {
             return Some(Err(fail(&mut self.failed, ProtocolError::invalid_text())));
         }
-        self.ready = Ready::Frame {
-            kind,
-            start: size,
-            length,
-            message: assembling,
-        };
+        self.found_frame(kind, size, length, assembling);
         self.starved = false;
         Some(Ok(true))
     }
@@ -621,7 +785,7 @@ impl Decoder {
     fn release(&mut self) {
         match mem::replace(&mut self.ready, Ready::Nothing) {
             Ready::Nothing => {}
-            Ready::Frame { .. } => unreachable!("released by `quickly`"),
+            Ready::Frame { .. } | Ready::Text { .. } => unreachable!("released by `quickly`"),
             Ready::Data { length, .. } => {
                 self.input.advance(length);
                 self.consumed_front(length);
@@ -691,7 +855,7 @@ impl Decoder {
                 }
                 self.start(header, assembling)?;
                 self.consume(offset, size);
-                self.frame_start = self.held;
+                self.frame_start = self.text_bytes().len() + self.held;
                 self.state = State::Payload;
             }
             if assembling && self.message_length > self.limit as u64 {
@@ -714,16 +878,24 @@ impl Decoder {
                     continue;
                 }
                 self.end_message();
-                self.ready = Ready::Data {
-                    kind: self.kind,
-                    length: self.held,
-                    frame_end: true,
-                    message_end: true,
-                    message: true,
-                };
+                if text {
+                    self.find_text(true, true, true);
+                } else {
+                    self.ready = Ready::Data {
+                        kind: self.kind,
+                        length: self.held,
+                        frame_end: true,
+                        message_end: true,
+                        message: true,
+                    };
+                }
                 return Ok(true);
             }
-            let ready = if text { self.checked } else { self.held };
+            let ready = if text {
+                self.text_bytes().len()
+            } else {
+                self.held
+            };
             if self.earlier(text) {
                 return Ok(true);
             }
@@ -736,15 +908,35 @@ impl Decoder {
             if message_end {
                 self.end_message();
             }
-            self.ready = Ready::Data {
-                kind: self.kind,
-                length: ready,
-                frame_end,
-                message_end,
-                message: false,
-            };
+            if text {
+                self.find_text(frame_end, message_end, false);
+            } else {
+                self.ready = Ready::Data {
+                    kind: self.kind,
+                    length: ready,
+                    frame_end,
+                    message_end,
+                    message: false,
+                };
+            }
             return Ok(true);
         }
+    }
+
+    // Find all the checked text taken so far.
+    fn find_text(&mut self, frame_end: bool, message_end: bool, message: bool) {
+        self.found = if self.copying {
+            self.copying = false;
+            Found::Copy(self.copy.len())
+        } else {
+            Found::Frozen(mem::take(&mut self.text), false)
+        };
+        self.frame_start = 0;
+        self.ready = Ready::Text {
+            frame_end,
+            message_end,
+            message,
+        };
     }
 
     // Find a message in one frame that is whole in the input, with nothing
@@ -781,13 +973,31 @@ impl Decoder {
         if checking && !ascii && str::from_utf8(payload).is_err() {
             return Err(ProtocolError::invalid_text());
         }
-        self.ready = Ready::Frame {
-            kind,
-            start: size,
-            length,
-            message: assembling,
-        };
+        self.found_frame(kind, size, length, assembling);
         Ok(true)
+    }
+
+    // Find a message in one frame, whole in the input after its header of
+    // `size` bytes: checked text frozen out of the input, the rest where it
+    // is.
+    #[inline]
+    fn found_frame(&mut self, kind: MessageKind, size: usize, length: usize, message: bool) {
+        if kind == MessageKind::Text && self.validate {
+            self.input.advance(size);
+            self.found = Found::Frozen(self.input.share_front(length), false);
+            self.ready = Ready::Text {
+                frame_end: true,
+                message_end: true,
+                message,
+            };
+        } else {
+            self.ready = Ready::Frame {
+                kind,
+                start: size,
+                length,
+                message,
+            };
+        }
     }
 
     // Whether the message in progress is text being checked.
@@ -801,16 +1011,16 @@ impl Decoder {
     // finished in a later one joins.
     fn earlier(&mut self, text: bool) -> bool {
         let mut length = if self.state == State::Header {
-            self.held
+            self.text_bytes().len() + self.held
         } else {
             self.frame_start
         };
         if text {
-            if length >= self.checked {
-                length = self.checked;
+            let checked = self.text_bytes();
+            if length >= checked.len() {
+                length = checked.len();
             } else {
-                let data = self.input.data();
-                while length != 0 && data[length] & 0xc0 == 0x80 {
+                while length != 0 && checked[length] & 0xc0 == 0x80 {
                     length -= 1;
                 }
             }
@@ -818,13 +1028,29 @@ impl Decoder {
         if length == 0 {
             return false;
         }
-        self.ready = Ready::Data {
-            kind: self.kind,
-            length,
-            frame_end: true,
-            message_end: false,
-            message: false,
-        };
+        if text {
+            // The text is out of the input, the copy holding nothing found:
+            // its front is found where it is.
+            self.found = if self.copying {
+                Found::Copy(length)
+            } else {
+                Found::Frozen(self.text.split_to(length), false)
+            };
+            self.frame_start = self.frame_start.saturating_sub(length);
+            self.ready = Ready::Text {
+                frame_end: true,
+                message_end: false,
+                message: false,
+            };
+        } else {
+            self.ready = Ready::Data {
+                kind: self.kind,
+                length,
+                frame_end: true,
+                message_end: false,
+                message: false,
+            };
+        }
         true
     }
 
@@ -864,10 +1090,34 @@ impl Decoder {
                 };
                 self.checked += text.len();
             }
+            if self.checked != 0 {
+                self.freeze();
+            }
         } else {
             self.checked = self.held;
         }
         Ok(())
+    }
+
+    // Take the checked text, at the front of the input, out of it, where
+    // nothing done with the input can change it: shared where it lies, and
+    // joined to the text before it when it follows it in the same storage,
+    // or copied once the text is a copy.
+    #[inline]
+    fn freeze(&mut self) {
+        let length = self.checked;
+        if self.copying {
+            self.copy.extend_from_slice(&self.input.data()[..length]);
+            self.input.advance(length);
+        } else {
+            let piece = self.input.share_front(length);
+            if let Err(piece) = self.text.try_join(piece) {
+                self.spill();
+                self.copy.extend_from_slice(&piece);
+            }
+        }
+        self.held -= length;
+        self.checked = 0;
     }
 
     // Find a control frame once all of it has arrived, unmasking its payload.
@@ -1020,26 +1270,30 @@ fn plain_after(plain: u8, fused: bool, ascii: bool) -> u8 {
 #[allow(unsafe_code)]
 fn checked(bytes: &[u8]) -> &str {
     debug_assert!(str::from_utf8(bytes).is_ok(), "text checked as it arrived");
-    // SAFETY: the precondition is the decoder's own check. It calls this only
-    // for text it checked: `Ready::Frame` text is a whole frame found valid by
-    // `str::from_utf8` or found all ASCII as it was unmasked, and `Ready::Data`
-    // text is at most `checked` bytes of the held bytes, the prefix that
-    // `utf8::split` or the ASCII pass accepted, ending on a character
-    // boundary, or a prefix of it cut at a character boundary by `earlier`.
-    // Nothing changes checked bytes afterwards. Outside the decoder, the
-    // input is lent only as a `StreamBufferAppender`, which can add after the
-    // data but can neither change nor consume it, and the session layer's
-    // reads, the one other way in, only add too. Inside it, unmasking and
-    // moving fragments back touch only bytes after the held ones, and
-    // releasing a gap moves the held bytes whole, keeping their content and
-    // their offsets from the front, which `held` and `checked` count.
+    // SAFETY: the precondition is the decoder's own check, on bytes only the
+    // decoder holds, which nothing can change. It calls this only for
+    // `found`, which is text the decoder took out of its input, as
+    // `SharedBytes`, or copied into its own vector `copy`, in the same call
+    // that checked it: a whole frame found valid by `str::from_utf8` or all
+    // ASCII as it was unmasked, frozen by `found_frame`, or prefixes
+    // `utf8::split` or the ASCII pass accepted, each ending on a character
+    // boundary, frozen by `freeze` and joined in order or copied, or the front
+    // of those cut at a character boundary by `earlier`. Frozen bytes are
+    // shared ones, which the input's `StreamBuffer` never writes again while
+    // anything holds them, whatever is done with the input, through
+    // `input()` or by a body reading into it; joined pieces only extend a
+    // range over bytes both left frozen; and `copy` is the decoder's own,
+    // never handed out mutably, and holds only checked text, which `spill`
+    // and `freeze` add whole and `release_text` and `take_payload` remove
+    // from its front.
     unsafe { str::from_utf8_unchecked(bytes) }
 }
 
 // A close frame's code and reason, which `parse_close` accepted when the frame
-// was found.
+// was found, and parses again, checking its reason as UTF-8 again: none if
+// the payload was changed in the input since.
 fn close_frame(payload: &[u8]) -> Option<CloseFrame<'_>> {
-    parse_close(payload).expect("checked when the frame was found")
+    parse_close(payload).unwrap_or(None)
 }
 
 fn too_big() -> ProtocolError {

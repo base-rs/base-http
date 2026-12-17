@@ -24,10 +24,15 @@ use std::{
     str,
 };
 
+use base_http::body::{BodyBuffer, Read as BodyRead, ReadableBody, SharedBytes, StreamBuffer};
+use base_scheduler::Cancellation;
 use tungstenite::protocol::{Role as TheirRole, WebSocket, WebSocketConfig};
 
-use crate::wire::{
-    CloseFrame, DEFAULT_MESSAGE_LIMIT, Decoder, Event, Message, MessageKind, Payload, Role,
+use crate::{
+    session,
+    wire::{
+        CloseFrame, DEFAULT_MESSAGE_LIMIT, Decoder, Event, Message, MessageKind, Payload, Role,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,8 +82,10 @@ pub(crate) enum Reading {
 /// what it finds is kept with `take_payload`, whether input is read into
 /// `input`'s spare room rather than added to it, whether input added is an
 /// owned vector, which the input adopts when it holds nothing unread, or
-/// borrowed bytes, which it copies, and whether the next chunk is added as
-/// soon as something is found, before what was found is read.
+/// borrowed bytes, which it copies, whether the next chunk is added as soon
+/// as something is found, before what was found is read, and whether input
+/// comes through the session layer, from a body that gives each chunk or
+/// reads it, as the chunk's length is odd or even.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Use {
     pub validate: bool,
@@ -86,6 +93,7 @@ pub(crate) struct Use {
     pub read: bool,
     pub owned: bool,
     pub early: bool,
+    pub session: bool,
 }
 
 impl Use {
@@ -96,17 +104,121 @@ impl Use {
         read: false,
         owned: false,
         early: false,
+        session: false,
     };
 }
 
+// A body holding one chunk, which it gives, as a channel does, or reads into
+// the buffer's own storage, as a connection does, doing `harm` to the buffer
+// afterwards, and waiting once first when `waits`.
+struct Fed {
+    bytes: Vec<u8>,
+    gives: bool,
+    harm: Harm,
+    waits: bool,
+}
+
+// What a hostile body does to the buffer it is handed, after adding its data.
+#[derive(Clone, Copy, Debug)]
+enum Harm {
+    None,
+    Change(usize),
+    Advance(usize),
+    Clear,
+    Swap,
+}
+
+impl Fed {
+    fn fill(&mut self, buffer: &mut BodyBuffer) -> BodyRead {
+        let bytes = std::mem::take(&mut self.bytes);
+        let size = bytes.len();
+        if self.gives {
+            buffer.give(bytes);
+        } else {
+            buffer.extend(&bytes);
+        }
+        match self.harm {
+            Harm::None => {}
+            Harm::Change(index) => {
+                let data = buffer.data_mut();
+                if !data.is_empty() {
+                    let index = index % data.len();
+                    data[index] ^= 0xc0;
+                }
+            }
+            Harm::Advance(n) => buffer.advance(n.min(buffer.len())),
+            Harm::Clear => buffer.clear(),
+            Harm::Swap => {
+                let mut other = StreamBuffer::from(vec![0xc3; 3]);
+                std::mem::swap(buffer.own_mut(), &mut other);
+            }
+        }
+        BodyRead { size, end: None }
+    }
+}
+
+impl ReadableBody for Fed {
+    type Error = io::Error;
+
+    fn close(&mut self, _: Option<io::Error>) {}
+
+    async fn read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<BodyRead, io::Error> {
+        if std::mem::take(&mut self.waits) {
+            let mut waited = false;
+            std::future::poll_fn(|_| {
+                if std::mem::replace(&mut waited, true) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        Ok(self.fill(buffer))
+    }
+
+    fn try_read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        _: usize,
+    ) -> Result<Option<BodyRead>, io::Error> {
+        Ok(Some(self.fill(buffer)))
+    }
+}
+
+// Text the decoder offered, which must be UTF-8 as every `&str` must:
+// checked again here rather than trusted, since the decoder makes it without
+// a check of its own.
+fn utf8(text: &str) -> &str {
+    assert!(
+        str::from_utf8(text.as_bytes()).is_ok(),
+        "text that is not UTF-8"
+    );
+    text
+}
+
 // Give `decoder` a chunk as `uses` says: read into its input's spare room,
-// adopted as an owned vector, or copied.
+// adopted as an owned vector, copied, or read from a body by the session
+// layer.
 fn give(decoder: &mut Decoder, chunk: &[u8], uses: Use) {
-    if uses.read {
+    if uses.session {
+        let mut body = Fed {
+            bytes: chunk.to_vec(),
+            gives: chunk.len() % 2 == 1,
+            harm: Harm::None,
+            waits: false,
+        };
+        session::try_read(decoder, &mut body).expect("read");
+    } else if uses.read {
         // Into the input's spare room, as much as it offers at a time.
         let mut rest = chunk;
         while !rest.is_empty() && !decoder.is_closed() {
-            let mut input = decoder.input();
+            let input = decoder.input();
             let spare = input.spare_up_to(rest.len());
             let n = spare.len();
             spare.copy_from_slice(&rest[..n]);
@@ -287,7 +399,10 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                                 // Every piece of a message is of the same
                                 // variant, text only when it is checked.
                                 let piece = match data.payload {
-                                    Payload::Text(_) => 0,
+                                    Payload::Text(text) => {
+                                        utf8(text);
+                                        0
+                                    }
                                     Payload::UncheckedText(_) => 1,
                                     Payload::Binary(_) => 2,
                                 };
@@ -347,7 +462,7 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                         // The bytes this read found, which pieces read before
                         // it do not include.
                         let found = match message {
-                            Message::Text(text) => Some(text.as_bytes().to_vec()),
+                            Message::Text(text) => Some(utf8(text).as_bytes().to_vec()),
                             Message::Binary(bytes)
                             | Message::UncheckedText(bytes)
                             | Message::Ping(bytes)
@@ -591,6 +706,7 @@ pub(crate) fn fuzz(input: &[u8]) {
         read: choice & 0x80 != 0,
         owned: choice & 0x08 != 0,
         early: seed & 0x40 != 0,
+        session: seed & 0x20 != 0,
     };
     let limit = if choice & 0x10 != 0 {
         usize::from(*limit)
@@ -611,6 +727,86 @@ pub(crate) fn fuzz(input: &[u8]) {
         }
     }
     compare(bytes, &chunks, role, reading, limit, uses);
+}
+
+/// Feed a decoder through the session layer from bodies that misbehave as the
+/// fuzzer chooses, checking that whatever they do, the decoder fails with a
+/// protocol error at most, never panics, and offers only UTF-8 as text. The
+/// first byte chooses the role, the reading, and whether what is found is
+/// kept; then each read is a byte choosing what its body does, a byte giving
+/// its length, at most what is left, and that many bytes: it reads or gives
+/// them, and then changes a byte of the buffer it is handed, consumes some of
+/// it, clears it or swaps its storage for other bytes, or waits, and is
+/// leaked, never returning the storage it was lent.
+pub(crate) fn hostile(input: &[u8]) {
+    let [choice, rest @ ..] = input else {
+        return;
+    };
+    let mut rest: &[u8] = rest;
+    let role = if choice & 1 == 0 {
+        Role::Server
+    } else {
+        Role::Client
+    };
+    let mut decoder = Decoder::new(role).with_read_size(64);
+    let mut turn = 0u32;
+    while let [action, length, after @ ..] = rest {
+        let (bytes, after) = after.split_at(usize::from(*length).min(after.len()));
+        rest = after;
+        let mut body = Fed {
+            bytes: bytes.to_vec(),
+            gives: action & 0x08 != 0,
+            harm: match action & 7 {
+                1 => Harm::Change(usize::from(action >> 4)),
+                2 => Harm::Advance(usize::from(action >> 4)),
+                3 => Harm::Clear,
+                4 => Harm::Swap,
+                _ => Harm::None,
+            },
+            waits: action & 7 == 5,
+        };
+        if body.waits {
+            // Polled once, waiting, and leaked: the storage lent is never
+            // returned.
+            let never = Cancellation::never();
+            let mut read = Box::pin(session::read(&mut decoder, &mut body, &never));
+            let waker = std::task::Waker::noop();
+            let poll = read
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(waker));
+            assert!(poll.is_pending());
+            std::mem::forget(read);
+        } else {
+            session::try_read(&mut decoder, &mut body).expect("read");
+        }
+        loop {
+            let by_event = choice.rotate_right(turn) & 2 != 0;
+            turn += 1;
+            let found = if by_event {
+                decoder.decode_event()
+            } else {
+                decoder.decode_message()
+            };
+            match found {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => return,
+            }
+            if let Some(Event::Data(data)) = decoder.event()
+                && let Payload::Text(text) = data.payload
+            {
+                utf8(text);
+            }
+            if let Some(Message::Text(text)) = decoder.message() {
+                utf8(text);
+            }
+            if choice & 0x80 != 0
+                && let Some(kept) = decoder.take_payload()
+            {
+                let _: SharedBytes = kept;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -655,6 +851,7 @@ mod tests {
                     read: true,
                     owned: false,
                     early: true,
+                    session: false,
                 },
                 Use {
                     validate: true,
@@ -662,6 +859,7 @@ mod tests {
                     read: false,
                     owned: true,
                     early: false,
+                    session: false,
                 },
                 Use {
                     validate: true,
@@ -669,6 +867,15 @@ mod tests {
                     read: false,
                     owned: true,
                     early: true,
+                    session: false,
+                },
+                Use {
+                    validate: true,
+                    take: true,
+                    read: false,
+                    owned: false,
+                    early: true,
+                    session: true,
                 },
             ] {
                 compare(bytes, &[bytes], role, reading, limit, uses);
@@ -785,6 +992,60 @@ mod tests {
         let mut huge = stream(role, &[(0x89, b"before")]);
         huge.extend([0x82, 127, 0, 0, 0x7f, 0xff, 0, 0, 0, 0, 1, 2]);
         agree(role, &huge, LIMIT);
+    }
+
+    // Whether the hostile bodies' tests leak reads; not under Miri, which
+    // reports the leak, and runs the session tests' leaked read instead.
+    #[cfg(not(miri))]
+    const LEAKS: bool = true;
+    #[cfg(miri)]
+    const LEAKS: bool = false;
+
+    #[test]
+    fn hostile_bodies_change_no_text() {
+        // A text message in fragments, characters split between them and
+        // between reads, pings between them, then a binary and a text
+        // message, as a server sends them.
+        let text = "héllo wörld, ünïcödé ✓ and ascii".as_bytes();
+        let mut wire = Vec::new();
+        let pieces: Vec<&[u8]> = text.chunks(5).collect();
+        for (index, piece) in pieces.iter().enumerate() {
+            let opcode = if index == 0 { 0x01 } else { 0x00 };
+            let fin = if index + 1 == pieces.len() { 0x80 } else { 0 };
+            wire.extend(frame(Role::Client, opcode | fin, piece));
+            wire.extend(frame(Role::Client, 0x89, b"!"));
+        }
+        wire.extend(frame(Role::Client, 0x82, &[7; 200]));
+        wire.extend(frame(Role::Client, 0x81, "ünïcödé".as_bytes()));
+        for step in [3, 11, 64] {
+            let chunks: Vec<&[u8]> = wire.chunks(step).collect();
+            for harmed in (0..chunks.len()).step_by(SPLITS) {
+                for action in 0u8..48 {
+                    if action & 7 == 5 && !LEAKS {
+                        continue;
+                    }
+                    for choice in [0x01, 0x03, 0x83, 0x55] {
+                        let mut input = vec![choice];
+                        for (index, chunk) in chunks.iter().enumerate() {
+                            // Every other chunk given; the one harmed as the
+                            // action says.
+                            let action = if index == harmed {
+                                action
+                            } else {
+                                (index as u8 & 1) << 3
+                            };
+                            input.extend([action, chunk.len() as u8]);
+                            input.extend(*chunk);
+                        }
+                        hostile(&input);
+                    }
+                }
+            }
+        }
+        // Input cut short, before a read's length and within its bytes.
+        hostile(&[]);
+        hostile(&[0x01, 0]);
+        hostile(&[0x01, 0, 9, 0x81]);
     }
 
     #[test]

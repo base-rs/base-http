@@ -20,3 +20,12 @@ mod oracle;
 pub fn fuzz_decode(input: &[u8]) {
     oracle::fuzz(input);
 }
+
+/// Feed the decoder from bodies that misbehave as the fuzzer chose, panicking
+/// when text it offers is not UTF-8 or it panics. Only fuzz targets build
+/// this.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_hostile(input: &[u8]) {
+    oracle::hostile(input);
+}

@@ -211,7 +211,7 @@ fn a_message_in_one_frame_is_borrowed_where_it_arrived() {
     let mut decoder = Decoder::new(Role::Server);
     let frame = raw(FIN | BINARY, b"hello", Some(KEY));
     // Read into the input, as a session reads its body.
-    let mut input = decoder.input();
+    let input = decoder.input();
     let spare = input.spare_up_to(frame.len());
     spare.copy_from_slice(&frame);
     let range = spare.as_ptr_range();

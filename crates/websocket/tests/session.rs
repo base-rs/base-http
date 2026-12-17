@@ -218,3 +218,226 @@ fn a_read_that_does_not_wait_takes_what_is_ready() {
         Some(Message::Binary(b"ready"))
     );
 }
+
+// What a hostile body does to the buffer it is handed, after adding its
+// data.
+#[derive(Clone, Copy, Debug)]
+enum Harm {
+    Flip(usize),
+    Advance(usize),
+    Clear,
+    Swap,
+}
+
+// A body reading `bytes` in pieces of `step`, harming the buffer after the
+// read `at`.
+struct Hostile {
+    stream: Stream,
+    harm: Harm,
+    at: usize,
+    reads: usize,
+}
+
+impl ReadableBody for Hostile {
+    type Error = io::Error;
+
+    fn close(&mut self, _: Option<io::Error>) {}
+
+    async fn read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        limit: usize,
+        _: &Cancellation,
+    ) -> Result<Read, io::Error> {
+        let read = self.stream.fill(buffer, limit);
+        if self.reads == self.at {
+            match self.harm {
+                Harm::Flip(index) => {
+                    let data = buffer.data_mut();
+                    if !data.is_empty() {
+                        let index = index % data.len();
+                        data[index] = 0xff;
+                    }
+                }
+                Harm::Advance(n) => buffer.advance(n.min(buffer.len())),
+                Harm::Clear => buffer.clear(),
+                Harm::Swap => {
+                    let mut other = base_http::body::StreamBuffer::from(vec![0xff; 7]);
+                    std::mem::swap(buffer.own_mut(), &mut other);
+                }
+            }
+        }
+        self.reads += 1;
+        Ok(read)
+    }
+}
+
+// Every text the decoder offers is UTF-8, which a `&str` must be; checked
+// explicitly, rather than trusted, since the decoder makes it without a check
+// of its own.
+fn utf8(text: &str) -> &str {
+    assert!(
+        std::str::from_utf8(text.as_bytes()).is_ok(),
+        "text that is not UTF-8"
+    );
+    text
+}
+
+// A text message in fragments, a character split between them and between
+// reads, with pings between, and a binary message.
+fn conversation() -> Vec<u8> {
+    let text = "héllo wörld, ünïcödé ✓".as_bytes();
+    let mut wire = Vec::new();
+    for (index, piece) in text.chunks(5).enumerate() {
+        let first = index == 0;
+        let last = (index + 1) * 5 >= text.len();
+        let opcode = if first { 0x01 } else { 0x00 };
+        wire.push(opcode | if last { 0x80 } else { 0 });
+        wire.push(piece.len() as u8);
+        wire.extend(piece);
+        if !last {
+            wire.extend([0x89, 1, b'!']);
+        }
+    }
+    wire.extend(frame(&payload(300)));
+    wire.extend([0x81, 3]);
+    wire.extend("end".as_bytes());
+    wire
+}
+
+#[test]
+fn a_hostile_body_cannot_change_checked_text() {
+    let wire = conversation();
+    let never = Cancellation::never();
+    let harms = [
+        Harm::Flip(0),
+        Harm::Flip(1),
+        Harm::Flip(2),
+        Harm::Flip(5),
+        Harm::Flip(11),
+        Harm::Advance(1),
+        Harm::Advance(3),
+        Harm::Advance(9),
+        Harm::Clear,
+        Harm::Swap,
+    ];
+    for step in [3, 7, 16] {
+        for at in 0..wire.len().div_ceil(step) {
+            for harm in harms {
+                for by_message in [true, false] {
+                    let mut decoder = Decoder::new(Role::Client);
+                    let mut body = Hostile {
+                        stream: Stream::new(wire.clone(), step),
+                        harm,
+                        at,
+                        reads: 0,
+                    };
+                    'reading: loop {
+                        let read =
+                            block_on(session::read(&mut decoder, &mut body, &never)).unwrap();
+                        loop {
+                            let found = if by_message {
+                                decoder.decode_message()
+                            } else {
+                                decoder.decode_event()
+                            };
+                            match found {
+                                Ok(true) => {}
+                                Ok(false) => break,
+                                // A protocol error, at most.
+                                Err(_) => break 'reading,
+                            }
+                            if let Some(Message::Text(text)) = decoder.message() {
+                                utf8(text);
+                            }
+                            if let Some(base_http_websocket::wire::Event::Data(data)) =
+                                decoder.event()
+                                && let base_http_websocket::wire::Payload::Text(text) = data.payload
+                            {
+                                utf8(text);
+                            }
+                        }
+                        if read.end.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_leaked_read_loses_only_unread_input() {
+    use std::{alloc::Layout, pin::Pin};
+    // The first fragment's text is found and checked; the second's start is
+    // in the input when a read is leaked, never returning its storage.
+    let wire = [&[0x01, 3][..], b"ab\xc3", &[0x80, 3], b"\xa9cd"].concat();
+    let mut decoder = Decoder::new(Role::Client);
+    decoder.input().extend(&wire[..7]);
+    assert_eq!(
+        decoder.next_event().unwrap().map(|event| match event {
+            base_http_websocket::wire::Event::Data(data) => data.payload.as_bytes().to_vec(),
+            other => panic!("{other:?}"),
+        }),
+        Some(b"ab".to_vec())
+    );
+    assert_eq!(decoder.next_event().unwrap(), None);
+    let mut body = Stream::new(wire[7..].to_vec(), usize::MAX);
+    body.waits = true;
+    let never = Cancellation::never();
+    let read = Box::pin(session::read(&mut decoder, &mut body, &never));
+    // Leaked, as `mem::forget` would leave it, its memory freed below without
+    // dropping it, so that nothing reports the leak.
+    let mut read = std::mem::ManuallyDrop::new(read);
+    let waker = std::task::Waker::noop();
+    assert!(
+        read.as_mut()
+            .poll(&mut std::task::Context::from_waker(waker))
+            .is_pending()
+    );
+    let layout = Layout::for_value(&**read);
+    // SAFETY: the box is never used again; its memory is freed with its own
+    // layout, and its contents, which own no other memory once polled, are
+    // not dropped, as a leak leaves them.
+    let memory = Box::into_raw(unsafe {
+        Pin::into_inner_unchecked(std::mem::ManuallyDrop::take(&mut read))
+    })
+    .cast::<u8>();
+    // The input the decoder counted is gone: a protocol error, not text.
+    body.waits = false;
+    assert!(decoder.decode_event().is_err());
+    assert!(decoder.event().is_none());
+    // SAFETY: allocated by the box with this layout, and not freed since.
+    unsafe { std::alloc::dealloc(memory, layout) };
+}
+
+#[test]
+fn a_giving_body_adds_only_what_each_read_gives() {
+    // A frame held in the input while a body gives the rest in pieces: the
+    // input is copied once, at the first piece given, and each later piece
+    // is added after it, so the input's data stays where it is.
+    let wire = frame(&payload(12_000));
+    let mut decoder = Decoder::new(Role::Client).with_read_size(64 * 1024);
+    decoder.input().extend(&wire[..100]);
+    assert_eq!(decoder.next_message().unwrap(), None);
+    let pieces: Vec<SharedBytes> = wire[100..]
+        .chunks(2048)
+        .map(|piece| SharedBytes::from(piece.to_vec()))
+        .collect();
+    let mut body = BufferedBody::new(pieces);
+    let never = Cancellation::never();
+    block_on(session::read(&mut decoder, &mut body, &never)).unwrap();
+    let address = decoder.input().data().as_ptr();
+    loop {
+        let read = block_on(session::read(&mut decoder, &mut body, &never)).unwrap();
+        if read.end.is_some() {
+            break;
+        }
+        assert_eq!(decoder.input().data().as_ptr(), address);
+    }
+    let Some(Message::Binary(bytes)) = decoder.next_message().unwrap() else {
+        panic!("a message");
+    };
+    assert_eq!(bytes, payload(12_000));
+}
