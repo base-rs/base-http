@@ -110,10 +110,11 @@ enum State {
 }
 
 // Checked text of a frame at most this long is copied into the decoder's own
-// vector rather than frozen where it lies: copying a few bytes costs less
-// than sharing the storage, which takes a counted handle and two atomic
-// operations, and keeps the storage free to be reused at once.
-const SMALL_TEXT: usize = 256;
+// vector rather than frozen where it lies: copying up to about this much
+// costs less than sharing the storage, which takes a counted handle and two
+// atomic operations, as measured, and keeps the storage free to be reused at
+// once.
+const SMALL_TEXT: usize = 2048;
 
 // Checked text kept at least this long, and at least half the input's
 // storage, is shared where it arrived when taken; shorter text is copied, so
@@ -157,14 +158,6 @@ enum Ready {
         start: usize,
         length: usize,
     },
-}
-
-// Checked text found: frozen out of the input, and whether it was copied
-// there, so that keeping it keeps none of the input's storage alive; or the
-// first bytes of the decoder's own copy.
-enum Found {
-    Frozen(SharedBytes, bool),
-    Copy(usize),
 }
 
 /// Decodes the frames one end of a connection receives.
@@ -231,8 +224,13 @@ pub struct Decoder {
     text: SharedBytes,
     copy: Vec<u8>,
     copying: bool,
-    // Checked text found.
-    found: Found,
+    // Checked text found: frozen out of the input, or, when `found_copy` says
+    // how long it is, the front of the copy.
+    found: SharedBytes,
+    found_copy: Option<usize>,
+    // The length of the last text message assembled, which the first frame
+    // of the next one makes room for, its own length not yet known.
+    assembled: usize,
     // Bytes consumed after the held bytes, which the rest of the message is
     // moved back over as it arrives.
     gap: usize,
@@ -275,7 +273,9 @@ impl Decoder {
             text: SharedBytes::default(),
             copy: Vec::new(),
             copying: false,
-            found: Found::Frozen(SharedBytes::default(), false),
+            found: SharedBytes::default(),
+            found_copy: None,
+            assembled: 0,
             gap: 0,
             ready: Ready::Nothing,
             assembling: true,
@@ -570,30 +570,27 @@ impl Decoder {
         }
         match mem::replace(&mut self.ready, Ready::Nothing) {
             Ready::Nothing => None,
-            Ready::Text { .. } => Some(
-                match mem::replace(
-                    &mut self.found,
-                    Found::Frozen(SharedBytes::default(), false),
-                ) {
-                    Found::Frozen(text, alone)
-                        if alone
-                            || (text.len() >= SHARED_TEXT
-                                && text.len().saturating_mul(2) >= self.input.capacity()) =>
+            Ready::Text { .. } => Some(match self.found_copy.take() {
+                // All of the copy, when large, is taken as it is.
+                Some(length) if length >= SHARED_TEXT && length == self.copy.len() => {
+                    SharedBytes::from(mem::take(&mut self.copy))
+                }
+                Some(length) => {
+                    let text = SharedBytes::copy_from_slice(&self.copy[..length]);
+                    self.copy.drain(..length);
+                    text
+                }
+                None => {
+                    let text = mem::take(&mut self.found);
+                    if text.len() >= SHARED_TEXT
+                        && text.len().saturating_mul(2) >= self.input.capacity()
                     {
                         text
+                    } else {
+                        SharedBytes::copy_from_slice(&text)
                     }
-                    Found::Frozen(text, _) => SharedBytes::copy_from_slice(&text),
-                    // All of the copy, when large, is taken as it is.
-                    Found::Copy(length) if length >= SHARED_TEXT && length == self.copy.len() => {
-                        SharedBytes::from(mem::take(&mut self.copy))
-                    }
-                    Found::Copy(length) => {
-                        let text = SharedBytes::copy_from_slice(&self.copy[..length]);
-                        self.copy.drain(..length);
-                        text
-                    }
-                },
-            ),
+                }
+            }),
             Ready::Frame { start, length, .. } => {
                 self.input.advance(start);
                 Some(self.input.take_front(length))
@@ -697,38 +694,30 @@ impl Decoder {
     // The checked text found.
     #[inline]
     fn found_text(&self) -> &[u8] {
-        match &self.found {
-            Found::Frozen(text, _) => text,
-            Found::Copy(length) => &self.copy[..*length],
+        match self.found_copy {
+            Some(length) => &self.copy[..length],
+            None => &self.found,
         }
     }
 
     // Release the checked text found.
     #[inline]
     fn release_text(&mut self) {
-        match mem::replace(
-            &mut self.found,
-            Found::Frozen(SharedBytes::default(), false),
-        ) {
-            Found::Frozen(..) => {}
-            Found::Copy(length) if length == self.copy.len() => self.copy.clear(),
-            Found::Copy(length) => {
+        match self.found_copy.take() {
+            Some(length) if length == self.copy.len() => self.copy.clear(),
+            Some(length) => {
                 self.copy.drain(..length);
             }
+            None => self.found = SharedBytes::default(),
         }
     }
 
-    // The checked text of the message in progress.
+    // The checked text of the message in progress. Text found in the copy
+    // is released before the decoder reads on, so while text is in progress
+    // the copy holds only it.
     fn text_bytes(&self) -> &[u8] {
-        if self.copying {
-            let found = match self.found {
-                Found::Copy(length) => length,
-                Found::Frozen(..) => 0,
-            };
-            &self.copy[found..]
-        } else {
-            &self.text
-        }
+        debug_assert!(!(self.copying && self.found_copy.is_some()));
+        if self.copying { &self.copy } else { &self.text }
     }
 
     // Move the frozen text of the message in progress to the copy, so that
@@ -860,7 +849,9 @@ impl Decoder {
         if self.gap == 0 {
             return;
         }
-        if self.held != 0 {
+        // Text frozen out of the input is held too: its next fragment is
+        // moved back over the gap to lie after it, and join it.
+        if self.held != 0 || !(self.copying || self.text.is_empty()) {
             if self.gap <= self.held.max(self.input.read_size()) {
                 return;
             }
@@ -922,6 +913,7 @@ impl Decoder {
                 }
                 self.end_message();
                 if text {
+                    self.assembled = self.text_bytes().len();
                     self.find_text(true, true, true);
                 } else {
                     self.ready = Ready::Data {
@@ -968,12 +960,12 @@ impl Decoder {
 
     // Find all the checked text taken so far.
     fn find_text(&mut self, frame_end: bool, message_end: bool, message: bool) {
-        self.found = if self.copying {
+        if self.copying {
             self.copying = false;
-            Found::Copy(self.copy.len())
+            self.found_copy = Some(self.copy.len());
         } else {
-            Found::Frozen(mem::take(&mut self.text), false)
-        };
+            self.found = mem::take(&mut self.text);
+        }
         self.frame_start = 0;
         self.ready = Ready::Text {
             frame_end,
@@ -1031,10 +1023,10 @@ impl Decoder {
                 self.copy
                     .extend_from_slice(&self.input.data()[size..size + length]);
                 self.input.advance(size + length);
-                self.found = Found::Copy(length);
+                self.found_copy = Some(length);
             } else {
                 self.input.advance(size);
-                self.found = Found::Frozen(self.input.share_front(length), false);
+                self.found = self.input.share_front(length);
             }
             self.ready = Ready::Text {
                 frame_end: true,
@@ -1054,9 +1046,10 @@ impl Decoder {
     // Make room in the input for the rest of a text frame being assembled, and
     // a read after it, before any of it is frozen, so that the frozen pieces
     // lie one after another and join, without a copy: room for all of it when
-    // that commits no more than the step, or than twice the storage the
-    // connection already has, which data that arrived made it grow to, and
-    // for the step otherwise, as reads would reserve.
+    // that commits no more than the step, than twice the storage the
+    // connection already has, or than the last message took, all of which
+    // data that arrived made it need, and for the step otherwise, as reads
+    // would reserve.
     // Later fragments of a message whose text is frozen make no room here,
     // which would move the storage the text keeps; reads decide in `buffer`.
     fn make_room_for_frame(&mut self) {
@@ -1064,10 +1057,19 @@ impl Decoder {
             return;
         }
         let arrived = self.input.len() - self.held - self.gap;
-        let rest = usize::try_from(self.remaining)
+        let mut rest = usize::try_from(self.remaining)
             .unwrap_or(usize::MAX)
             .saturating_sub(arrived);
-        let room = if rest <= STEP.max(self.input.capacity().saturating_mul(2)) {
+        if !self.fin {
+            // The first of fragments whose total is not known yet: room for as
+            // much as the last message took.
+            rest = rest.max(self.assembled.saturating_sub(arrived));
+        }
+        let room = if rest
+            <= STEP
+                .max(self.input.capacity().saturating_mul(2))
+                .max(self.assembled)
+        {
             rest.saturating_add(self.input.read_size())
         } else {
             STEP
@@ -1108,11 +1110,11 @@ impl Decoder {
         if text {
             // The text is out of the input, the copy holding nothing found:
             // its front is found where it is.
-            self.found = if self.copying {
-                Found::Copy(length)
+            if self.copying {
+                self.found_copy = Some(length);
             } else {
-                Found::Frozen(self.text.split_to(length), false)
-            };
+                self.found = self.text.split_to(length);
+            }
             self.frame_start = self.frame_start.saturating_sub(length);
             self.ready = Ready::Text {
                 frame_end: true,

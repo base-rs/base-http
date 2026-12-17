@@ -994,12 +994,13 @@ mod tests {
         agree(role, &huge, LIMIT);
     }
 
-    // Whether the hostile bodies' tests leak reads; not under Miri, which
-    // reports the leak, and runs the session tests' leaked read instead.
+    // The hostile bodies' action left out: none, or, under Miri, which
+    // reports the leak and runs the session tests' leaked read instead, the
+    // read leaked.
     #[cfg(not(miri))]
-    const LEAKS: bool = true;
+    const LEFT_OUT: Option<u8> = None;
     #[cfg(miri)]
-    const LEAKS: bool = false;
+    const LEFT_OUT: Option<u8> = Some(5);
 
     #[test]
     fn hostile_bodies_change_no_text() {
@@ -1020,11 +1021,8 @@ mod tests {
         for step in [3, 11, 64] {
             let chunks: Vec<&[u8]> = wire.chunks(step).collect();
             for harmed in (0..chunks.len()).step_by(SPLITS) {
-                for action in 0u8..48 {
-                    if action & 7 == 5 && !LEAKS {
-                        continue;
-                    }
-                    for choice in [0x01, 0x03, 0x83, 0x55] {
+                for action in (0u8..48).filter(|action| Some(action & 7) != LEFT_OUT) {
+                    for choice in [0x00, 0x01, 0x03, 0x83, 0x55] {
                         let mut input = vec![choice];
                         for (index, chunk) in chunks.iter().enumerate() {
                             // Every other chunk given; the one harmed as the
@@ -1042,10 +1040,40 @@ mod tests {
                 }
             }
         }
-        // Input cut short, before a read's length and within its bytes.
+        // Input cut short, before a read's length and within its bytes, and
+        // a change to an empty buffer.
         hostile(&[]);
         hostile(&[0x01, 0]);
         hostile(&[0x01, 0, 9, 0x81]);
+        hostile(&[0x01, 1, 0]);
+    }
+
+    #[test]
+    fn a_hostile_body_that_waits_reads_once_woken() {
+        let mut body = Fed {
+            bytes: frame(Role::Client, 0x81, b"woken"),
+            gives: false,
+            harm: Harm::None,
+            waits: true,
+        };
+        let mut decoder = Decoder::new(Role::Client);
+        let never = Cancellation::never();
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        {
+            let mut read = Box::pin(session::read(&mut decoder, &mut body, &never));
+            assert!(read.as_mut().poll(&mut context).is_pending());
+            assert!(read.as_mut().poll(&mut context).is_ready());
+        }
+        assert_eq!(decoder.next_message(), Ok(Some(Message::Text("woken"))));
+        // Read again, without waiting.
+        body.bytes = frame(Role::Client, 0x81, b"again");
+        {
+            let mut read = Box::pin(session::read(&mut decoder, &mut body, &never));
+            assert!(read.as_mut().poll(&mut context).is_ready());
+        }
+        assert_eq!(decoder.next_message(), Ok(Some(Message::Text("again"))));
+        body.close(None);
     }
 
     #[test]
