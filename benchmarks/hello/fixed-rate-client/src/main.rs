@@ -288,7 +288,7 @@ fn describe(histogram: &Histogram<u64>) -> serde_json::Value {
         "p95_us":histogram.value_at_quantile(0.95) as f64/1000.0,
         "p99_us":histogram.value_at_quantile(0.99) as f64/1000.0,
         "p999_us":histogram.value_at_quantile(0.999) as f64/1000.0,
-        "max_us":histogram.max() as f64/1000.0
+        "maximum_us":histogram.max() as f64/1000.0
     })
 }
 fn main() -> Result<()> {

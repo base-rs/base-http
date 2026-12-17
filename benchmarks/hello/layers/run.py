@@ -92,5 +92,5 @@ summary = []
 for spec in specs:
     group = [r for r in rows if all(r[k] == spec[k] for k in ("backend", "variant", "kind", "width"))]
     values = [r["ns_per_operation"] for r in group]
-    summary.append(spec | {"median_ns_per_operation": statistics.median(values), "min": min(values), "max": max(values), "values": values})
+    summary.append(spec | {"median_ns_per_operation": statistics.median(values), "minimum": min(values), "maximum": max(values), "values": values})
 (a.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

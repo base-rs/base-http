@@ -20,7 +20,7 @@ code_5000="\x13\x88"
 # UTF-8: prefixes no continuation can mend, and valid characters.
 overlong_3="\xe0\x80"
 surrogate="\xed\xa0"
-above_max="\xf4\x90"
+above_maximum="\xf4\x90"
 overlong_4="\xf0\x80"
 lead_c0="\xc0"
 lead_c1="\xc1"

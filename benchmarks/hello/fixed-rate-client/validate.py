@@ -42,8 +42,8 @@ for mode,delay,corrupt,connections,cpus in [('healthy',0,False,4,'2,3'),('stall'
         row=json.loads(client.stdout)
         assert row['measured_responses_validated']==1000 and row['total_responses_validated']==1000
         if delay:
-            assert row['scheduled_latency']['max_us']>=35000,row
-            assert row['send_delay']['max_us']>=30000,row
+            assert row['scheduled_latency']['maximum_us']>=35000,row
+            assert row['send_delay']['maximum_us']>=30000,row
             assert row['scheduled_latency']['p99_us']>=20000,row
-        results.append({'case':mode,'all_scheduled_requests_validated':True,'scheduled_p99_us':row['scheduled_latency']['p99_us'],'send_delay_max_us':row['send_delay']['max_us']})
+        results.append({'case':mode,'all_scheduled_requests_validated':True,'scheduled_p99_us':row['scheduled_latency']['p99_us'],'send_delay_maximum_us':row['send_delay']['maximum_us']})
 (a.output/'summary.json').write_text(json.dumps(results,indent=2)+'\n');print(json.dumps(results,indent=2))

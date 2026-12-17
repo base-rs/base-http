@@ -95,7 +95,7 @@ pub(crate) async fn run(
             "payload_mib_per_second": latency.len() as f64 * bytes as f64 / duration.as_secs_f64() / 1048576.0,
             "rtt_mean_us": latency.mean() / 1000.0, "rtt_p50_us": latency.value_at_quantile(0.50) as f64 / 1000.0,
             "rtt_p95_us": latency.value_at_quantile(0.95) as f64 / 1000.0, "rtt_p99_us": latency.value_at_quantile(0.99) as f64 / 1000.0,
-            "rtt_max_us": latency.max() as f64 / 1000.0,
+            "rtt_maximum_us": latency.max() as f64 / 1000.0,
         })
     );
     Ok(())

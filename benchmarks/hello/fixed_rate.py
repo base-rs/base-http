@@ -76,14 +76,14 @@ def main():
         for name,g in groups.items():
             item['medians'][name]={
                 'achieved_rate':statistics.median(r['achieved_rate'] for r in g),
-                'target_delivery_min':min(r['target_delivery_fraction'] for r in g),
-                'target_delivery_max':max(r['target_delivery_fraction'] for r in g),
+                'target_delivery_minimum':min(r['target_delivery_fraction'] for r in g),
+                'target_delivery_maximum':max(r['target_delivery_fraction'] for r in g),
                 'drain_ms':statistics.median(r['drain_ms'] for r in g),
-                **{key:{metric:statistics.median(r[key][metric] for r in g) for metric in ('mean_us','p50_us','p95_us','p99_us','p999_us','max_us')} for key in ('scheduled_latency','wire_rtt','send_delay','dispatch_lag')}
+                **{key:{metric:statistics.median(r[key][metric] for r in g) for metric in ('mean_us','p50_us','p95_us','p99_us','p999_us','maximum_us')} for key in ('scheduled_latency','wire_rtt','send_delay','dispatch_lag')}
             }
         for baseline in ('borrowed','tokio'):
             values=[100*(x['scheduled_latency']['p99_us']/y['scheduled_latency']['p99_us']-1) for x,y in zip(groups['owned'],groups[baseline])]
-            item['paired']['owned_vs_'+baseline]={'scheduled_p99_percent':{'median':statistics.median(values),'min':min(values),'max':max(values),'values':values}}
+            item['paired']['owned_vs_'+baseline]={'scheduled_p99_percent':{'median':statistics.median(values),'minimum':min(values),'maximum':max(values),'values':values}}
         summary.append(item)
     (a.output/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
     print(json.dumps(summary,indent=2),flush=True)

@@ -137,6 +137,6 @@ for connections, size in itertools.product(a.connections, a.bytes):
             item['paired_vs_tokio'][backend] = {}
             for metric in ['requests_per_second', 'rtt_p99_us']:
                 ratios = [100 * (x[metric] / y[metric] - 1) for x, y in zip(group, groups['tokio'])]
-                item['paired_vs_tokio'][backend][metric] = {'median_percent': statistics.median(ratios), 'min_percent': min(ratios), 'max_percent': max(ratios), 'values_percent': ratios}
+                item['paired_vs_tokio'][backend][metric] = {'median_percent': statistics.median(ratios), 'minimum_percent': min(ratios), 'maximum_percent': max(ratios), 'values_percent': ratios}
     summary.append(item)
 (a.output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')

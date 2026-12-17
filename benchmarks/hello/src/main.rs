@@ -26,7 +26,7 @@ mod raw;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const BODY: &[u8] = b"Hello, world!";
-const MAX_CONNECTIONS: usize = 1024;
+const CONNECTION_COUNT_LIMIT: usize = 1024;
 // Keep Native's stall rescue on, the 0.5 default, so the benchmark measures what users get. base-scheduler suggests turning it off for benchmarks, but on this benchmark its monitor thread used no CPU ticks over about 1.1 million requests.
 const STALL_RESCUE: bool = true;
 
@@ -97,7 +97,7 @@ where
 
 fn server_options() -> base_http_server::Options {
     base_http_server::Options {
-        connection_count_limit: MAX_CONNECTIONS,
+        connection_count_limit: CONNECTION_COUNT_LIMIT,
         ..Default::default()
     }
 }
@@ -112,7 +112,7 @@ async fn hyper_server() -> Result<()> {
     builder.auto_date_header(false);
     let mut connections = FuturesUnordered::new();
     loop {
-        if connections.len() == MAX_CONNECTIONS {
+        if connections.len() == CONNECTION_COUNT_LIMIT {
             connection_finished(connections.next().await.unwrap());
             continue;
         }
@@ -156,13 +156,13 @@ fn main() -> Result<()> {
             let scheduler = Arc::new(if backend == "base-native-background" {
                 NativeScheduler::with_selector(
                     base_scheduler_native::ReadinessSelector::with_options(
-                        base_scheduler_selector::SelectorOptions { threads: 1, capacity: MAX_CONNECTIONS },
+                        base_scheduler_selector::SelectorOptions { threads: 1, capacity: CONNECTION_COUNT_LIMIT },
                     )?,
                     base_scheduler_native::NativeExecutorOptions { workers: 1, stall_rescue: STALL_RESCUE, ..Default::default() },
                 )?
             } else {
                 NativeScheduler::with_options(NativeOptions {
-                    workers: 1, threads: 1, capacity: MAX_CONNECTIONS, stall_rescue: STALL_RESCUE,
+                    workers: 1, threads: 1, capacity: CONNECTION_COUNT_LIMIT, stall_rescue: STALL_RESCUE,
                     ..Default::default()
                 })?
             });
@@ -184,7 +184,7 @@ fn main() -> Result<()> {
         Some(backend @ ("base-native-spawned" | "base-native-spawned-2")) => {
             let scheduler = NativeScheduler::with_options(NativeOptions {
                 workers: if backend == "base-native-spawned-2" { 2 } else { 1 },
-                threads: 1, capacity: MAX_CONNECTIONS, stall_rescue: STALL_RESCUE,
+                threads: 1, capacity: CONNECTION_COUNT_LIMIT, stall_rescue: STALL_RESCUE,
                 ..Default::default()
             })?;
             // Spawned connections borrow the options, so they outlive the scope.
@@ -205,8 +205,8 @@ fn main() -> Result<()> {
         Some(backend @ ("base-iouring" | "base-iouring-raw" | "base-iouring-owned-raw" | "base-iouring-owned-connections-raw" | "base-iouring-connections-raw")) => {
             use base_scheduler_iouring::{IoUringOptions, IoUringSelector};
             let (selector, drivers) = IoUringSelector::with_workers(IoUringOptions {
-                capacity: MAX_CONNECTIONS,
-                fallback: base_scheduler_selector::SelectorOptions { threads: 1, capacity: MAX_CONNECTIONS },
+                capacity: CONNECTION_COUNT_LIMIT,
+                fallback: base_scheduler_selector::SelectorOptions { threads: 1, capacity: CONNECTION_COUNT_LIMIT },
                 ..Default::default()
             }, 1)?;
             let scheduler = Arc::new(NativeScheduler::with_drivers(selector, drivers,

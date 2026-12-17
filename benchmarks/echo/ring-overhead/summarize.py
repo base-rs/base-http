@@ -10,7 +10,7 @@ p.add_argument('--http-cohorts',nargs='*',default=[])
 a=p.parse_args();report={}
 def change(x,y):
     values=[100*(u/v-1) for u,v in zip(x,y)]
-    return {'median_percent':statistics.median(values),'min_percent':min(values),'max_percent':max(values),'values_percent':values}
+    return {'median_percent':statistics.median(values),'minimum_percent':min(values),'maximum_percent':max(values),'values_percent':values}
 for name in a.echo_cohorts:
     directory=a.root/name
     meta=json.loads((directory/'environment.json').read_text());config=meta['configuration']
