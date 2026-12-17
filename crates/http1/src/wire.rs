@@ -355,7 +355,7 @@ pub(crate) fn request_control(name: &[u8]) -> Option<Control> {
 /// framing facts and head length. `Ok(None)` means the head is incomplete.
 pub(crate) fn request(
     bytes: &[u8],
-    max_fields: usize,
+    field_count_limit: usize,
 ) -> Result<Option<(RequestMetadata, RequestFraming, usize)>, Error> {
     let Some((line, at)) = parse::request_line(bytes)? else {
         return Ok(None);
@@ -377,7 +377,7 @@ pub(crate) fn request(
     };
     // Validate every line before interpreting any, recording where each
     // field is, so that one UTF-8 check covers the target and all names.
-    let mut lines = parse::Lines::new(bytes, at, max_fields);
+    let mut lines = parse::Lines::new(bytes, at, field_count_limit);
     let mut fields: SmallVec<[parse::Field; 16]> = SmallVec::new();
     let length_of_head = loop {
         match lines.next()? {
@@ -529,9 +529,9 @@ pub(crate) fn request(
 fn field_section(
     bytes: &[u8],
     at: usize,
-    max_fields: usize,
+    field_count_limit: usize,
 ) -> Result<Option<(Fields, usize)>, Error> {
-    let mut lines = parse::Lines::new(bytes, at, max_fields);
+    let mut lines = parse::Lines::new(bytes, at, field_count_limit);
     let mut spans: SmallVec<[parse::Field; 16]> = SmallVec::new();
     let end = loop {
         match lines.next()? {
@@ -642,12 +642,12 @@ impl ResponseControls {
 /// an ordinary field.
 pub(crate) fn response(
     bytes: &[u8],
-    max_fields: usize,
+    field_count_limit: usize,
 ) -> Result<Option<(ResponseMetadata, ResponseControls, usize)>, Error> {
     let Some((line, at)) = parse::status_line(bytes)? else {
         return Ok(None);
     };
-    let mut lines = parse::Lines::new(bytes, at, max_fields);
+    let mut lines = parse::Lines::new(bytes, at, field_count_limit);
     let mut spans: SmallVec<[parse::Field; 16]> = SmallVec::new();
     let end = loop {
         match lines.next()? {
@@ -708,8 +708,11 @@ pub(crate) fn response(
 
 /// Parse a trailer section from the start of `bytes`, returning the fields and
 /// section length. `Ok(None)` means the section is incomplete.
-pub(crate) fn trailers(bytes: &[u8], max_fields: usize) -> Result<Option<(Fields, usize)>, Error> {
-    field_section(bytes, 0, max_fields).map_err(|error| match error {
+pub(crate) fn trailers(
+    bytes: &[u8],
+    field_count_limit: usize,
+) -> Result<Option<(Fields, usize)>, Error> {
+    field_section(bytes, 0, field_count_limit).map_err(|error| match error {
         Error::Limit("field count") => Error::Limit("trailer count"),
         error => error,
     })

@@ -625,12 +625,12 @@ fn chunk_boundaries_are_parsed_synchronously_only_when_buffered_whole() {
 #[test]
 fn chunk_boundary_errors_found_synchronously_poison_the_input() {
     let line_limit = Options {
-        max_chunk_line_bytes: 4,
+        chunk_line_length_limit: 4,
         ..Options::default()
     };
     // The head's two fields fit, but three trailer fields do not.
     let field_limit = Options {
-        max_fields: 2,
+        field_count_limit: 2,
         ..Options::default()
     };
     // Each error's description, as found synchronously.

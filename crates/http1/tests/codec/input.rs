@@ -15,15 +15,15 @@ use std::{io, pin::pin};
 fn limits_that_cannot_hold_a_minimal_message_are_rejected() {
     let limits = [
         Options {
-            max_head_bytes: 3,
+            head_size_limit: 3,
             ..Options::default()
         },
         Options {
-            max_fields: 0,
+            field_count_limit: 0,
             ..Options::default()
         },
         Options {
-            max_chunk_line_bytes: 1,
+            chunk_line_length_limit: 1,
             ..Options::default()
         },
         Options {
@@ -176,7 +176,7 @@ fn chunked_input_ending_early_is_truncated() {
 #[test]
 fn chunk_lines_and_trailers_respect_their_limits() {
     let options = Options {
-        max_chunk_line_bytes: 4,
+        chunk_line_length_limit: 4,
         ..Options::default()
     };
     // The limit applies whether the line ends within one read or is still incomplete.
@@ -193,7 +193,7 @@ fn chunk_lines_and_trailers_respect_their_limits() {
     }
 
     let options = Options {
-        max_fields: 2,
+        field_count_limit: 2,
         ..Options::default()
     };
     let result = body_result(

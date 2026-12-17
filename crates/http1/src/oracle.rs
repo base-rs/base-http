@@ -61,13 +61,13 @@ fn field_value(value: &[u8]) -> bool {
 
 pub(crate) fn read(
     bytes: &[u8],
-    max_fields: usize,
+    field_count_limit: usize,
 ) -> Result<(RequestMetadata, RequestFraming), Error> {
     strict_lines(bytes)?;
     if matches!(bytes.first(), Some(b'\r' | b'\n' | b' ' | b'\t')) {
         return Err(Error::Invalid("invalid start line prefix"));
     }
-    let mut headers = vec![std::mem::MaybeUninit::uninit(); max_fields];
+    let mut headers = vec![std::mem::MaybeUninit::uninit(); field_count_limit];
     let mut parsed = httparse::Request::new(&mut []);
     match parsed.parse_with_uninit_headers(bytes, &mut headers) {
         Ok(httparse::Status::Complete(n)) if n == bytes.len() => {}
@@ -220,7 +220,10 @@ fn terminator(bytes: &[u8]) -> Option<usize> {
 
 /// The old response reader: cut at the terminator, check line endings and the
 /// start line prefix, then parse with httparse.
-fn response(bytes: &[u8], max_fields: usize) -> Result<Option<(ResponseMetadata, usize)>, Error> {
+fn response(
+    bytes: &[u8],
+    field_count_limit: usize,
+) -> Result<Option<(ResponseMetadata, usize)>, Error> {
     let Some(end) = terminator(bytes) else {
         return Ok(None);
     };
@@ -229,7 +232,7 @@ fn response(bytes: &[u8], max_fields: usize) -> Result<Option<(ResponseMetadata,
     if matches!(bytes.first(), Some(b'\r' | b'\n' | b' ' | b'\t')) {
         return Err(Error::Invalid("invalid start line prefix"));
     }
-    let mut headers = vec![std::mem::MaybeUninit::uninit(); max_fields];
+    let mut headers = vec![std::mem::MaybeUninit::uninit(); field_count_limit];
     let mut parsed = httparse::Response::new(&mut []);
     match httparse::ParserConfig::default().parse_response_with_uninit_headers(
         &mut parsed,
@@ -250,7 +253,7 @@ fn response(bytes: &[u8], max_fields: usize) -> Result<Option<(ResponseMetadata,
 }
 
 /// The old trailer reader, which read and checked one line at a time.
-fn trailers(bytes: &[u8], max_fields: usize) -> Result<Option<(Fields, usize)>, Error> {
+fn trailers(bytes: &[u8], field_count_limit: usize) -> Result<Option<(Fields, usize)>, Error> {
     let mut fields = Fields::new();
     let mut at = 0;
     loop {
@@ -262,7 +265,7 @@ fn trailers(bytes: &[u8], max_fields: usize) -> Result<Option<(Fields, usize)>, 
         if line == b"\r\n" {
             return Ok(Some((fields, at)));
         }
-        if fields.len() >= max_fields {
+        if fields.len() >= field_count_limit {
             return Err(Error::Limit("trailer count"));
         }
         strict_lines(line)?;
@@ -299,13 +302,21 @@ type Section<T> = fn(&[u8], usize) -> Result<Option<(T, usize)>, Error>;
 /// must accept with the same result and length, or both reject; the parser
 /// may also reject input the old reader was still waiting on, but only input
 /// that completing the section leaves invalid.
-fn compare_section<T: Debug>(bytes: &[u8], max_fields: usize, parser: Section<T>, old: Section<T>) {
-    match (parser(bytes, max_fields), old(bytes, max_fields)) {
+fn compare_section<T: Debug>(
+    bytes: &[u8],
+    field_count_limit: usize,
+    parser: Section<T>,
+    old: Section<T>,
+) {
+    match (
+        parser(bytes, field_count_limit),
+        old(bytes, field_count_limit),
+    ) {
         (Ok(Some((section, n))), Ok(Some((expected, end)))) => {
             assert_eq!(n, end, "{bytes:?}");
             assert_eq!(format!("{section:?}"), format!("{expected:?}"), "{bytes:?}");
             incomplete_before(&bytes[..end], |prefix| {
-                matches!(parser(prefix, max_fields), Ok(None))
+                matches!(parser(prefix, field_count_limit), Ok(None))
             });
         }
         (Ok(None), Ok(None)) | (Err(_), Err(_)) => {}
@@ -313,7 +324,7 @@ fn compare_section<T: Debug>(bytes: &[u8], max_fields: usize, parser: Section<T>
             let mut completed = bytes.to_vec();
             completed.extend_from_slice(b"\r\n\r\n");
             assert!(
-                old(&completed, max_fields).is_err(),
+                old(&completed, field_count_limit).is_err(),
                 "{bytes:?} rejected early as {error:?}"
             );
         }
@@ -346,10 +357,10 @@ struct ResponseView {
 /// The single-pass parser, which captures the controls while reading the fields.
 fn parsed_response(
     bytes: &[u8],
-    max_fields: usize,
+    field_count_limit: usize,
 ) -> Result<Option<(ResponseView, usize)>, Error> {
     Ok(
-        crate::wire::response(bytes, max_fields)?.map(|(head, controls, end)| {
+        crate::wire::response(bytes, field_count_limit)?.map(|(head, controls, end)| {
             let framing = controls.framing();
             let upgrade = controls.upgrade().map(|value| value.map(<[u8]>::to_vec));
             let (close, keep_alive, connection_upgrade, has_framing) = (
@@ -378,9 +389,9 @@ fn parsed_response(
 /// each control, then removing the controls and any fields `Connection` names.
 fn previous_response(
     bytes: &[u8],
-    max_fields: usize,
+    field_count_limit: usize,
 ) -> Result<Option<(ResponseView, usize)>, Error> {
-    Ok(response(bytes, max_fields)?.map(|(mut head, end)| {
+    Ok(response(bytes, field_count_limit)?.map(|(mut head, end)| {
         let fields = &head.fields;
         let framing = framing(fields);
         let upgrade = singleton(fields, "upgrade").map(|value| value.map(<[u8]>::to_vec));
@@ -472,24 +483,24 @@ fn application_fields(fields: Fields) -> Result<(Fields, Vec<Vec<u8>>), Error> {
     Ok((without_options(without_controls(fields), &options), options))
 }
 
-pub(crate) fn compare_response(bytes: &[u8], max_fields: usize) {
-    compare_section(bytes, max_fields, parsed_response, previous_response);
+pub(crate) fn compare_response(bytes: &[u8], field_count_limit: usize) {
+    compare_section(bytes, field_count_limit, parsed_response, previous_response);
 }
 
-pub(crate) fn compare_trailers(bytes: &[u8], max_fields: usize) {
-    compare_section(bytes, max_fields, crate::wire::trailers, trailers);
+pub(crate) fn compare_trailers(bytes: &[u8], field_count_limit: usize) {
+    compare_section(bytes, field_count_limit, crate::wire::trailers, trailers);
 }
 
 /// Check that the parser and the previous pipeline agree on `bytes`.
-pub(crate) fn compare(bytes: &[u8], max_fields: usize) {
-    compare_request(bytes, max_fields, crate::wire::request);
+pub(crate) fn compare(bytes: &[u8], field_count_limit: usize) {
+    compare_request(bytes, field_count_limit, crate::wire::request);
 }
 
 type RequestParser =
     fn(&[u8], usize) -> Result<Option<(RequestMetadata, RequestFraming, usize)>, Error>;
 
-fn compare_request(bytes: &[u8], max_fields: usize, parser: RequestParser) {
-    let parsed = parser(bytes, max_fields);
+fn compare_request(bytes: &[u8], field_count_limit: usize, parser: RequestParser) {
+    let parsed = parser(bytes, field_count_limit);
     let Some(end) = terminator(bytes) else {
         // Without a terminator the old reader waited for more input. The
         // parser may reject a prefix early, but only one no completion of
@@ -498,13 +509,13 @@ fn compare_request(bytes: &[u8], max_fields: usize, parser: RequestParser) {
             let mut completed = bytes.to_vec();
             completed.extend_from_slice(b"\r\n\r\n");
             assert!(
-                read(&completed, max_fields).is_err(),
+                read(&completed, field_count_limit).is_err(),
                 "{bytes:?} rejected early as {error:?}"
             );
         }
         return;
     };
-    match (parsed, read(&bytes[..end], max_fields)) {
+    match (parsed, read(&bytes[..end], field_count_limit)) {
         (Ok(Some((head, framing, n))), Ok((expected_head, expected_framing))) => {
             assert_eq!(n, end, "{bytes:?}");
             assert_eq!(
@@ -514,7 +525,7 @@ fn compare_request(bytes: &[u8], max_fields: usize, parser: RequestParser) {
             );
             assert_eq!(framing, expected_framing, "{bytes:?}");
             incomplete_before(&bytes[..end], |prefix| {
-                matches!(parser(prefix, max_fields), Ok(None))
+                matches!(parser(prefix, field_count_limit), Ok(None))
             });
         }
         (Err(_), Err(_)) => {}
@@ -580,15 +591,15 @@ mod tests {
 
     const ALPHABET: &[u8] = b"\r\n \t:\x00\x01\x7f\x80\xffAa0#\\/,;=@[]%?*";
 
-    const MAX_FIELDS: usize = 5;
+    const FIELD_COUNT_LIMIT: usize = 5;
 
     fn compare(bytes: &[u8]) {
-        compare_with(bytes, MAX_FIELDS);
+        compare_with(bytes, FIELD_COUNT_LIMIT);
         // Input usually continues past the head, which moves its last lines
         // from the word and byte tails onto the block scan.
         let mut pipelined = bytes.to_vec();
         pipelined.extend_from_slice(b"GET /next HTTP/1.1\r\nHost: h\r\n\r\n");
-        compare_with(&pipelined, MAX_FIELDS);
+        compare_with(&pipelined, FIELD_COUNT_LIMIT);
     }
 
     /// Heads that intermediaries have historically framed differently, plus
@@ -663,8 +674,11 @@ mod tests {
             b"CONNECT /h HTTP/1.1\r\nHost: h\r\n\r\n",
         ];
         for bytes in rejected {
-            assert!(wire::request(bytes, MAX_FIELDS).is_err(), "{bytes:?}");
-            assert!(read(bytes, MAX_FIELDS).is_err(), "{bytes:?}");
+            assert!(
+                wire::request(bytes, FIELD_COUNT_LIMIT).is_err(),
+                "{bytes:?}"
+            );
+            assert!(read(bytes, FIELD_COUNT_LIMIT).is_err(), "{bytes:?}");
         }
         let accepted: &[&[u8]] = &[
             b"GET / HTTP/1.0\r\n\r\n",
@@ -676,7 +690,7 @@ mod tests {
         ];
         for bytes in accepted {
             compare(bytes);
-            assert!(read(bytes, MAX_FIELDS).is_ok(), "{bytes:?}");
+            assert!(read(bytes, FIELD_COUNT_LIMIT).is_ok(), "{bytes:?}");
         }
     }
 
@@ -691,16 +705,16 @@ mod tests {
             head
         };
         assert!(
-            wire::request(&head(MAX_FIELDS), MAX_FIELDS)
+            wire::request(&head(FIELD_COUNT_LIMIT), FIELD_COUNT_LIMIT)
                 .unwrap()
                 .is_some()
         );
         assert!(matches!(
-            wire::request(&head(MAX_FIELDS + 1), MAX_FIELDS),
+            wire::request(&head(FIELD_COUNT_LIMIT + 1), FIELD_COUNT_LIMIT),
             Err(crate::Error::Limit("field count"))
         ));
         assert!(matches!(
-            read(&head(MAX_FIELDS + 1), MAX_FIELDS),
+            read(&head(FIELD_COUNT_LIMIT + 1), FIELD_COUNT_LIMIT),
             Err(crate::Error::Limit("field count"))
         ));
     }
@@ -713,26 +727,26 @@ mod tests {
             lines
         };
         let response = |count: usize| [b"HTTP/1.1 200 OK\r\n".as_slice(), &lines(count)].concat();
-        for count in [MAX_FIELDS, MAX_FIELDS + 1] {
-            compare_response(&response(count), MAX_FIELDS);
-            compare_trailers(&lines(count), MAX_FIELDS);
+        for count in [FIELD_COUNT_LIMIT, FIELD_COUNT_LIMIT + 1] {
+            compare_response(&response(count), FIELD_COUNT_LIMIT);
+            compare_trailers(&lines(count), FIELD_COUNT_LIMIT);
         }
-        let (head, end) = super::response(&response(MAX_FIELDS), MAX_FIELDS)
+        let (head, end) = super::response(&response(FIELD_COUNT_LIMIT), FIELD_COUNT_LIMIT)
             .unwrap()
             .unwrap();
-        assert_eq!(head.fields.len(), MAX_FIELDS);
-        assert_eq!(end, response(MAX_FIELDS).len());
+        assert_eq!(head.fields.len(), FIELD_COUNT_LIMIT);
+        assert_eq!(end, response(FIELD_COUNT_LIMIT).len());
         assert!(matches!(
-            super::response(&response(MAX_FIELDS + 1), MAX_FIELDS),
+            super::response(&response(FIELD_COUNT_LIMIT + 1), FIELD_COUNT_LIMIT),
             Err(Error::Limit("field count"))
         ));
-        let (fields, end) = super::trailers(&lines(MAX_FIELDS), MAX_FIELDS)
+        let (fields, end) = super::trailers(&lines(FIELD_COUNT_LIMIT), FIELD_COUNT_LIMIT)
             .unwrap()
             .unwrap();
-        assert_eq!(fields.len(), MAX_FIELDS);
-        assert_eq!(end, lines(MAX_FIELDS).len());
+        assert_eq!(fields.len(), FIELD_COUNT_LIMIT);
+        assert_eq!(end, lines(FIELD_COUNT_LIMIT).len());
         assert!(matches!(
-            super::trailers(&lines(MAX_FIELDS + 1), MAX_FIELDS),
+            super::trailers(&lines(FIELD_COUNT_LIMIT + 1), FIELD_COUNT_LIMIT),
             Err(Error::Limit("trailer count"))
         ));
     }
@@ -755,8 +769,8 @@ mod tests {
         let message = divergence(|| {
             compare_section::<Fields>(
                 TRAILER,
-                MAX_FIELDS,
-                |bytes, max_fields| match wire::trailers(bytes, max_fields) {
+                FIELD_COUNT_LIMIT,
+                |bytes, field_count_limit| match wire::trailers(bytes, field_count_limit) {
                     Ok(None) => Err(Error::Invalid("early rejection")),
                     result => result,
                 },
@@ -767,7 +781,7 @@ mod tests {
         let message = divergence(|| {
             compare_section::<Fields>(
                 b"X\r\n\r\n",
-                MAX_FIELDS,
+                FIELD_COUNT_LIMIT,
                 |_, _| Ok(Some((Fields::new(), 3))),
                 super::trailers,
             )
@@ -777,7 +791,7 @@ mod tests {
             "{message}"
         );
         let message = divergence(|| {
-            compare_section::<Fields>(TRAILER, MAX_FIELDS, |_, _| Ok(None), super::trailers)
+            compare_section::<Fields>(TRAILER, FIELD_COUNT_LIMIT, |_, _| Ok(None), super::trailers)
         });
         assert!(
             message.contains("parser Ok(None), previous Ok(Some(8))"),
@@ -808,23 +822,28 @@ mod tests {
     fn request_comparison_detects_divergent_parsers() {
         let head = SEEDS[0];
         // Accepting only a complete head rejects its valid prefixes.
-        let message = divergence(|| {
-            compare_request(head, MAX_FIELDS, |bytes, max_fields| {
-                match wire::request(bytes, max_fields) {
-                    Ok(None) => Err(Error::Invalid("early rejection")),
-                    result => result,
-                }
-            })
-        });
+        let message =
+            divergence(|| {
+                compare_request(head, FIELD_COUNT_LIMIT, |bytes, field_count_limit| {
+                    match wire::request(bytes, field_count_limit) {
+                        Ok(None) => Err(Error::Invalid("early rejection")),
+                        result => result,
+                    }
+                })
+            });
         assert!(message.contains("rejected as a prefix"), "{message}");
         let message = divergence(|| {
-            compare_request(b"GET / HTTP/1.1\r\n\r\n", MAX_FIELDS, accept_everything)
+            compare_request(
+                b"GET / HTTP/1.1\r\n\r\n",
+                FIELD_COUNT_LIMIT,
+                accept_everything,
+            )
         });
         assert!(
             message.contains("parser Ok(Some(18)), pipeline Err("),
             "{message}"
         );
-        let message = divergence(|| compare_request(head, MAX_FIELDS, |_, _| Ok(None)));
+        let message = divergence(|| compare_request(head, FIELD_COUNT_LIMIT, |_, _| Ok(None)));
         assert!(
             message.contains("parser Ok(None), pipeline Ok(())"),
             "{message}"
@@ -908,10 +927,10 @@ mod tests {
     /// Compare a section alone and followed by further input, which moves its
     /// last lines from the word and byte tails onto the block scan.
     fn with_and_without_more(bytes: &[u8], compare: impl Fn(&[u8], usize), more: &[u8]) {
-        compare(bytes, MAX_FIELDS);
+        compare(bytes, FIELD_COUNT_LIMIT);
         let mut continued = bytes.to_vec();
         continued.extend_from_slice(more);
-        compare(&continued, MAX_FIELDS);
+        compare(&continued, FIELD_COUNT_LIMIT);
     }
 
     fn compare_responses(bytes: &[u8]) {

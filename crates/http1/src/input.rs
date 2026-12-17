@@ -378,11 +378,11 @@ impl<R: ReadableStream> RequestReader<R> {
         limit: &'static str,
         parse: impl Fn(&[u8]) -> Result<Option<(T, usize)>, Error>,
     ) -> Result<Option<T>, Error> {
-        let max_head_bytes = self.options.max_head_bytes;
+        let head_size_limit = self.options.head_size_limit;
         let mut scanned = None;
         loop {
             let available = self.available();
-            let window = &available[..available.len().min(max_head_bytes)];
+            let window = &available[..available.len().min(head_size_limit)];
             // A trailer section can be only the empty line.
             let terminated = window.starts_with(b"\r\n")
                 || scanned.is_none_or(|scanned: usize| {
@@ -395,7 +395,7 @@ impl<R: ReadableStream> RequestReader<R> {
                 self.start += n;
                 return Ok(Some(section));
             }
-            if available.len() >= max_head_bytes {
+            if available.len() >= head_size_limit {
                 return Err(Error::Limit(limit));
             }
             if !available.is_empty() {
@@ -447,22 +447,23 @@ impl<R: ReadableStream> RequestReader<R> {
         // terminator arrives, so fragmented input costs linear work. The loop stays in this function so the parsed metadata
         // is not moved through another future's output.
         self.poisoned = true;
-        let max_head_bytes = self.options.max_head_bytes;
+        let head_size_limit = self.options.head_size_limit;
         let mut scanned = None;
         let (head, facts) = loop {
             let available = self.available();
-            let window = &available[..available.len().min(max_head_bytes)];
+            let window = &available[..available.len().min(head_size_limit)];
             let terminated = scanned.is_none_or(|scanned: usize| {
                 window[scanned..].windows(4).any(|w| w == b"\r\n\r\n")
             });
             if terminated
                 && !window.is_empty()
-                && let Some((head, facts, n)) = wire::request(window, self.options.max_fields)?
+                && let Some((head, facts, n)) =
+                    wire::request(window, self.options.field_count_limit)?
             {
                 self.start += n;
                 break (head, facts);
             }
-            if available.len() >= max_head_bytes {
+            if available.len() >= head_size_limit {
                 return Err(Error::Limit("message head"));
             }
             if !available.is_empty() {
@@ -534,10 +535,10 @@ impl<R: ReadableStream> RequestReader<R> {
     }
 
     async fn trailers(&mut self, cancellation: &Cancellation) -> Result<Fields, Error> {
-        let max_fields = self.options.max_fields;
+        let field_count_limit = self.options.field_count_limit;
         let fields = self
             .read_section(cancellation, "trailer section", |bytes| {
-                wire::trailers(bytes, max_fields)
+                wire::trailers(bytes, field_count_limit)
             })
             .await?
             .ok_or(Error::Truncated)?;
@@ -918,7 +919,7 @@ impl BodyState {
                             input.start += 2;
                             *delimiter = false;
                         }
-                        let limit = input.options.max_chunk_line_bytes;
+                        let limit = input.options.chunk_line_length_limit;
                         let line = input.line(limit, cancellation).await?;
                         let size = chunk_size(&input.available()[..line])?;
                         input.start += line;
@@ -969,7 +970,7 @@ fn try_boundary<R: ReadableStream>(
             input.start += 2;
             *delimiter = false;
         }
-        let limit = input.options.max_chunk_line_bytes;
+        let limit = input.options.chunk_line_length_limit;
         let available = input.available();
         let Some(end) = available.windows(2).position(|w| w == b"\r\n") else {
             return Ok(Boundary::Pending);
@@ -988,8 +989,8 @@ fn try_boundary<R: ReadableStream>(
     // A trailer section not yet complete is left to the waiting path, which
     // enforces its limits.
     let available = input.available();
-    let window = &available[..available.len().min(input.options.max_head_bytes)];
-    let Some((fields, n)) = wire::trailers(window, input.options.max_fields)? else {
+    let window = &available[..available.len().min(input.options.head_size_limit)];
+    let Some((fields, n)) = wire::trailers(window, input.options.field_count_limit)? else {
         return Ok(Boundary::Pending);
     };
     crate::output::validate_trailer_fields(fields.pairs())?;

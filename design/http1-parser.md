@@ -40,7 +40,7 @@ The details below match current behaviour:
 - **Field names.** One or more token characters immediately followed by `:`. Whitespace between the name and the colon is invalid (RFC 9112 §5.1).
 - **Line folding.** A field line starting with SP or HTAB is invalid. This rejects obsolete line folding (RFC 9112 §5.2) and whitespace before the first field name.
 - **Field values.** Leading and trailing SP and HTAB are removed. The remaining bytes must be HTAB, SP, VCHAR or obs-text (0x80–0xFF), which excludes NUL, other controls and DEL. An empty value is valid.
-- **Limits.** A head longer than `max_head_bytes` is `Limit("message head")`, and more than `max_fields` field lines (1,024 by default, counting every field) is `Limit("field count")`. Both are checked during the scan, so oversized input is rejected without being parsed past the limit.
+- **Limits.** A head longer than `head_size_limit` is `Limit("message head")`, and more than `field_count_limit` field lines (1,024 by default, counting every field) is `Limit("field count")`. Both are checked during the scan, so oversized input is rejected without being parsed past the limit.
 - **Request fields.** Host, Content-Length, Transfer-Encoding, Connection, Upgrade, TE, Keep-Alive and Proxy-Connection are classified during the scan, and the existing duplicate, framing, Connection-option, Host-requirement and Expect rules apply unchanged. Host must be a valid authority (RFC 9112 §3.2).
 
 ## Comparison with nginx
@@ -98,7 +98,7 @@ With 12 fields, every Base build alternates between two levels about 600 instruc
 
 ## Response heads and trailers
 
-Response heads and trailer sections are read by the same field-line parser as requests, after a status line for responses. They need no target, Host or framing classification, so their spans are converted directly into `Fields`, reserved once for the number of lines. As for requests, one `from_utf8` over the section provides every name as text. The reader parses the first non-empty read directly and otherwise waits for the terminator, and a section that does not end within `max_head_bytes` is rejected. Trailers report this as `Limit("trailer section")` rather than the previous per-line `Limit("line length")`; the bound itself, the whole section within `max_head_bytes`, is unchanged.
+Response heads and trailer sections are read by the same field-line parser as requests, after a status line for responses. They need no target, Host or framing classification, so their spans are converted directly into `Fields`, reserved once for the number of lines. As for requests, one `from_utf8` over the section provides every name as text. The reader parses the first non-empty read directly and otherwise waits for the terminator, and a section that does not end within `head_size_limit` is rejected. Trailers report this as `Limit("trailer section")` rather than the previous per-line `Limit("line length")`; the bound itself, the whole section within `head_size_limit`, is unchanged.
 
 Chunk size lines no longer pass through the strict line scan. A chunk line ends at its first CRLF, and its grammar accepts only hex digits, tokens, whitespace, `;`, `=` and quoted text that excludes controls, so it already rejects any other CR, LF or NUL.
 

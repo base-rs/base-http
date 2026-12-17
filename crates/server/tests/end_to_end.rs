@@ -672,7 +672,7 @@ fn limits_are_enforced_before_handler_admission() {
     let (served, ()) = connection_options(
         Collect::default(),
         base_http1::Options {
-            max_head_bytes: 32,
+            head_size_limit: 32,
             ..Default::default()
         },
         |mut peer, _| {

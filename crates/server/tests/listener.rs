@@ -37,7 +37,7 @@ impl<'h> Handler<'h, ServerContext> for Hello {
 fn invalid_listener_options_are_rejected_and_the_listener_closed() {
     let invalid_http1 = Options {
         http1: base_http1::Options {
-            max_head_bytes: 0,
+            head_size_limit: 0,
             ..Default::default()
         },
         ..Default::default()
