@@ -374,6 +374,7 @@ fn a_hostile_body_cannot_change_checked_text() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "leaks the input's storage, as a leaked read does")]
 fn a_leaked_read_loses_only_unread_input() {
     use std::{alloc::Layout, pin::Pin};
     // The first fragment's text is found and checked; the second's start is

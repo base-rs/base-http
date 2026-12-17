@@ -729,6 +729,28 @@ pub(crate) fn fuzz(input: &[u8]) {
     compare(bytes, &chunks, role, reading, limit, uses);
 }
 
+// Poll a read of `body` into `decoder` once, waiting, and leak it: the
+// storage lent is never returned. The fuzzer, whose runs would accumulate the
+// leaks until it ran out of memory, leaves the decoder as a leaked read does,
+// with an empty input of its read size.
+#[cfg(not(fuzzing))]
+fn leak(decoder: &mut Decoder, body: &mut Fed) {
+    let never = Cancellation::never();
+    let mut read = Box::pin(session::read(decoder, body, &never));
+    let waker = std::task::Waker::noop();
+    let poll = read
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(waker));
+    assert!(poll.is_pending());
+    std::mem::forget(read);
+}
+
+#[cfg(fuzzing)]
+fn leak(decoder: &mut Decoder, _: &mut Fed) {
+    let read_size = decoder.read_size();
+    *decoder.storage() = StreamBuffer::with_read_size(read_size);
+}
+
 /// Feed a decoder through the session layer from bodies that misbehave as the
 /// fuzzer chooses, checking that whatever they do, the decoder fails with a
 /// protocol error at most, never panics, and offers only UTF-8 as text. The
@@ -766,16 +788,7 @@ pub(crate) fn hostile(input: &[u8]) {
             waits: action & 7 == 5,
         };
         if body.waits {
-            // Polled once, waiting, and leaked: the storage lent is never
-            // returned.
-            let never = Cancellation::never();
-            let mut read = Box::pin(session::read(&mut decoder, &mut body, &never));
-            let waker = std::task::Waker::noop();
-            let poll = read
-                .as_mut()
-                .poll(&mut std::task::Context::from_waker(waker));
-            assert!(poll.is_pending());
-            std::mem::forget(read);
+            leak(&mut decoder, &mut body);
         } else {
             session::try_read(&mut decoder, &mut body).expect("read");
         }
