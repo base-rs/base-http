@@ -3,7 +3,7 @@
 
 //! What the channel's queue keeps alive: small writes from a producer's
 //! buffer are queued as copies, so the memory the queue holds stays near its
-//! byte limit rather than a block of the producer's buffer per write. The
+//! size limit rather than a block of the producer's buffer per write. The
 //! allocator counts live bytes, so this is its own test binary.
 
 use base_http::body::{BodyBuffer, BodyReader};
@@ -53,7 +53,7 @@ const WRITES: usize = 16;
 const PIECE: usize = 64;
 
 #[test]
-fn small_writes_keep_the_queue_near_its_byte_limit() {
+fn small_writes_keep_the_queue_near_its_size_limit() {
     block_on(async {
         let never = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(LIMIT, WRITES);

@@ -23,8 +23,8 @@ pub(crate) struct Channel {
     state: Mutex<State>,
     readable: Event,
     writable: Event,
-    max_bytes: usize,
-    max_chunks: usize,
+    size_limit: usize,
+    chunk_count_limit: usize,
     length: Option<u64>,
 }
 
@@ -117,16 +117,16 @@ fn fields_length(fields: &Fields) -> usize {
 
 /// The readable half of a bounded, single-producer body.
 ///
-/// Byte limits count data and trailer name/value bytes; the chunk limit counts
-/// each piece of data queued, and trailers wait for a piece's room under it
-/// without counting against it. Data is queued without a copy, in pieces
-/// that fit the byte limit, however the writer's buffer holds it: a segment
+/// The size limit counts data and trailer name/value bytes; the chunk count
+/// limit counts each piece of data queued, and trailers wait for a piece's
+/// room under it without counting against it. Data is queued without a copy, in pieces
+/// that fit the size limit, however the writer's buffer holds it: a segment
 /// of the buffer that fits waits for room and is queued whole, and a longer
 /// one is taken in views of the same bytes. Data from the buffer's own
 /// storage is taken as [`BodyBuffer::take_front`] takes it, shared when the
 /// piece is a large part of its storage and copied otherwise, so that the
 /// storage queued pieces keep alive stays near the data they hold.
-/// Trailers larger than the byte limit are rejected rather than waiting
+/// Trailers larger than the size limit are rejected rather than waiting
 /// forever.
 /// Owners may retain additional storage. Dropping/closing the reader abandons
 /// queued data and wakes the writer. A temporarily empty open body is neither
@@ -148,18 +148,29 @@ pub struct BodyWriter {
 
 impl BodyReader {
     /// Create independently movable input/output halves. Panics for zero limits.
-    pub fn bounded(max_bytes: usize, max_chunks: usize) -> (Self, BodyWriter) {
-        Self::pair(max_bytes, max_chunks, None)
+    pub fn bounded(size_limit: usize, chunk_count_limit: usize) -> (Self, BodyWriter) {
+        Self::pair(size_limit, chunk_count_limit, None)
     }
 
     /// Declare total representation length; protocol framing checks actual size.
-    pub fn with_length(max_bytes: usize, max_chunks: usize, length: u64) -> (Self, BodyWriter) {
-        Self::pair(max_bytes, max_chunks, Some(length))
+    pub fn with_length(
+        size_limit: usize,
+        chunk_count_limit: usize,
+        length: u64,
+    ) -> (Self, BodyWriter) {
+        Self::pair(size_limit, chunk_count_limit, Some(length))
     }
 
-    fn pair(max_bytes: usize, max_chunks: usize, length: Option<u64>) -> (Self, BodyWriter) {
-        assert!(max_bytes > 0, "body byte limit must be positive");
-        assert!(max_chunks > 0, "body chunk limit must be positive");
+    fn pair(
+        size_limit: usize,
+        chunk_count_limit: usize,
+        length: Option<u64>,
+    ) -> (Self, BodyWriter) {
+        assert!(size_limit > 0, "body size limit must be positive");
+        assert!(
+            chunk_count_limit > 0,
+            "body chunk count limit must be positive"
+        );
         let channel = Arc::new(Channel {
             state: Mutex::new(State {
                 pieces: VecDeque::new(),
@@ -171,8 +182,8 @@ impl BodyReader {
             }),
             readable: Event::new(),
             writable: Event::new(),
-            max_bytes,
-            max_chunks,
+            size_limit,
+            chunk_count_limit,
             length,
         });
         (
@@ -245,11 +256,11 @@ impl ReadableBody for BodyReader {
 
 impl BodyWriter {
     /// Queue all of the buffer's data, a segment at a time, in pieces that
-    /// fit the byte limit, waiting for room as the reader takes them; when
+    /// fit the size limit, waiting for room as the reader takes them; when
     /// `end` is given, close output with its trailers once the data is
     /// queued. Capacity counts data bytes and trailer name/value bytes, plus
-    /// every queued piece against the chunk limit, which trailers wait for
-    /// room under; trailers larger than the byte limit are refused. A
+    /// every queued piece against the chunk count limit, which trailers wait for
+    /// room under; trailers larger than the size limit are refused. A
     /// cancelled or dropped write leaves what it had not queued in the
     /// buffer, and output open, and drops `end`: a caller that may retry
     /// keeps a clone of an end carrying trailers.
@@ -269,14 +280,14 @@ impl BodyWriter {
         if buffer.is_empty() && !end {
             return writable(&self.channel.lock());
         }
-        let max_bytes = self.channel.max_bytes;
-        // Trailers larger than the byte limit can never be queued, so they
+        let size_limit = self.channel.size_limit;
+        // Trailers larger than the size limit can never be queued, so they
         // are refused before any data is, and the write queues nothing.
         let trailer_length = trailers.as_ref().map_or(0, fields_length);
-        if trailer_length > max_bytes {
+        if trailer_length > size_limit {
             return Err(BodyError::ChunkTooLarge {
                 length: trailer_length,
-                limit: max_bytes,
+                limit: size_limit,
             });
         }
         loop {
@@ -291,15 +302,15 @@ impl BodyWriter {
                 trailer_length
             } else {
                 Some(buffer.data().len())
-                    .filter(|&length| length <= max_bytes)
+                    .filter(|&length| length <= size_limit)
                     .unwrap_or(1)
             };
             event_listener::listener!(self.channel.writable => listener);
             {
                 let mut state = self.channel.lock();
                 writable(&state)?;
-                let room = state.pieces.len() < self.channel.max_chunks
-                    && state.bytes <= max_bytes - needed;
+                let room = state.pieces.len() < self.channel.chunk_count_limit
+                    && state.bytes <= size_limit - needed;
                 if buffer.is_empty() && (needed == 0 || room) {
                     // The end, with any trailers.
                     state.bytes += needed;
@@ -312,7 +323,7 @@ impl BodyWriter {
                 }
                 if !buffer.is_empty() && room {
                     let piece = buffer
-                        .take_front(max_bytes - state.bytes)
+                        .take_front(size_limit - state.bytes)
                         .expect("a buffer with data has a front segment");
                     state.bytes += piece.len();
                     state.pieces.push_back(piece);
@@ -326,7 +337,7 @@ impl BodyWriter {
     }
 
     /// Queue a copy of `bytes`, without ending the body, in pieces that fit
-    /// the byte limit, waiting for room as the reader takes them. A cancelled
+    /// the size limit, waiting for room as the reader takes them. A cancelled
     /// write may have queued part of them.
     pub async fn write_all(
         &mut self,
@@ -335,14 +346,14 @@ impl BodyWriter {
     ) -> Result<(), BodyError> {
         cancellation.check()?;
         writable(&self.channel.lock())?;
-        let max_bytes = self.channel.max_bytes;
+        let size_limit = self.channel.size_limit;
         while !bytes.is_empty() {
             event_listener::listener!(self.channel.writable => listener);
             {
                 let mut state = self.channel.lock();
                 writable(&state)?;
-                if state.pieces.len() < self.channel.max_chunks && state.bytes < max_bytes {
-                    let n = bytes.len().min(max_bytes - state.bytes);
+                if state.pieces.len() < self.channel.chunk_count_limit && state.bytes < size_limit {
+                    let n = bytes.len().min(size_limit - state.bytes);
                     state.bytes += n;
                     state
                         .pieces
