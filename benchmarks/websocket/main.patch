@@ -461,7 +461,7 @@ index 00000000..702d5c41
 +    pub fn new(limit: usize, validate: bool) -> Self {
 +        assert!(validate, "main's decoder always checks text");
 +        Self {
-+            decoder: Decoder::new(Role::Server).with_message_limit(limit),
++            decoder: Decoder::new(Role::Server).with_message_size_limit(limit),
 +            buffer: BodyBuffer::new(),
 +            kept: Vec::new(),
 +            next: 0,

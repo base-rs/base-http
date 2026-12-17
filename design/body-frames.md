@@ -481,7 +481,7 @@ Decided by the user on 2026-12-15, the fourth step's open decision 6, as propose
 
 ### Unchecked text as a variant of its own
 
-Decided by the user on 2026-12-15, as proposed that day for decision 3's option: text the decoder did not check is offered as new variants, `Message::UncheckedText(&[u8])` and `Payload::UncheckedText(&[u8])`, with the option named `with_text_validation(bool)` and read with `validates_text()`. A variant of its own keeps a text message's kind, so a session still answers text with text and knows to check it, and a `match` that handled `Text` cannot take unchecked bytes for checked text by mistake; `Binary` would lose the kind, and `Text` with bytes would change every reader of checked text. The name follows the builder's `with_message_limit` and `with_read_size`. Adding variants to the exhaustive enums breaks code matching them, which the crate, unpublished, can still do.
+Decided by the user on 2026-12-15, as proposed that day for decision 3's option: text the decoder did not check is offered as new variants, `Message::UncheckedText(&[u8])` and `Payload::UncheckedText(&[u8])`, with the option named `with_text_validation(bool)` and read with `validates_text()`. A variant of its own keeps a text message's kind, so a session still answers text with text and knows to check it, and a `match` that handled `Text` cannot take unchecked bytes for checked text by mistake; `Binary` would lose the kind, and `Text` with bytes would change every reader of checked text. The name follows the builder's `with_message_size_limit` and `with_read_size`. Adding variants to the exhaustive enums breaks code matching them, which the crate, unpublished, can still do.
 
 ### One unsafe function for text checked once
 

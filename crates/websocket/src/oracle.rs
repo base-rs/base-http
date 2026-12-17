@@ -31,7 +31,7 @@ use tungstenite::protocol::{Role as TheirRole, WebSocket, WebSocketConfig};
 use crate::{
     session,
     wire::{
-        CloseFrame, DEFAULT_MESSAGE_LIMIT, Decoder, Event, Message, MessageKind, Payload, Role,
+        CloseFrame, DEFAULT_MESSAGE_SIZE_LIMIT, Decoder, Event, Message, MessageKind, Payload, Role,
     },
 };
 
@@ -624,7 +624,7 @@ pub(crate) fn compare(
 ) {
     let limited = matches!(reading, Reading::Messages);
     let decoder = Decoder::new(role)
-        .with_message_limit(if limited { limit } else { usize::MAX })
+        .with_message_size_limit(if limited { limit } else { usize::MAX })
         .with_text_validation(uses.validate)
         .with_read_size(64);
     let ours = ours(decoder, chunks, reading, uses);

@@ -164,7 +164,7 @@ fn a_small_message_kept_is_copied() {
 fn a_header_alone_commits_at_most_a_step() {
     let mut encoder = Encoder::new(Role::Client);
     let header = encoder.data(MessageKind::Binary, true, 1 << 40, Some([1, 2, 3, 4]));
-    let mut decoder = Decoder::new(Role::Server).with_message_limit(usize::MAX);
+    let mut decoder = Decoder::new(Role::Server).with_message_size_limit(usize::MAX);
     decoder.input().extend(header.as_ref());
     assert!(!decoder.decode_message().unwrap());
     let input = decoder.input();
@@ -459,7 +459,7 @@ fn headers_and_control_frames_between_fragments_do_not_grow_the_input() {
             wire.extend(&filler);
         }
         wire.extend(plain(FIN | CONTINUATION, last));
-        let mut decoder = Decoder::new(Role::Client).with_message_limit(16);
+        let mut decoder = Decoder::new(Role::Client).with_message_size_limit(16);
         let mut text: Vec<u8> = Vec::new();
         let (mut pings, mut largest) = (0, 0);
         for chunk in wire.chunks(64 * 1024) {

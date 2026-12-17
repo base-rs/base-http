@@ -378,7 +378,7 @@ fn messages_over_the_limit_fail_with_1009() {
     let decoder = || Decoder::new(Role::Client).with_message_size_limit(10);
     // One frame announcing more than the limit fails at its header.
     let mut one = decoder();
-    assert_eq!(one.message_limit(), 10);
+    assert_eq!(one.message_size_limit(), 10);
     one.input().extend(&raw(FIN | BINARY, &[0; 11], None)[..2]);
     let failure = one.next_message().unwrap_err();
     assert_eq!(failure.code(), CloseCode::MESSAGE_TOO_BIG);
@@ -456,7 +456,7 @@ fn the_decoder_describes_itself() {
     assert_eq!(decoder.role(), Role::Server);
     assert_eq!(
         format!("{decoder:?}"),
-        "Decoder { role: Server, message_limit: 16777216, validates_text: true, closed: false, failed: None, .. }"
+        "Decoder { role: Server, message_size_limit: 16777216, validates_text: true, closed: false, failed: None, .. }"
     );
 }
 

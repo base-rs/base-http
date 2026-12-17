@@ -39,7 +39,7 @@ impl Session {
     pub fn new(limit: usize, validate: bool) -> Self {
         Self {
             decoder: Decoder::new(Role::Server)
-                .with_message_limit(limit)
+                .with_message_size_limit(limit)
                 .with_text_validation(validate),
             kept: Vec::new(),
             next: 0,

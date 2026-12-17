@@ -172,7 +172,7 @@ fn frozen_text_is_copied_when_the_input_must_move() {
 fn a_frame_larger_than_the_step_makes_room_a_step_at_a_time() {
     let content = text(600 * 1024);
     let wire = frame(0x81, content.as_bytes());
-    let mut decoder = Decoder::new(Role::Client).with_message_limit(1 << 20);
+    let mut decoder = Decoder::new(Role::Client).with_message_size_limit(1 << 20);
     let mut found = None;
     for piece in wire.chunks(64 * 1024) {
         decoder.input().extend(piece);

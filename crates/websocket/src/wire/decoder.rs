@@ -6,7 +6,7 @@ use std::{fmt, mem, str};
 use base_buffer::{SharedBytes, StreamBuffer};
 
 use super::{
-    ControlKind, DEFAULT_MESSAGE_LIMIT, MAX_CONTROL_PAYLOAD, MessageKind, ProtocolError, Role,
+    ControlKind, DEFAULT_MESSAGE_SIZE_LIMIT, CONTROL_PAYLOAD_SIZE_LIMIT, MessageKind, ProtocolError, Role,
     close::{CloseCode, CloseFrame, parse_close},
     error::fail,
     frame::{BINARY, CLOSE, CONTINUATION, Header, PING, PONG, TEXT},
@@ -191,7 +191,7 @@ enum Ready {
 pub struct Decoder {
     role: Role,
     // The limit on assembled messages, and whether text is checked.
-    limit: usize,
+    message_size_limit: usize,
     validate: bool,
     input: StreamBuffer,
     state: State,
@@ -251,11 +251,11 @@ pub struct Decoder {
 impl Decoder {
     /// A decoder for the frames `role` receives, reading 16 KiB at a time,
     /// checking text and assembling messages of up to
-    /// [`DEFAULT_MESSAGE_LIMIT`] bytes.
+    /// [`DEFAULT_MESSAGE_SIZE_LIMIT`] bytes.
     pub fn new(role: Role) -> Self {
         Self {
             role,
-            limit: DEFAULT_MESSAGE_LIMIT,
+            message_size_limit: DEFAULT_MESSAGE_SIZE_LIMIT,
             validate: true,
             input: StreamBuffer::new(),
             state: State::Header,
@@ -288,8 +288,8 @@ impl Decoder {
     /// Limit the messages [`decode_message`](Self::decode_message) assembles
     /// to `limit` bytes. Pieces read with
     /// [`decode_event`](Self::decode_event) are not limited.
-    pub fn with_message_limit(mut self, limit: usize) -> Self {
-        self.limit = limit;
+    pub fn with_message_size_limit(mut self, limit: usize) -> Self {
+        self.message_size_limit = limit;
         self
     }
 
@@ -325,8 +325,8 @@ impl Decoder {
     }
 
     /// The limit on assembled messages, in bytes.
-    pub fn message_limit(&self) -> usize {
-        self.limit
+    pub fn message_size_limit(&self) -> usize {
+        self.message_size_limit
     }
 
     /// The room a read into the input is offered.
@@ -368,8 +368,8 @@ impl Decoder {
     pub(crate) fn retains_little(&self) -> bool {
         let bound = self.held
             + self.held.max(self.input.read_size())
-            + super::frame::MAX_HEADER
-            + MAX_CONTROL_PAYLOAD;
+            + super::frame::HEADER_SIZE_LIMIT
+            + CONTROL_PAYLOAD_SIZE_LIMIT;
         self.failed.is_some() || self.state == State::Closed || self.input.len() <= bound
     }
 
@@ -787,7 +787,7 @@ impl Decoder {
             || header.reserved != 0
             || header.mask.is_some() != (self.role == Role::Server)
             || header.length > (data.len() - size) as u64
-            || (assembling && header.length > self.limit as u64)
+            || (assembling && header.length > self.message_size_limit as u64)
         {
             return None;
         }
@@ -892,7 +892,7 @@ impl Decoder {
                     self.make_room_for_frame();
                 }
             }
-            if assembling && self.message_length > self.limit as u64 {
+            if assembling && self.message_length > self.message_size_limit as u64 {
                 // Its headers were read as pieces, without the limit.
                 return Err(too_big());
             }
@@ -995,7 +995,7 @@ impl Decoder {
             return Ok(false);
         }
         let length = header.length as usize;
-        if assembling && length > self.limit {
+        if assembling && length > self.message_size_limit {
             return Err(too_big());
         }
         let payload = &mut self.input.data_mut()[size..size + length];
@@ -1260,7 +1260,7 @@ impl Decoder {
                 if !header.fin {
                     return Err(ProtocolError::protocol("fragmented control frame"));
                 }
-                if header.length > MAX_CONTROL_PAYLOAD as u64 {
+                if header.length > CONTROL_PAYLOAD_SIZE_LIMIT as u64 {
                     return Err(ProtocolError::protocol(
                         "control frame payload over 125 bytes",
                     ));
@@ -1295,7 +1295,7 @@ impl Decoder {
             }
         };
         self.message_length = self.message_length.saturating_add(header.length);
-        if assembling && self.message_length > self.limit as u64 {
+        if assembling && self.message_length > self.message_size_limit as u64 {
             return Err(too_big());
         }
         self.kind = kind;
@@ -1388,7 +1388,7 @@ impl fmt::Debug for Decoder {
         formatter
             .debug_struct("Decoder")
             .field("role", &self.role)
-            .field("message_limit", &self.limit)
+            .field("message_size_limit", &self.message_size_limit)
             .field("validates_text", &self.validate)
             .field("closed", &self.is_closed())
             .field("failed", &self.failed)
