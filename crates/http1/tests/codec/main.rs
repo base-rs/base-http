@@ -647,9 +647,9 @@ fn incoming_fixed_and_chunked_bodies_leave_the_next_request_intact_at_every_frag
 }
 
 /// Read up to three requests, describing each outcome.
-fn outcomes(bytes: &'static [u8], step: usize, max_head_bytes: usize) -> Vec<String> {
+fn outcomes(bytes: &'static [u8], step: usize, head_size_limit: usize) -> Vec<String> {
     let options = base_http1::Options {
-        max_head_bytes,
+        head_size_limit,
         read_size: 4096,
         ..Default::default()
     };
@@ -682,10 +682,10 @@ fn request_heads_are_read_identically_at_every_fragment_size_and_head_limit() {
         b"",
     ];
     for stream in streams {
-        for max_head_bytes in [16, 26, 27, 28, 29, 60, 105, 106, 1000] {
-            let expected = outcomes(stream, usize::MAX, max_head_bytes);
+        for head_size_limit in [16, 26, 27, 28, 29, 60, 105, 106, 1000] {
+            let expected = outcomes(stream, usize::MAX, head_size_limit);
             for step in 1..stream.len() {
-                let fragmented = outcomes(stream, step, max_head_bytes);
+                let fragmented = outcomes(stream, step, head_size_limit);
                 // An invalid byte is reported as soon as it is read, while a
                 // fragmented head may instead end or reach the limit first.
                 let last = expected.len() - 1;
@@ -1574,9 +1574,9 @@ fn configured_field_limits_work_below_and_above_stack_capacity_in_both_direction
                     .into_bytes()
                     .into_boxed_slice(),
             );
-            for max_fields in [count - 1, count] {
+            for field_count_limit in [count - 1, count] {
                 let options = base_http1::Options {
-                    max_fields,
+                    field_count_limit,
                     ..Default::default()
                 };
                 let mut input = RequestReader::new(
@@ -1588,7 +1588,7 @@ fn configured_field_limits_work_below_and_above_stack_capacity_in_both_direction
                 )
                 .unwrap();
                 let result = input.read_request(&Cancellation::never()).await;
-                if max_fields == count {
+                if field_count_limit == count {
                     assert_eq!(result.unwrap().unwrap().0.fields.len(), count - 1);
                 } else {
                     assert!(matches!(result, Err(Error::Limit("field count"))));
@@ -1608,7 +1608,7 @@ fn configured_field_limits_work_below_and_above_stack_capacity_in_both_direction
                         &Cancellation::never(),
                     )
                     .await;
-                if max_fields == count {
+                if field_count_limit == count {
                     assert_eq!(result.unwrap().fields.len(), count - 1);
                 } else {
                     assert!(matches!(result, Err(Error::Limit("field count"))));
@@ -1622,7 +1622,7 @@ fn configured_field_limits_work_below_and_above_stack_capacity_in_both_direction
 // requests (Host included), responses (Content-Length included) and trailers.
 #[test]
 fn default_field_limit_admits_1024_fields_per_section() {
-    assert_eq!(base_http1::Options::default().max_fields, 1024);
+    assert_eq!(base_http1::Options::default().field_count_limit, 1024);
     block_on(async {
         for count in [1024, 1025] {
             let fields = "a: b\r\n".repeat(count - 1);

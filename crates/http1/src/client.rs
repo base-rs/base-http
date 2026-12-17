@@ -377,13 +377,13 @@ impl<R: ReadableStream> ResponseReader<R> {
         if !self.is_reusable() {
             return Err(Error::Invalid("response input is not reusable"));
         }
-        let max_fields = self.input.options.max_fields;
+        let field_count_limit = self.input.options.field_count_limit;
         let (head, controls) = loop {
             self.input.poisoned = true;
             let (head, controls) = self
                 .input
                 .read_section(cancellation, "message head", |bytes| {
-                    wire::response(bytes, max_fields)
+                    wire::response(bytes, field_count_limit)
                         .map(|parsed| parsed.map(|(head, controls, end)| ((head, controls), end)))
                 })
                 .await?

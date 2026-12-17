@@ -37,7 +37,7 @@ struct Frames {
 // One stream's outgoing DATA frames.
 struct DataWriter {
     stream: u32,
-    max_frame: usize,
+    frame_size_limit: usize,
     buffer: BodyBuffer,
     // Payload read but not yet framed, which a window too small left behind.
     pending: SharedBytesList,
@@ -48,10 +48,10 @@ struct DataWriter {
 }
 
 impl DataWriter {
-    fn new(stream: u32, max_frame: usize) -> Self {
+    fn new(stream: u32, frame_size_limit: usize) -> Self {
         Self {
             stream,
-            max_frame,
+            frame_size_limit,
             buffer: BodyBuffer::new(),
             pending: SharedBytesList::new(),
             ended: false,
@@ -93,7 +93,7 @@ impl DataWriter {
         while !self.pending.is_empty() && *window > 0 {
             let piece = self
                 .pending
-                .take_front(self.max_frame.min(*window))
+                .take_front(self.frame_size_limit.min(*window))
                 .expect("pending data");
             *window -= piece.len();
             let last = self.ended && self.pending.is_empty() && self.trailers.is_none();
@@ -163,10 +163,10 @@ fn parse(mut wire: &[u8], stream: u32) -> Vec<(Vec<u8>, bool)> {
 // and writes what was framed in one vectored write.
 fn send<B: ReadableBody>(
     mut body: B,
-    max_frame: usize,
+    frame_size_limit: usize,
     grant: usize,
 ) -> (Vec<(Vec<u8>, bool)>, usize) {
-    let mut writer = DataWriter::new(3, max_frame);
+    let mut writer = DataWriter::new(3, frame_size_limit);
     let mut wire = Vec::new();
     let mut writes = 0;
     let mut window = 0;
@@ -204,25 +204,29 @@ fn bytes(length: usize) -> Vec<u8> {
 #[test]
 fn data_frames_follow_the_window_and_end_the_stream_with_the_last() {
     let data = bytes(100_000);
-    for (max_frame, grant) in [
+    for (frame_size_limit, grant) in [
         (16_384, 65_535),
         (16_384, 1000),
         (100, 70),
         (16_384, 1 << 20),
     ] {
         let body = BufferedBody::new([data[..60_000].to_vec(), data[60_000..].to_vec()]);
-        let (frames, writes) = send(body, max_frame, grant);
+        let (frames, writes) = send(body, frame_size_limit, grant);
         let received: Vec<u8> = frames
             .iter()
             .flat_map(|(payload, _)| payload.clone())
             .collect();
         assert!(
             received == data,
-            "frame {max_frame}, grant {grant}: {} of {} bytes",
+            "frame {frame_size_limit}, grant {grant}: {} of {} bytes",
             received.len(),
             data.len()
         );
-        assert!(frames.iter().all(|(payload, _)| payload.len() <= max_frame));
+        assert!(
+            frames
+                .iter()
+                .all(|(payload, _)| payload.len() <= frame_size_limit)
+        );
         // Only the last DATA frame ends the stream.
         let ends: Vec<bool> = frames.iter().map(|(_, end)| *end).collect();
         assert_eq!(ends.iter().filter(|end| **end).count(), 1);

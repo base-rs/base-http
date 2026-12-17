@@ -64,7 +64,7 @@ def main():
                 item['paired'][name+'_vs_'+other]={}
                 for metric in metrics:
                     values=[100*(x[metric]/y[metric]-1) for x,y in zip(g,h)]
-                    item['paired'][name+'_vs_'+other][metric]={'median_percent':statistics.median(values),'min_percent':min(values),'max_percent':max(values),'values_percent':values}
+                    item['paired'][name+'_vs_'+other][metric]={'median_percent':statistics.median(values),'minimum_percent':min(values),'maximum_percent':max(values),'values_percent':values}
         summary.append(item)
     (a.output/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
     print(json.dumps(summary,indent=2),flush=True)

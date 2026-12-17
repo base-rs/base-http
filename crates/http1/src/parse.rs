@@ -243,11 +243,11 @@ pub(crate) struct Lines<'a> {
 }
 
 impl<'a> Lines<'a> {
-    pub(crate) fn new(bytes: &'a [u8], at: usize, max_fields: usize) -> Self {
+    pub(crate) fn new(bytes: &'a [u8], at: usize, field_count_limit: usize) -> Self {
         Self {
             bytes,
             at,
-            remaining: max_fields,
+            remaining: field_count_limit,
         }
     }
 

@@ -37,13 +37,13 @@ impl<'h> Handler<'h, ServerContext> for Hello {
 fn invalid_listener_options_are_rejected_and_the_listener_closed() {
     let invalid_http1 = Options {
         http1: base_http1::Options {
-            max_head_bytes: 0,
+            head_size_limit: 0,
             ..Default::default()
         },
         ..Default::default()
     };
     let zero_connections = Options {
-        max_connections: 0,
+        connection_count_limit: 0,
         ..Default::default()
     };
     for (options, message) in [
@@ -100,7 +100,7 @@ fn listener_at_its_connection_limit_accepts_again_after_a_connection_completes()
             result
         });
         let options = Options {
-            max_connections: 1,
+            connection_count_limit: 1,
             ..Default::default()
         };
         let statistics = base_http_server::Server::new(

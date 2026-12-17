@@ -54,7 +54,7 @@ fn opens_beyond_the_request_limit_or_after_closing_are_rejected() {
         assert!(remainder(&mut stream).is_empty());
     });
     let options = Options {
-        max_requests: 1,
+        request_count_limit: 1,
         ..Default::default()
     };
     run_endpoint(Endpoint::new(address), options, async |client| {

@@ -11,7 +11,7 @@ use std::{convert::Infallible, io::Read};
 
 fn failing() -> ServerFixture {
     ServerFixture::new().server_options(base_http_server::Options {
-        max_connections: 0,
+        connection_count_limit: 0,
         ..Default::default()
     })
 }

@@ -95,7 +95,7 @@ pub struct Options {
     pub protocols: base_http_protocol::HttpProtocols,
     /// Bound accepted requests, including those still uploading and unread
     /// responses.
-    pub max_requests: usize,
+    pub request_count_limit: usize,
     /// Disable Nagle's algorithm on each TCP connection, so small writes such
     /// as streamed frames are not held back waiting for acknowledgement. This
     /// is a best-effort latency hint: a socket that rejects it remains usable.
@@ -129,7 +129,7 @@ impl Default for Options {
             pool: base_pool::Options::default(),
             http1: base_http1::Options::default(),
             protocols: base_http_protocol::HttpProtocols::default(),
-            max_requests: 1024,
+            request_count_limit: 1024,
             tcp_nodelay: true,
             close_time: Duration::from_secs(2),
         }
@@ -139,7 +139,7 @@ impl Options {
     pub fn validate(&self) -> Result<(), Error> {
         self.pool.validate()?;
         self.http1.validate()?;
-        if self.max_requests == 0 {
+        if self.request_count_limit == 0 {
             return Err(Error::InvalidOptions);
         }
         Ok(())

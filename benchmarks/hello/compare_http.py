@@ -81,7 +81,7 @@ def main():
         values = [row['requests_per_second'] for row in rows]
         summary[name] = {
             'median_requests_per_second': statistics.median(values),
-            'min_requests_per_second': min(values), 'max_requests_per_second': max(values),
+            'requests_per_second_minimum': min(values), 'requests_per_second_maximum': max(values),
             'median_p99_ms': statistics.median(row['latency_p99_ms'] for row in rows),
             'median_cpu_percent': statistics.median(row['server_cpu_percent_one_core'] for row in rows),
             'errors': sum(row['errors'] for row in rows),

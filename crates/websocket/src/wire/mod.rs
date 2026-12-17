@@ -12,7 +12,8 @@
 //!   read: pieces of messages as [`Event`]s, borrowed from the chunk, or whole
 //!   [`Message`]s, assembled when they span frames or chunks. It unmasks payload
 //!   in place, checks text as UTF-8 as it arrives, and enforces RFC 6455's rules
-//!   and a message limit, failing with the close code each violation calls for.
+//!   and a message size limit, failing with the close code each violation calls
+//!   for.
 //! - An [`Encoder`] writes frame headers, as [`FrameHeader`] values that are
 //!   body data without allocating. [`apply_mask`] masks a client's payload in
 //!   place, and [`mask_into`] copies a borrowed one once while masking it.
@@ -67,8 +68,8 @@ pub enum ControlKind {
     Pong,
 }
 
-/// The default limit on a message the [`Decoder`] assembles: 16 MiB.
-pub const DEFAULT_MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
+/// The default size limit on a message the [`Decoder`] assembles: 16 MiB.
+pub const DEFAULT_MESSAGE_SIZE_LIMIT: usize = 16 * 1024 * 1024;
 
-/// The largest payload of a control frame.
-pub const MAX_CONTROL_PAYLOAD: usize = 125;
+/// The size limit on a control frame's payload, in bytes.
+pub const CONTROL_PAYLOAD_SIZE_LIMIT: usize = 125;

@@ -26,7 +26,9 @@ use std::{
 
 use tungstenite::protocol::{Role as TheirRole, WebSocket, WebSocketConfig};
 
-use crate::wire::{CloseFrame, DEFAULT_MESSAGE_LIMIT, Decoder, Event, Message, MessageKind, Role};
+use crate::wire::{
+    CloseFrame, DEFAULT_MESSAGE_SIZE_LIMIT, Decoder, Event, Message, MessageKind, Role,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Seen {
@@ -354,7 +356,8 @@ fn violation() -> Seen {
 /// its header.
 pub(crate) fn compare(bytes: &[u8], chunks: &[&[u8]], role: Role, reading: Reading, limit: usize) {
     let limited = matches!(reading, Reading::Messages);
-    let decoder = Decoder::new(role).with_message_limit(if limited { limit } else { usize::MAX });
+    let decoder =
+        Decoder::new(role).with_message_size_limit(if limited { limit } else { usize::MAX });
     let ours = ours(decoder, chunks, reading);
     let (model, failure) = model(bytes, role, limited.then_some(limit as u64));
     assert_eq!(
@@ -371,7 +374,7 @@ pub(crate) fn compare(bytes: &[u8], chunks: &[&[u8]], role: Role, reading: Readi
         if limited {
             limit
         } else {
-            DEFAULT_MESSAGE_LIMIT
+            DEFAULT_MESSAGE_SIZE_LIMIT
         },
     );
     let mut expected = model.seen;
@@ -424,7 +427,7 @@ pub(crate) fn fuzz(input: &[u8]) {
     let limit = if choice & 0x10 != 0 {
         usize::from(*limit)
     } else {
-        DEFAULT_MESSAGE_LIMIT
+        DEFAULT_MESSAGE_SIZE_LIMIT
     };
     let mut chunks = Vec::new();
     if *seed == 255 {
@@ -493,7 +496,7 @@ mod tests {
             .collect()
     }
 
-    const LIMIT: usize = DEFAULT_MESSAGE_LIMIT;
+    const LIMIT: usize = DEFAULT_MESSAGE_SIZE_LIMIT;
 
     #[test]
     fn the_decoders_agree_on_valid_conversations() {

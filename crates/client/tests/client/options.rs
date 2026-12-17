@@ -39,7 +39,7 @@ fn invalid_limits_are_reported_by_the_layer_that_owns_them() {
     );
     let defaults = Options::default();
     let client = [Options {
-        max_requests: 0,
+        request_count_limit: 0,
         ..defaults.clone()
     }];
     for options in client {
@@ -52,7 +52,7 @@ fn clients_reject_invalid_options_before_construction() {
     let scheduler = NativeScheduler::new().unwrap();
     let endpoint = Endpoint::new("127.0.0.1:1".parse().unwrap());
     let options = Options {
-        max_requests: 0,
+        request_count_limit: 0,
         ..Default::default()
     };
     assert!(matches!(

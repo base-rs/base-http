@@ -186,7 +186,7 @@ def root_modes(source):
         source, '        Some(backend @ ("base-tokio" ',
         '''        Some(mode @ ("base-root" | "base-reactor")) => {
             let scheduler = NativeScheduler::with_options(NativeOptions {
-                workers: 1, threads: 1, capacity: MAX_CONNECTIONS,
+                workers: 1, threads: 1, capacity: CONNECTION_COUNT_LIMIT,
                 ..Default::default()
             })?;
             let result = if mode == "base-reactor" {
@@ -204,7 +204,7 @@ def root_modes(source):
 def owned_mode(source):
     return replace_once(source, '        Some("base-native") => {', '''        Some("base-owned") => {
             let selector = base_scheduler_selector::ReadinessSelector::with_options(
-                base_scheduler_selector::SelectorOptions { threads: 1, capacity: MAX_CONNECTIONS }
+                base_scheduler_selector::SelectorOptions { threads: 1, capacity: CONNECTION_COUNT_LIMIT }
             )?;
             let scheduler = Arc::new(NativeScheduler::with_drivers(
                 selector, vec![base_scheduler_selector::owned_reactor::Driver::new()?],
@@ -427,8 +427,8 @@ def main():
         group = [row for row in samples if row["variant"] == variant and row["backend"] == backend]
         summary.append({
             "variant": variant, "backend": backend,
-            "requests_per_second_min": min(row["requests_per_second"] for row in group),
-            "requests_per_second_max": max(row["requests_per_second"] for row in group),
+            "requests_per_second_minimum": min(row["requests_per_second"] for row in group),
+            "requests_per_second_maximum": max(row["requests_per_second"] for row in group),
             **{key: statistics.median(row[key] for row in group) for key in (
                 "requests_per_second", "latency_p99_ms", "server_cpu_percent_one_core",
             )},

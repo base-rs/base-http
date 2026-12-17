@@ -26,7 +26,7 @@ for name in a.echo_cohorts:
         paired = {}
         for backend, reference in [('iouring-poll', 'iouring-before'), ('iouring-poll', 'native-poll'), ('iouring-poll', 'tokio')]:
             values = [100 * (x['requests_per_second'] / y['requests_per_second'] - 1) for x, y in zip(groups[backend], groups[reference])]
-            paired[backend + '_vs_' + reference] = {'median_percent': statistics.median(values), 'min_percent': min(values), 'max_percent': max(values), 'values_percent': values}
+            paired[backend + '_vs_' + reference] = {'median_percent': statistics.median(values), 'minimum_percent': min(values), 'maximum_percent': max(values), 'values_percent': values}
         results.append({'connections': connections, 'bytes': size, 'medians': {backend: statistics.median(r['requests_per_second'] for r in group) for backend, group in groups.items()}, 'paired': paired})
     report[name] = {'samples': len(rows), 'results': results}
 for name in ['http-raw', 'http']:

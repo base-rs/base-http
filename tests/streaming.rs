@@ -96,7 +96,7 @@ fn byte_capacity_blocks_until_a_consumer_releases_space() {
 fn chunk_capacity_bounds_the_pieces_a_writer_queues() {
     let cancellation = Cancellation::never();
     let (mut body, mut writer) = BodyReader::bounded(32, 1);
-    // One 4-byte piece fills the chunk limit.
+    // One 4-byte piece fills the chunk count limit.
     block_on(writer.write_all(b"abcd", &cancellation)).unwrap();
     let wakes = Arc::new(WakeCount::default());
     // A second piece must wait for the reader to take the first.
@@ -110,7 +110,7 @@ fn chunk_capacity_bounds_the_pieces_a_writer_queues() {
 }
 
 #[test]
-fn data_larger_than_the_byte_limit_is_queued_in_pieces_that_fit() {
+fn data_larger_than_the_size_limit_is_queued_in_pieces_that_fit() {
     block_on(async {
         let cancellation = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(2, 1);

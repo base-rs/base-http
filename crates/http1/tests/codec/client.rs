@@ -917,7 +917,7 @@ async fn read_error(bytes: &'static [u8], request: &RequestMetadata) -> Error {
 #[test]
 fn response_readers_validate_their_limits() {
     let options = Options {
-        max_fields: 0,
+        field_count_limit: 0,
         ..Options::default()
     };
     assert!(matches!(
@@ -1063,7 +1063,7 @@ fn an_http_10_request_persists_only_when_it_asks_to() {
 #[test]
 fn a_response_head_beyond_the_head_limit_is_rejected() {
     let options = Options {
-        max_head_bytes: 16,
+        head_size_limit: 16,
         ..Options::default()
     };
     let mut reader = ResponseReader::new(

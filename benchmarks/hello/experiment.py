@@ -196,8 +196,8 @@ def main():
         group = [row for row in samples if row["variant"] == variant and row["backend"] == backend]
         summary.append({
             "variant": variant, "backend": backend,
-            "requests_per_second_min": min(row["requests_per_second"] for row in group),
-            "requests_per_second_max": max(row["requests_per_second"] for row in group),
+            "requests_per_second_minimum": min(row["requests_per_second"] for row in group),
+            "requests_per_second_maximum": max(row["requests_per_second"] for row in group),
             **{key: statistics.median(row[key] for row in group) for key in (
                 "requests_per_second", "latency_p99_ms", "server_cpu_percent_one_core",
             )},

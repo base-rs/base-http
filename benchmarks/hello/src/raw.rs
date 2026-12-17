@@ -4,7 +4,7 @@
 //! Diagnostic controls: one read of arbitrary bytes, then one fixed response write.
 //! These deliberately do not implement HTTP request framing or connection policy.
 
-use super::{MAX_CONNECTIONS, Result, connection_finished, ready};
+use super::{CONNECTION_COUNT_LIMIT, Result, connection_finished, ready};
 use base_scheduler::{
     Cancellation, SocketAccept, SocketClose, SocketRegistration, SocketSetOption,
     SocketStreamReader, SocketStreamReading, SocketStreamWriter, SocketStreamWriting, TcpNoDelay,
@@ -106,7 +106,7 @@ where
     let cancellation = Cancellation::never();
     let mut connections = FuturesUnordered::new();
     loop {
-        if connections.len() == MAX_CONNECTIONS {
+        if connections.len() == CONNECTION_COUNT_LIMIT {
             connection_finished(connections.next().await.unwrap());
             continue;
         }
@@ -189,7 +189,7 @@ where
         let cancellation = Cancellation::never();
         let mut connections = FuturesUnordered::new();
         loop {
-            if connections.len() == MAX_CONNECTIONS {
+            if connections.len() == CONNECTION_COUNT_LIMIT {
                 task_finished(connections.next().await.unwrap());
                 continue;
             }
@@ -227,7 +227,7 @@ pub async fn tokio_server<const CONNECTION_TASKS: bool>() -> Result<()> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let mut connections = FuturesUnordered::new();
     loop {
-        if connections.len() == MAX_CONNECTIONS {
+        if connections.len() == CONNECTION_COUNT_LIMIT {
             connection_finished(connections.next().await.unwrap());
             continue;
         }

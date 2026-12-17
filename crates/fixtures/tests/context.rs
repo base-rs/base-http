@@ -106,7 +106,7 @@ fn a_teardown_exceeding_its_timeout_is_forced_and_fails() {
 fn a_server_failure_fails_the_test() {
     ServerFixture::new()
         .server_options(base_http_server::Options {
-            max_connections: 0,
+            connection_count_limit: 0,
             ..Default::default()
         })
         .run(async |_| {});
@@ -151,7 +151,7 @@ fn a_raw_peer_panic_propagates() {
 fn a_test_panic_is_reported_before_a_server_failure() {
     ServerFixture::new()
         .server_options(base_http_server::Options {
-            max_connections: 0,
+            connection_count_limit: 0,
             ..Default::default()
         })
         .run(async |_| panic!("the test failed first"));

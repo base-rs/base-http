@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 //! The channel (`BodyReader`/`BodyWriter`): given data moves without a copy,
-//! a buffer's own data is queued in pieces that fit the byte limit, trailers
+//! a buffer's own data is queued in pieces that fit the size limit, trailers
 //! travel with the end, and a cancelled write leaves unqueued data in its
 //! buffer.
 
@@ -183,10 +183,10 @@ fn a_read_limit_splits_a_queued_piece_without_a_copy() {
 }
 
 #[test]
-fn own_buffer_data_is_copied_in_pieces_that_fit_the_byte_limit() {
+fn own_buffer_data_is_copied_in_pieces_that_fit_the_size_limit() {
     block_on(async {
         let cancel = Cancellation::never();
-        // A byte limit of 8 makes the writer split 20 bytes of its buffer's own
+        // A size limit of 8 makes the writer split 20 bytes of its buffer's own
         // storage into pieces of at most 8 bytes, waiting for the reader to
         // take each.
         let (mut body, mut writer) = BodyReader::bounded(8, 8);
@@ -224,7 +224,7 @@ fn own_buffer_data_is_copied_in_pieces_that_fit_the_byte_limit() {
 }
 
 #[test]
-fn given_data_that_fits_the_byte_limit_waits_for_room_and_moves_whole() {
+fn given_data_that_fits_the_size_limit_waits_for_room_and_moves_whole() {
     block_on(async {
         let cancel = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(16 * 1024, 8);
@@ -267,7 +267,7 @@ fn given_data_that_fits_the_byte_limit_waits_for_room_and_moves_whole() {
 }
 
 #[test]
-fn a_given_piece_larger_than_the_byte_limit_is_shared_in_pieces_that_fit() {
+fn a_given_piece_larger_than_the_size_limit_is_shared_in_pieces_that_fit() {
     block_on(async {
         let cancel = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(2048, 8);
@@ -308,11 +308,11 @@ fn a_given_piece_larger_than_the_byte_limit_is_shared_in_pieces_that_fit() {
 }
 
 #[test]
-fn trailers_larger_than_the_byte_limit_fail_with_chunk_too_large() {
+fn trailers_larger_than_the_size_limit_fail_with_chunk_too_large() {
     block_on(async {
         let cancel = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(4, 8);
-        // Trailers count their names and values against the byte limit.
+        // Trailers count their names and values against the size limit.
         let end = Some(End::with_trailers(trailers("x", "1234")));
         assert!(matches!(
             writer.write(&mut BodyBuffer::new(), end, &cancel).await,
@@ -347,7 +347,7 @@ fn trailers_larger_than_the_byte_limit_fail_with_chunk_too_large() {
 }
 
 #[test]
-fn write_all_queues_data_larger_than_the_byte_limit_in_pieces() {
+fn write_all_queues_data_larger_than_the_size_limit_in_pieces() {
     block_on(async {
         let cancel = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(8, 8);
@@ -521,7 +521,7 @@ fn a_cancelled_write_leaves_unqueued_data_in_the_buffer() {
     block_on(async {
         let never = Cancellation::never();
         let (mut body, mut writer) = BodyReader::bounded(8, 1);
-        // One piece fills the chunk limit, so the next write must wait.
+        // One piece fills the chunk count limit, so the next write must wait.
         writer.write_all(b"abc", &never).await.unwrap();
         let cancel = Cancellation::new();
         let mut buffer = BodyBuffer::from(vec![0u8; 2]);

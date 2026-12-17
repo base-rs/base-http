@@ -672,7 +672,7 @@ fn limits_are_enforced_before_handler_admission() {
     let (served, ()) = connection_options(
         Collect::default(),
         base_http1::Options {
-            max_head_bytes: 32,
+            head_size_limit: 32,
             ..Default::default()
         },
         |mut peer, _| {
@@ -902,7 +902,7 @@ fn listener_bounds_connections_and_joins_them_on_shutdown() {
             result
         });
         let options = base_http_server::Options {
-            max_connections: 2,
+            connection_count_limit: 2,
             ..Default::default()
         };
         let statistics = base_http_server::Server::new(

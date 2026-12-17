@@ -13,7 +13,7 @@ pub(crate) const PING: u8 = 0x9;
 pub(crate) const PONG: u8 = 0xa;
 
 // Two bytes, eight of extended length and four of mask key.
-pub(crate) const MAX_HEADER: usize = 14;
+pub(crate) const HEADER_SIZE_LIMIT: usize = 14;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Header {
