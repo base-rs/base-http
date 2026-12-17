@@ -1149,7 +1149,7 @@ impl Decoder {
     }
 
     // Make room in the input for the rest of a text frame being assembled, and
-    // a read after it, before any of it is frozen, so that the frozen pieces
+    // a read after it when fragments follow, before any of it is frozen, so that the frozen pieces
     // lie one after another and join, without a copy: room for all of it when
     // that commits no more than the step, than twice the storage the
     // connection already has, or than the last message took, all of which
@@ -1175,7 +1175,14 @@ impl Decoder {
                 .max(self.input.capacity().saturating_mul(2))
                 .max(self.assembled)
         {
-            rest.saturating_add(self.input.read_size())
+            // Fragments to come take reads after this one; a frame alone
+            // needs only its rest, and room kept beyond it would only move
+            // the data further.
+            if self.fin {
+                rest
+            } else {
+                rest.saturating_add(self.input.read_size())
+            }
         } else {
             STEP
         };
