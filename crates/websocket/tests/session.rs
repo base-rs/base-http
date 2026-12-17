@@ -305,6 +305,12 @@ fn conversation() -> Vec<u8> {
     wire
 }
 
+// Every read harmed, or, under Miri, a sample of them.
+#[cfg(not(miri))]
+const SAMPLE: usize = 1;
+#[cfg(miri)]
+const SAMPLE: usize = 5;
+
 #[test]
 fn a_hostile_body_cannot_change_checked_text() {
     let wire = conversation();
@@ -322,7 +328,7 @@ fn a_hostile_body_cannot_change_checked_text() {
         Harm::Swap,
     ];
     for step in [3, 7, 16] {
-        for at in 0..wire.len().div_ceil(step) {
+        for at in (0..wire.len().div_ceil(step)).step_by(SAMPLE) {
             for harm in harms {
                 for by_message in [true, false] {
                     let mut decoder = Decoder::new(Role::Client);

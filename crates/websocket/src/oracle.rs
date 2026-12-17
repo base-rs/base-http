@@ -1021,7 +1021,10 @@ mod tests {
         for step in [3, 11, 64] {
             let chunks: Vec<&[u8]> = wire.chunks(step).collect();
             for harmed in (0..chunks.len()).step_by(SPLITS) {
-                for action in (0u8..48).filter(|action| Some(action & 7) != LEFT_OUT) {
+                for action in (0u8..48)
+                    .step_by(SPLITS)
+                    .filter(|action| Some(action & 7) != LEFT_OUT)
+                {
                     for choice in [0x00, 0x01, 0x03, 0x83, 0x55] {
                         let mut input = vec![choice];
                         for (index, chunk) in chunks.iter().enumerate() {
