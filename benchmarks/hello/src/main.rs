@@ -97,7 +97,7 @@ where
 
 fn server_options() -> base_http_server::Options {
     base_http_server::Options {
-        max_connections: MAX_CONNECTIONS,
+        connection_count_limit: MAX_CONNECTIONS,
         ..Default::default()
     }
 }

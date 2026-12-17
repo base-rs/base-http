@@ -42,7 +42,7 @@ pub struct Options {
     pub http1: base_http1::Options,
     /// HTTP engine selection, shared by plain and encrypted establishment.
     pub protocols: base_http_protocol::HttpProtocols,
-    pub max_connections: usize,
+    pub connection_count_limit: usize,
     /// Disable Nagle's algorithm on each accepted connection, so small writes
     /// such as streamed frames are not held back waiting for acknowledgement.
     /// This is a best-effort latency hint: a socket that rejects it is still
@@ -64,8 +64,8 @@ pub struct Options {
     /// accepted is discarded, so a client that has stopped reading cannot hold
     /// the connection; `close_notify` is a courtesy, not a requirement.
     ///
-    /// A closing connection still holds its place in `max_connections`, and
-    /// a graceful stop lets connections linger too, so a stop without a
+    /// A closing connection still holds its place in `connection_count_limit`,
+    /// and a graceful stop lets connections linger too, so a stop without a
     /// deadline can take up to this long for a client that does not close.
     /// Forcing a stop ends a close at once. Zero is a hard close: ending the
     /// output gets one attempt, then the rest is discarded and the connection
@@ -81,7 +81,7 @@ impl Default for Options {
         Self {
             http1: base_http1::Options::default(),
             protocols: base_http_protocol::HttpProtocols::default(),
-            max_connections: 256,
+            connection_count_limit: 256,
             tcp_nodelay: true,
             close_time: Duration::from_secs(2),
         }
@@ -727,11 +727,11 @@ where
     let mut accept_errors = 0;
     let result = async {
         options.http1.validate()?;
-        if options.max_connections == 0 {
+        if options.connection_count_limit == 0 {
             return Err(base_http1::Error::Invalid("zero connection limit").into());
         }
         loop {
-            if connections.len() == options.max_connections {
+            if connections.len() == options.connection_count_limit {
                 record(
                     &mut statistics,
                     cancellable(connections.next(), cancellation)

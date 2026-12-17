@@ -15,7 +15,7 @@ let statistics = server.run(&scheduler, &cancellation).await?;
 ```
 
 - The endpoint decides whether connections are encrypted. `Endpoint::bind` opens, binds and listens on a TCP socket, as Async::HTTP's endpoints bind from an address, and `Endpoint::new` takes a socket already bound and listening; `with_tls`, with the `rustls` feature, takes the `rustls::ServerConfig` that `serve_tls` takes now and configures HTTP's ALPN on it as `serve_tls` does. Nothing else in the server's API names TLS.
-- `Server::run` replaces `serve` and `serve_tls`, keeping their behaviour: accept-failure handling, `Options::max_connections`, the shutdown sequence and its error precedence, and the `Statistics` it returns.
+- `Server::run` replaces `serve` and `serve_tls`, keeping their behaviour: accept-failure handling, `Options::connection_count_limit`, the shutdown sequence and its error precedence, and the `Statistics` it returns.
 - `serve_connection` and `serve_tls_connection` remain for code that accepts its own connections.
 
 ### Connection placement
@@ -34,7 +34,7 @@ scheduler.scope(async |scope| {
 });
 ```
 
-In both modes, the server's or client's supervision keeps owning admission, cancellation and joined retirement: a spawned connection counts against `max_connections` or the pool as an interleaved one does, cancellation reaches it the same way, and `run` returns only after every connection it started has retired. The direct HTTP/1 client path keeps running in its calling tasks, and the client's queued calls and deferred closing stay in its driver. A spawned connection that panics is counted as a failed connection, as a connection that fails is.
+In both modes, the server's or client's supervision keeps owning admission, cancellation and joined retirement: a spawned connection counts against `connection_count_limit` or the pool as an interleaved one does, cancellation reaches it the same way, and `run` returns only after every connection it started has retired. The direct HTTP/1 client path keeps running in its calling tasks, and the client's queued calls and deferred closing stay in its driver. A spawned connection that panics is counted as a failed connection, as a connection that fails is.
 
 Both kinds of argument implement `base-scheduler`'s `Parent`, which supplies the scheduler, through `Scope::scheduler` for a scope, and places a connection's future: returning it to be polled in place for the scheduler, spawning it into the scope otherwise. It lives in `base-scheduler` because telling a scheduler from a scope relies on `Scope` implementing no scheduler capability, which only that crate can guarantee; the user agreed on 2026-11-22. The trait is named after Async's `parent:`, which names what owns the tasks a library starts; it was `Placement` until `base-scheduler` 0.6.3, renamed as the user agreed on 2026-11-23.
 

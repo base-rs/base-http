@@ -902,7 +902,7 @@ fn listener_bounds_connections_and_joins_them_on_shutdown() {
             result
         });
         let options = base_http_server::Options {
-            max_connections: 2,
+            connection_count_limit: 2,
             ..Default::default()
         };
         let statistics = base_http_server::Server::new(
