@@ -606,7 +606,7 @@ fn busy_and_closed_clients_close_rejected_bodies() {
     });
     let scheduler = NativeScheduler::new().unwrap();
     let options = Options {
-        max_requests: 1,
+        request_count_limit: 1,
         ..Options::default()
     };
     run(&scheduler, address, options, async |client| {

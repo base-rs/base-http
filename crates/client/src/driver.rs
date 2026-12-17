@@ -368,7 +368,7 @@ where
         }),
         changed: Event::new(),
         handles: AtomicUsize::new(1),
-        limit: options.max_requests,
+        limit: options.request_count_limit,
     });
     let weak_queue = Arc::downgrade(&queue);
     let factory = Box::new(move |build, cancelled: Cancellation, lifetime: Lifetime| {

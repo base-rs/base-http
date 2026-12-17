@@ -441,7 +441,7 @@ where
             max_constructing: args.concurrency,
             max_waiters: args.concurrency * 4,
         },
-        max_requests: args.concurrency * 4,
+        request_count_limit: args.concurrency * 4,
         ..Default::default()
     };
     let (client, driver) = BaseClient::new(scheduler, endpoint, options)?;
