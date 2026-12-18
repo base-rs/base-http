@@ -5,7 +5,12 @@
 //! build: the body is read into the decoder's own input with
 //! `session::read`, which lends the input's storage to the body buffer for the
 //! read, and a message kept is taken with
-//! `take_payload`, shared where it arrived when it is large.
+//! `take_payload`, shared where it arrived when it is large, or, as
+//! `SESSION_KEEP` says, copied into a destination of the application's: `box`,
+//! a `Box<[u8]>` of its own, as the floor keeps it; `vec`, a vector of the
+//! application's for each message kept at once, reused; or `pool`, a vector
+//! taken from a pool the application keeps, moved where the message goes,
+//! and returned to the pool when it is dropped.
 //! [`main.patch`](../main.patch) replaces this file with `main`'s way: each
 //! read's data copied into a vector pushed to `main`'s decoder, and a message kept
 //! copied into a vector of its own.
@@ -29,7 +34,20 @@ pub struct Session {
     // The last messages kept, as an application queueing them for another
     // task holds a few: each replaces the oldest, which is dropped then.
     kept: Vec<SharedBytes>,
+    boxed: Vec<Box<[u8]>>,
+    owned: Vec<Vec<u8>>,
+    pool: Vec<Vec<u8>>,
+    keep: Keep,
     next: usize,
+}
+
+// Where a message kept goes.
+#[derive(Clone, Copy)]
+enum Keep {
+    Shared,
+    Boxed,
+    Owned,
+    Pooled,
 }
 
 // How many messages are kept at once.
@@ -42,8 +60,70 @@ impl Session {
                 .with_message_size_limit(limit)
                 .with_text_validation(validate),
             kept: Vec::new(),
+            boxed: Vec::new(),
+            owned: Vec::new(),
+            pool: Vec::new(),
+            keep: match std::env::var("SESSION_KEEP").as_deref() {
+                Err(_) | Ok("shared") => Keep::Shared,
+                Ok("box") => Keep::Boxed,
+                Ok("vec") => Keep::Owned,
+                Ok("pool") => Keep::Pooled,
+                Ok(other) => panic!("SESSION_KEEP={other}"),
+            },
             next: 0,
         }
+    }
+
+    // Keep what the decoder found, as `self.keep` says, returning its length.
+    fn keep(&mut self) -> usize {
+        let at = self.next;
+        self.next = (self.next + 1) % KEPT_AT_ONCE;
+        if let Keep::Shared = self.keep {
+            let kept = self.decoder.take_payload().expect("a message");
+            let length = kept.len();
+            if self.kept.len() < KEPT_AT_ONCE {
+                self.kept.push(kept);
+            } else {
+                self.kept[at] = kept;
+            }
+            return length;
+        }
+        let bytes = match self.decoder.message().expect("a message") {
+            Message::Text(text) => text.as_bytes(),
+            Message::Binary(data) | Message::UncheckedText(data) => data,
+            other => panic!("{other:?}"),
+        };
+        match self.keep {
+            Keep::Boxed => {
+                let kept: Box<[u8]> = bytes.into();
+                if self.boxed.len() < KEPT_AT_ONCE {
+                    self.boxed.push(kept);
+                } else {
+                    self.boxed[at] = kept;
+                }
+            }
+            Keep::Owned => {
+                if self.owned.len() < KEPT_AT_ONCE {
+                    self.owned.push(Vec::new());
+                }
+                let kept = &mut self.owned[at];
+                kept.clear();
+                kept.extend_from_slice(bytes);
+            }
+            Keep::Pooled => {
+                let mut kept = self.pool.pop().unwrap_or_default();
+                kept.clear();
+                kept.extend_from_slice(bytes);
+                if self.owned.len() < KEPT_AT_ONCE {
+                    self.owned.push(kept);
+                } else {
+                    let dropped = std::mem::replace(&mut self.owned[at], kept);
+                    self.pool.push(dropped);
+                }
+            }
+            Keep::Shared => unreachable!("kept above"),
+        }
+        bytes.len()
     }
 
     /// Read `body` to its end, returning the data messages and their bytes;
@@ -63,14 +143,7 @@ impl Session {
                 .unwrap();
             while self.decoder.decode_message().unwrap() {
                 if keep {
-                    let kept = self.decoder.take_payload().expect("a message");
-                    bytes += kept.len() as u64;
-                    if self.kept.len() < KEPT_AT_ONCE {
-                        self.kept.push(kept);
-                    } else {
-                        self.kept[self.next] = kept;
-                    }
-                    self.next = (self.next + 1) % KEPT_AT_ONCE;
+                    bytes += self.keep() as u64;
                 } else {
                     bytes += match self.decoder.message().expect("a message") {
                         Message::Text(text) => black_box(text).len(),
