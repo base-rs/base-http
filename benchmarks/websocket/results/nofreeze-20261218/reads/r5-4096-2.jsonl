@@ -1,0 +1,6 @@
+{"case":"text","size":65536,"messages":131584,"ns_per_message":7617.12,"gib_per_second":8.013,"allocations_per_message":0.0176}
+{"case":"text","size":1048576,"messages":8864,"ns_per_message":112853.08,"gib_per_second":8.653,"allocations_per_message":0.2820}
+{"case":"fragmented-text","size":65536,"messages":123392,"ns_per_message":8109.26,"gib_per_second":7.527,"allocations_per_message":0.0176}
+{"case":"fragmented-text","size":1048576,"messages":6720,"ns_per_message":149359.44,"gib_per_second":6.538,"allocations_per_message":0.2823}
+{"case":"binary","size":65536,"messages":130048,"ns_per_message":7697.52,"gib_per_second":7.929,"allocations_per_message":0.0176}
+{"case":"binary","size":1048576,"messages":8576,"ns_per_message":116711.22,"gib_per_second":8.367,"allocations_per_message":0.2821}

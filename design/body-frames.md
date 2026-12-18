@@ -560,9 +560,13 @@ Measured on hana on 2026-12-18, against the floor the user asked for that day, t
 
 ### Proposed: decoding several messages per call
 
+Pending the user's decision.
+
 Proposed on 2026-12-18: should the decoder offer a call that decodes every whole message the input holds, handing each to a closure, or as an iterator that borrows the decoder, keeping its cursor local and committing it to the input once? Recommended: yes, beside `decode_message` and `message`, which stay. Messages of up to 1 KiB cost 1.23–1.52 times the floor, about 60 instructions a message, which go to keeping what was found between `decode_message` and `message`, and to the input's cursor and fence checks in `data_mut` and `advance` for each message; a batch pays them once per read. The trade-off is a second way to read messages, and a closure or iterator that cannot hold a message across the next.
 
 ### Proposed: kept small messages as an owned box
+
+Pending the user's decision, measured on 2026-12-18 with a destination the application supplies, as its pipeline of buffers allocated ahead suggests: copying a message from `message()` into the application's own vector, reused, or into a vector taken from its pool, costs 17.3 and 19.6 ns for 16 bytes, against 31.7 ns for `take_payload` and 23.7 ns for a box, allocating nothing, and less than either up to 16 KiB, while `take_payload` costs least at 1 MiB, by sharing rather than copying. The current interface already allows the application's own destination, with `message()` and `extend_from_slice`; recommended: document that as the way to keep small messages, keep `take_payload` for large ones, and add nothing.
 
 Proposed on 2026-12-18: should `take_payload` hand small messages out as an owned `Box<[u8]>`, or `SharedBytes` hold small bytes without a counted block? Recommended: measure the second first. Kept messages up to 1 KiB cost 1.32–1.65 times the floor, and kept 16-byte binary 2.1% more than `main`, from the `SharedBytes` handle, 32 bytes with an owner to match on drop, and its counted block header, against a 16-byte box; a box changes `take_payload`'s type for small messages only, while an inline small representation in base-buffer keeps one type at the cost of a larger handle.
 
@@ -582,6 +586,18 @@ Decided by the user on 2026-12-18, after the floor round, superseding [freezing 
 3. **No freezing.** Copying and freezing text out of the input, the found text's bookkeeping and the check per call for consumed input are removed; the general path compares the input's length with what it holds once per call, so input consumed outside the decoder is a protocol error, never a panic. The hostile tests and fuzz target keep proving that a body changing, consuming or swapping the input, or a leaked read, yields only a protocol error or other frames, never a `&str` that is not UTF-8. base-buffer's `share_front`, `room`, `SharedBytes::try_join` and `SharedBytes::copy_from_slice` are removed before release, since nothing uses them.
 4. **Implementation costs fixed.** Whole fragments are gathered by a loop that reads each header in place, without the general path's bookkeeping; whole frames are unmasked from the key's start without working out the key's rotation, small ones inline; the mask key is read with one bounds check; and a frame waited for is not parsed again for each read.
 5. **Not yet.** Decoding several messages per call, and a cheaper form for kept messages, which now includes a destination the caller supplies, are pending the user's decision, below.
+
+### Measured without freezing
+
+Measured on hana on 2026-12-18, in the [WebSocket benchmark](../benchmarks/websocket/readme.md#results-no-freezing-hana-2026-12-18). Every case costs less than `main`. Against the previous round, every case up to 16 KiB costs less or the same, but mixed text, whose cost moved with the floor's in the same binary, and binary of every size costs the same or less; checked text of 64 KiB or more costs 2–11% more, and up to 17% more arriving in 16 KiB reads, from cache misses, since its fused pass runs once the message is whole, as decided. Binary waiting until whole, tried first, ran fewer instructions but cost 4–10% more for the same reason, and binary unmasks as it arrives again. A fast path for whole fragments brought fragmented messages from 2.1 times the floor to 1.2–1.6.
+
+### Proposed: checked text handed out as it is read
+
+Proposed on 2026-12-18, the alternative the user named should deferring cost locality: should `decode_message` hand out the pieces of a text message that spans reads, each checked within the call that reads it, as `decode_event` does, rather than assembling it and checking it once whole? Recommended: as an option the application chooses, `decode_event` itself or a reading mode that yields whole messages when they fit in what has arrived and pieces otherwise. Checked as it arrives, text is checked while in the cache, and nothing checked outlives the call, so nothing is frozen. The trade-off is that a message spanning reads arrives as pieces rather than one `&str`; an application needing it whole assembles it, a copy the in-place assembly avoids. Not measured on hana yet.
+
+### Proposed: one comparison for the input's fence
+
+Proposed on 2026-12-18, a base-buffer internal change: should `StreamBuffer` keep the offset before which its data must not be written, `split` or the end of a lent slot, in one field, so that `data_mut` tests one comparison rather than two and a match on the storage? Recommended: yes, measured first. Binary messages of 16 bytes cost 27 instructions more than the floor, of which `data_mut`'s fence takes about 8 and `advance`'s check and emptying test about 6; the rest is keeping what was found between `decode_message` and `message`, which decoding several messages per call would remove.
 
 ### Releasing the gap between fragments
 
