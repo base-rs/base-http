@@ -1119,11 +1119,13 @@ mod tests {
         hostile(&[0x01, 1, 0]);
         // Text in fragments, a read leaked while a fragment is held, then
         // more: found by the fuzzer when its leak skipped handing out the
-        // input.
-        hostile(&[
-            3, 0, 7, 1, 5, 104, 195, 169, 55, 108, 0, 7, 137, 1, 33, 0, 5, 111, 32, 0, 7, 119, 195,
-            182, 137, 1, 33, 0, 5, 7, 5, 114, 108, 100, 44, 32, 137, 0, 7, 1, 0, 0, 175,
-        ]);
+        // input. Its read leaked, it is left out under Miri, as `LEFT_OUT`.
+        if LEFT_OUT.is_none() {
+            hostile(&[
+                3, 0, 7, 1, 5, 104, 195, 169, 55, 108, 0, 7, 137, 1, 33, 0, 5, 111, 32, 0, 7, 119,
+                195, 182, 137, 1, 33, 0, 5, 7, 5, 114, 108, 100, 44, 32, 137, 0, 7, 1, 0, 0, 175,
+            ]);
+        }
     }
 
     #[test]
