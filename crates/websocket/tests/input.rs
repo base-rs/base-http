@@ -545,3 +545,32 @@ fn whole_fragments_of_every_length_are_gathered() {
         Some(Message::Text(&piece.repeat(40)))
     );
 }
+
+#[test]
+fn the_input_is_fed_by_any_reader() {
+    // Each way of reading into the input, which only adds after its data.
+    let wire = [plain(FIN | TEXT, b"one"), plain(FIN | TEXT, b"two")].concat();
+    let mut decoder = Decoder::new(Role::Client).with_read_size(4096);
+    let mut input = decoder.input();
+    assert!(input.is_empty());
+    assert_eq!(input.read_size(), 4096);
+    let spare = input.spare();
+    spare[..2].copy_from_slice(&wire[..2]);
+    input.filled(2);
+    let n = input
+        .try_read_from(3, |spare| {
+            spare.copy_from_slice(&wire[2..5]);
+            Ok::<_, ()>(3)
+        })
+        .unwrap();
+    assert_eq!(n, 3);
+    let n = futures_lite::future::block_on(input.read_from(usize::MAX, async |spare| {
+        spare[..5].copy_from_slice(&wire[5..]);
+        Ok::<_, ()>(5)
+    }))
+    .unwrap();
+    assert_eq!(n, 5);
+    assert_eq!(input.len(), wire.len());
+    assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("one")));
+    assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("two")));
+}

@@ -664,7 +664,7 @@ impl Decoder {
     fn release(&mut self) {
         match mem::replace(&mut self.ready, Ready::Nothing) {
             Ready::Nothing => {}
-            Ready::Frame { start, length, .. } => self.input.advance(start + length),
+            Ready::Frame { .. } => unreachable!("released by `quickly`"),
             Ready::Data { length, .. } => {
                 self.input.advance(length);
                 self.consumed_front(length);
