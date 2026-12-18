@@ -16,11 +16,11 @@
 //!   half the characters take two or three bytes.
 //! - `fragmented`: binary messages in four frames each.
 //! - `text-kept` and `fragmented-text`: ASCII text kept as `binary-kept` keeps
-//!   binary, and in four frames each, as the decoder's checked text is taken
-//!   out of its input as it is checked.
+//!   binary, and in four frames each.
 //!
 //! Input comes at most 256 KiB per read, as a socket's receive buffer would
-//! hold it, and the body is read 16 KiB at a time, or more where the decoder
+//! hold it, or at most `SESSION_READ_LIMIT` bytes, as a slower peer's would
+//! arrive, and the body is read 16 KiB at a time, or more where the decoder
 //! offers a large frame room. Each case prints one JSON line with nanoseconds
 //! and allocations per message and GiB per second of payload. Run it pinned
 //! to one CPU: `taskset -c 3 target/release/session [SECONDS [FILTER]]`,
@@ -94,7 +94,14 @@ const KINDS: [&str; 9] = [
 ];
 const UPGRADE: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
 
-// Input read from memory, at most `STEP` bytes per read.
+// The most a read returns: `STEP`, or `SESSION_READ_LIMIT`.
+fn read_limit() -> usize {
+    std::env::var("SESSION_READ_LIMIT")
+        .ok()
+        .map_or(STEP, |limit| limit.parse().expect("a read limit"))
+}
+
+// Input read from memory, at most `read_limit()` bytes per read.
 struct Memory<'a>(&'a [u8]);
 
 impl ReadableStream for Memory<'_> {
@@ -103,7 +110,12 @@ impl ReadableStream for Memory<'_> {
     }
 
     fn try_read_into(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let n = self.0.len().min(buffer.len()).min(STEP);
+        static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let n = self
+            .0
+            .len()
+            .min(buffer.len())
+            .min(*LIMIT.get_or_init(read_limit));
         buffer[..n].copy_from_slice(&self.0[..n]);
         self.0 = &self.0[n..];
         Ok(n)
@@ -221,7 +233,7 @@ fn measure(case: &str, budget: Duration) {
     let mut input = UPGRADE.to_vec();
     input.extend(one.repeat(count));
     let mut session = Session::new(64 << 20, validate);
-    let mut floor = floor::Floor::new(64 << 20, validate);
+    let mut floor = floor::Floor::new(64 << 20, validate).with_read_limit(read_limit());
     let measure_floor = std::env::var("SESSION_DECODER").as_deref() == Ok("floor");
     let (mut messages, mut bytes, mut elapsed) = (0u64, 0u64, Duration::ZERO);
     let mut allocations = 0;

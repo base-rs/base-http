@@ -153,7 +153,7 @@ new file mode 100644
 index 00000000..f72e7cfe
 --- /dev/null
 +++ b/src/floor.rs
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,310 @@
 +// Released under the MIT License.
 +// Copyright, 2026, by Samuel Williams.
 +
@@ -173,7 +173,7 @@ index 00000000..f72e7cfe
 +
 +use std::hint::black_box;
 +
-+// The most a read returns, as the session's transport.
++// The most a read returns, as the session's transport, unless limited.
 +const STEP: usize = 256 * 1024;
 +// The room a read is offered unless a frame needs more.
 +const READ_SIZE: usize = 16 * 1024;
@@ -184,6 +184,7 @@ index 00000000..f72e7cfe
 +
 +pub struct Floor {
 +    limit: usize,
++    read_limit: usize,
 +    validate: bool,
 +    // The input read so far: `start..end` unread.
 +    buffer: Vec<u8>,
@@ -209,6 +210,7 @@ index 00000000..f72e7cfe
 +    pub fn new(limit: usize, validate: bool) -> Self {
 +        Self {
 +            limit,
++            read_limit: STEP,
 +            validate,
 +            buffer: Vec::new(),
 +            start: 0,
@@ -219,6 +221,12 @@ index 00000000..f72e7cfe
 +            kept: Vec::new(),
 +            next: 0,
 +        }
++    }
++
++    /// Read at most `read_limit` bytes a read, as the session's transport.
++    pub fn with_read_limit(mut self, read_limit: usize) -> Self {
++        self.read_limit = read_limit;
++        self
 +    }
 +
 +    /// Read `input` to its end, returning the data messages and their bytes,
@@ -236,7 +244,7 @@ index 00000000..f72e7cfe
 +        let mut want = READ_SIZE;
 +        loop {
 +            // One read, of the room wanted, into the room after the data.
-+            let n = want.min(STEP).min(input.len() - at);
++            let n = want.min(self.read_limit).min(input.len() - at);
 +            if n == 0 {
 +                return if self.start == self.buffer.len() {
 +                    Ok((messages, bytes))
@@ -461,7 +469,7 @@ new file mode 100644
 index 00000000..f72e7cfe
 --- /dev/null
 +++ b/src/session.rs
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,369 @@
 +// Released under the MIT License.
 +// Copyright, 2026, by Samuel Williams.
 +
@@ -480,11 +488,11 @@ index 00000000..f72e7cfe
 +//!   half the characters take two or three bytes.
 +//! - `fragmented`: binary messages in four frames each.
 +//! - `text-kept` and `fragmented-text`: ASCII text kept as `binary-kept` keeps
-+//!   binary, and in four frames each, as the decoder's checked text is taken
-+//!   out of its input as it is checked.
++//!   binary, and in four frames each.
 +//!
 +//! Input comes at most 256 KiB per read, as a socket's receive buffer would
-+//! hold it, and the body is read 16 KiB at a time, or more where the decoder
++//! hold it, or at most `SESSION_READ_LIMIT` bytes, as a slower peer's would
++//! arrive, and the body is read 16 KiB at a time, or more where the decoder
 +//! offers a large frame room. Each case prints one JSON line with nanoseconds
 +//! and allocations per message and GiB per second of payload. Run it pinned
 +//! to one CPU: `taskset -c 3 target/release/session [SECONDS [FILTER]]`,
@@ -558,7 +566,14 @@ index 00000000..f72e7cfe
 +];
 +const UPGRADE: &[u8] = b"GET /chat HTTP/1.1\r\nHost: example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
 +
-+// Input read from memory, at most `STEP` bytes per read.
++// The most a read returns: `STEP`, or `SESSION_READ_LIMIT`.
++fn read_limit() -> usize {
++    std::env::var("SESSION_READ_LIMIT")
++        .ok()
++        .map_or(STEP, |limit| limit.parse().expect("a read limit"))
++}
++
++// Input read from memory, at most `read_limit()` bytes per read.
 +struct Memory<'a>(&'a [u8]);
 +
 +impl ReadableStream for Memory<'_> {
@@ -567,7 +582,12 @@ index 00000000..f72e7cfe
 +    }
 +
 +    fn try_read_into(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-+        let n = self.0.len().min(buffer.len()).min(STEP);
++        static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++        let n = self
++            .0
++            .len()
++            .min(buffer.len())
++            .min(*LIMIT.get_or_init(read_limit));
 +        buffer[..n].copy_from_slice(&self.0[..n]);
 +        self.0 = &self.0[n..];
 +        Ok(n)
@@ -685,7 +705,7 @@ index 00000000..f72e7cfe
 +    let mut input = UPGRADE.to_vec();
 +    input.extend(one.repeat(count));
 +    let mut session = Session::new(64 << 20, validate);
-+    let mut floor = floor::Floor::new(64 << 20, validate);
++    let mut floor = floor::Floor::new(64 << 20, validate).with_read_limit(read_limit());
 +    let measure_floor = std::env::var("SESSION_DECODER").as_deref() == Ok("floor");
 +    let (mut messages, mut bytes, mut elapsed) = (0u64, 0u64, Duration::ZERO);
 +    let mut allocations = 0;

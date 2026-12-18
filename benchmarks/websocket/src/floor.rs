@@ -17,7 +17,7 @@
 
 use std::hint::black_box;
 
-// The most a read returns, as the session's transport.
+// The most a read returns, as the session's transport, unless limited.
 const STEP: usize = 256 * 1024;
 // The room a read is offered unless a frame needs more.
 const READ_SIZE: usize = 16 * 1024;
@@ -28,6 +28,7 @@ const KEPT_AT_ONCE: usize = 4;
 
 pub struct Floor {
     limit: usize,
+    read_limit: usize,
     validate: bool,
     // The input read so far: `start..end` unread.
     buffer: Vec<u8>,
@@ -53,6 +54,7 @@ impl Floor {
     pub fn new(limit: usize, validate: bool) -> Self {
         Self {
             limit,
+            read_limit: STEP,
             validate,
             buffer: Vec::new(),
             start: 0,
@@ -63,6 +65,12 @@ impl Floor {
             kept: Vec::new(),
             next: 0,
         }
+    }
+
+    /// Read at most `read_limit` bytes a read, as the session's transport.
+    pub fn with_read_limit(mut self, read_limit: usize) -> Self {
+        self.read_limit = read_limit;
+        self
     }
 
     /// Read `input` to its end, returning the data messages and their bytes,
@@ -80,7 +88,7 @@ impl Floor {
         let mut want = READ_SIZE;
         loop {
             // One read, of the room wanted, into the room after the data.
-            let n = want.min(STEP).min(input.len() - at);
+            let n = want.min(self.read_limit).min(input.len() - at);
             if n == 0 {
                 return if self.start == self.buffer.len() {
                     Ok((messages, bytes))
