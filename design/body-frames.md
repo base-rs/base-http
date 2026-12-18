@@ -619,6 +619,14 @@ Decided by the user on 2026-12-18, after the no-freezing round, superseding [che
 5. **Each small fragment's record unmasked on its own.** Gone with the records; the fragment loop's key is read with one bounds check, bringing fragmented text of 16 bytes from 932 to 799 instructions a message, against the floor's 660.
 6. **Kept forms (proposal 2).** `take_payload` stays and no API is added; its documentation says that applications wanting the cheapest small kept form copy `message()` into a vector of their own, reused. Decoding several messages per call (proposal 1) stays pending.
 
+### Measured with the input append-only
+
+Measured on hana on 2026-12-18, in the [WebSocket benchmark](../benchmarks/websocket/readme.md#results-the-input-append-only-hana-2026-12-18). Every case costs less than `main`; against the previous round, every case costs the same or less, but three of 64 KiB or 1 MiB, by 1.4–2.3%, and the cache gap of checking once whole is closed. Messages arriving over many small reads cost 1.7–5.9% more than the previous round, from lending the input's room for each read.
+
+### Proposed: lending without a counted share
+
+Proposed on 2026-12-18: should base-buffer lend a decoder's room without a counted share of the storage, the lender instead marking its storage lent, and leaking rather than freeing storage it drops while a loan is out? Recommended: yes, as a lending of its own beside `lend`, if measured to remove the cost. Each read lends and takes back the input's room, about 180 instructions more than the previous round's swap of the whole input, two of them atomic operations on the storage's count, which keep a leaked loan's room alive; over reads of 4 KiB that costs 4.2–5.9%. A lender cannot be dropped while a session's read borrows the decoder, so storage dropped while lent belongs to a read that was leaked, for which leaking the storage too is what the counted share does now. The trade-off is that a loan outliving its lender by misuse, as a completion-based read abandoned after its buffer is dropped, leaks the storage rather than keeping it alive and freeing it later, which is why `lend` itself would keep its share.
+
 ### Releasing the gap between fragments
 
 Fixed on 2026-12-17, after review: the consumed headers and control frames between a held message's fragments were kept until the message was released, so a peer sending empty continuations or pings between fragments grew the input without bound. They are now released as soon as they are longer than both the held bytes and the read size, the held bytes moved forward over them first, which moves at most what is released, so copying stays proportional to what arrives. A test sends 2 MiB of empty continuations and pings between two fragments, by message and by piece, with a character split between them, and checks that the input stays within 256 KiB; the oracle checks the bound whenever the decoder needs input.

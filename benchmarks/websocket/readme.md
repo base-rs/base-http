@@ -47,6 +47,15 @@ Copies of each received byte, beyond the transport's into the connection:
 | A fragmented message | +1: into the assembly buffer | +1 for each fragment after the first, moved back over the headers before it, and 0 for one within 64 bytes of the front |
 | A message kept | +1: into a vector | 0 when at least 512 bytes and half the input's storage, shared; +1 otherwise, into a block of its own |
 
+## Results: the input append-only, hana, 2026-12-18
+
+After the user's decision that day: the decoder's input is handed out append-only, a session's read is lent only its spare room, as a base-buffer `StreamBuffer` over a loan, and text is checked as it arrives again, each message still offered whole where it lies. Measured as before, floor, this round (`r9`), the previous round's branch before freezing (`r5`) and `main` at #128, with large messages over limited reads and their cache misses. The tables are in [`results/append-only-20261218`](results/append-only-20261218): `table-aligned.md`, `table-default.md` and `extra.md`.
+
+- **Against `main`**, every case costs less, apart, kept 16-byte binary 8.2% less.
+- **Against the previous round**, every case costs less or the same, but kept binary and text of 64 KiB, 2.3% and 1.5% more, and fragmented text of 1 MiB, 1.4% more, apart. The cache gap is closed: over reads of 16 KiB, 1 MiB of text takes 38.6 k L1 and 45.9 k L2 misses a message against the previous round's 37.5 k and 45.4 k, where checking once whole took 53.3 k and 65.9 k. Mixed text costs the same as the previous round again, and so does the floor, from the same binary, 859 ns for 1 KiB against 948 ns in the last round's build: the placement effect of that build.
+- **Over limited reads**, messages arriving over many reads cost more than the previous round: 4.2–5.9% over reads of 4 KiB, apart, and 1.7–4.1% over reads of 16 KiB, apart for binary and 1 MiB of text. Each read lends the input's room and takes it back, about 180 instructions more than the previous round's swap of the whole input, two of them atomic, for the loan's counted share of the storage.
+- **Against the floor**, binary up to 1 KiB costs 1.22–1.24 times as much, text 1.18–1.32, fragmented messages up to 1 KiB 1.12–1.36, kept messages 1.30–1.43, and large messages about what the floor does, or less.
+
 ## Results: no freezing, hana, 2026-12-18
 
 After the user's decision that day: text is checked in the decode that offers it, a text message read with `decode_message` unmasked and checked in one fused pass once whole, its fragments kept masked until then, binary unmasked as it arrives, freezing removed, whole fragments gathered by a loop of their own, and whole frames unmasked from the key's start. Measured as the floor round was, floor, this round (`r8`), the previous round's branch before freezing (`r5`) and `main` at #128, with the same harness; also large messages arriving in reads of at most 4 and 16 KiB (`SESSION_READ_LIMIT`), with L1, L2 and last-level cache misses, and four ways to keep a message (`SESSION_KEEP`). The tables are in [`results/nofreeze-20261218`](results/nofreeze-20261218): `table-aligned.md`, `table-default.md` and `extra.md`.
