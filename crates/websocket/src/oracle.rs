@@ -703,6 +703,11 @@ pub(crate) fn compare(
         *expected.last_mut().unwrap() = violation();
     }
     let agreed = match (model.failure, theirs.failure) {
+        // Tungstenite checks each fragment's text once it is whole, and so
+        // may fail before what the decoder, checking only whole messages,
+        // finds first, frames or a later failure, or at a message never
+        // finished.
+        (_, Some(1007)) if early_failure == Some(1007) => expected.starts_with(&theirs.seen),
         // A bad close code is a close for tungstenite.
         (Some(_), None) if failure.close_code => {
             expected.push(violation());
@@ -715,11 +720,6 @@ pub(crate) fn compare(
         // close frame's reason before its code.
         (Some(_), Some(1009)) => theirs.seen == expected,
         (Some(_), Some(1007)) if failure.bad_reason => theirs.seen == expected,
-        // Tungstenite checks each fragment's text once it is whole, and so
-        // may fail before what the decoder, checking only whole messages,
-        // finds first, frames or a later failure, or at a message never
-        // finished.
-        (_, Some(1007)) if early_failure == Some(1007) => expected.starts_with(&theirs.seen),
         (Some(code), Some(their_code)) => code == their_code && theirs.seen == expected,
         // Pieces are not limited, but tungstenite is; it fails otherwise only
         // where the model does.
