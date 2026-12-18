@@ -1,1 +1,1 @@
-{"case":"text-mixed-unchecked","size":65536,"messages":204288,"ns_per_message":4895.66,"gib_per_second":12.467,"allocations_per_message":0.0176}
+{"case":"text-mixed-unchecked","size":65536,"messages":198144,"ns_per_message":5054.59,"gib_per_second":12.075,"allocations_per_message":0.0176}

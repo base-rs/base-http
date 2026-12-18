@@ -1,1 +1,1 @@
-{"case":"binary","size":1048576,"messages":10944,"ns_per_message":91633.15,"gib_per_second":10.657,"allocations_per_message":0.0004}
+{"case":"binary","size":1048576,"messages":10880,"ns_per_message":92130.64,"gib_per_second":10.600,"allocations_per_message":0.0004}
