@@ -803,7 +803,9 @@ impl Decoder {
                 // Text `decode_message` assembles is unmasked and checked in
                 // one pass once its message is whole, in the decode that
                 // offers it, so that nothing checked waits for a later call.
-                if assembling {
+                // Binary, which nothing checks, is unmasked as it arrives,
+                // while it is in the cache.
+                if assembling && kind == MessageKind::Text && self.validate {
                     if header.length > (self.input.len() - offset - size) as u64 {
                         // Within the limit, so within memory.
                         self.waiting = offset + size + header.length as usize;
@@ -815,11 +817,7 @@ impl Decoder {
                     if !header.fin {
                         continue;
                     }
-                    if kind == MessageKind::Text && self.validate {
-                        self.finish_text()?;
-                    } else {
-                        self.unmask_held();
-                    }
+                    self.finish_text()?;
                     self.end_message();
                     self.ready = Ready::Data {
                         kind,
@@ -1034,6 +1032,7 @@ impl Decoder {
         let masked = self.role == Role::Server;
         // The first fragment of a message starts it.
         let mut started = None;
+        let mut checking = self.validating();
         let limit = self.message_size_limit as u64;
         let mut held = self.held;
         let mut offset = held + self.gap;
@@ -1047,11 +1046,13 @@ impl Decoder {
             // A continuation, or a first fragment, without reserved bits,
             // masked as the role requires.
             if self.message.is_none() && started.is_none() {
-                started = Some(match first {
+                let kind = match first {
                     TEXT => MessageKind::Text,
                     BINARY => MessageKind::Binary,
                     _ => break,
-                });
+                };
+                started = Some(kind);
+                checking = kind == MessageKind::Text && self.validate;
             } else if first & 0x7f != 0 {
                 break;
             }
@@ -1086,7 +1087,10 @@ impl Decoder {
             let length = length as usize;
             let start = offset + size;
             data.copy_within(start..start + length, held);
-            if length != 0 {
+            if !checking {
+                // Binary, unmasked as it arrives.
+                unmask_from(&mut data[held..held + length], key);
+            } else if length != 0 {
                 match self.masked.last_mut() {
                     Some((before, [0, 0, 0, 0])) if key == [0; 4] => *before += length,
                     _ => self.masked.push((length, key)),
@@ -1111,10 +1115,8 @@ impl Decoder {
             self.settle();
             return Ok(false);
         }
-        if self.validating() {
+        if checking {
             self.finish_text()?;
-        } else {
-            self.unmask_held();
         }
         self.end_message();
         self.ready = Ready::Data {
