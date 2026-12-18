@@ -18,9 +18,10 @@
 //! The body is handed the input as it is, so a body that changes or consumes
 //! what the input holds, or a read that is leaked rather than completed or
 //! dropped, which never returns the storage, can only make the decoder read
-//! other frames or fail with a protocol error: the decoder takes checked text
-//! out of its input as it checks it, so text it offers as `&str` is never
-//! affected.
+//! other frames or fail with a protocol error: handing the input to a read
+//! releases what the decoder found and forgets what it checked, and the
+//! decoder checks text in the decode that offers it, so text it offers as
+//! `&str` is always text.
 use std::mem;
 
 use base_http::body::{BodyBuffer, Read, ReadableBody, StreamBuffer};

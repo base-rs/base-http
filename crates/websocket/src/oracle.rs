@@ -52,7 +52,7 @@ fn close(close: Option<CloseFrame<'_>>) -> Seen {
 
 // What a decoder delivered, and the close code with which it failed, if it
 // did.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Outcome {
     seen: Vec<Seen>,
     failure: Option<u16>,
@@ -241,8 +241,16 @@ fn text_prefix(bytes: &[u8]) -> bool {
 }
 
 // Decode `bytes` as `role` receives them, limiting data messages to `limit`,
-// and checking text when `validate`.
-fn model(bytes: &[u8], role: Role, limit: Option<u64>, validate: bool) -> (Outcome, Failure) {
+// and checking text when `validate`: at the first byte that no continuation
+// can make text, as pieces are read, or, when `late`, as messages are, only
+// once its message is whole.
+fn model(
+    bytes: &[u8],
+    role: Role,
+    limit: Option<u64>,
+    validate: bool,
+    late: bool,
+) -> (Outcome, Failure) {
     let mut outcome = Outcome::default();
     let mut failure = Failure::default();
     // The data message in progress: whether it is text, and its data.
@@ -305,8 +313,9 @@ fn model(bytes: &[u8], role: Role, limit: Option<u64>, validate: bool) -> (Outco
         if !control {
             let (text, data) = message.get_or_insert((opcode == 1, Vec::new()));
             data.extend(payload);
-            // Text fails at the first byte that no continuation can make text.
-            if validate && *text && !text_prefix(data) {
+            // Text fails at the first byte that no continuation can make
+            // text, or once its message is whole.
+            if validate && *text && !text_prefix(data) && (!late || (whole && fin)) {
                 break fail(1007, whole, false);
             }
             if !whole {
@@ -358,6 +367,10 @@ fn model(bytes: &[u8], role: Role, limit: Option<u64>, validate: bool) -> (Outco
     (outcome, failure)
 }
 
+fn model_early(bytes: &[u8], role: Role, limit: Option<u64>, validate: bool) -> Option<u16> {
+    model(bytes, role, limit, validate, false).0.failure
+}
+
 // Read with `decoder`, giving it `chunks` in turn, and check that it keeps its
 // contract: it reads all it was given before returning `None`, a failure
 // lasts, and a close ends reading.
@@ -384,12 +397,6 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
             let result = if by_event {
                 decoder.decode_event().map(|found| {
                     found.then(|| {
-                        // Adding input while what was found is to be read
-                        // must not change it.
-                        if uses.early && next < chunks.len() {
-                            give(&mut decoder, chunks[next], uses);
-                            next += 1;
-                        }
                         // Kept with `take_payload` when asked, which must give
                         // the same bytes.
                         // What the event holds, owned, so that it can be
@@ -435,6 +442,14 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                             assert!(decoder.event().is_none());
                             assert!(decoder.take_payload().is_none());
                         }
+                        // Input added before the decoder needs it, which
+                        // releases what was found.
+                        if uses.early && next < chunks.len() {
+                            give(&mut decoder, chunks[next], uses);
+                            next += 1;
+                            assert!(decoder.event().is_none() && decoder.message().is_none());
+                            assert!(decoder.take_payload().is_none());
+                        }
                         match data {
                             Some((message_end, kind)) => {
                                 pieces.extend_from_slice(&bytes);
@@ -447,10 +462,6 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
             } else {
                 decoder.decode_message().map(|found| {
                     found.then(|| {
-                        if uses.early && next < chunks.len() {
-                            give(&mut decoder, chunks[next], uses);
-                            next += 1;
-                        }
                         let message = decoder.message().expect("a message found");
                         // A data message ends any pieces read of it before.
                         if !matches!(
@@ -492,6 +503,14 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                                 assert_eq!(kept, found);
                             }
                             assert!(decoder.message().is_none());
+                        }
+                        // Input added before the decoder needs it, which
+                        // releases what was found.
+                        if uses.early && next < chunks.len() {
+                            give(&mut decoder, chunks[next], uses);
+                            next += 1;
+                            assert!(decoder.event().is_none() && decoder.message().is_none());
+                            assert!(decoder.take_payload().is_none());
                         }
                         Some(seen)
                     })
@@ -628,7 +647,29 @@ pub(crate) fn compare(
         .with_text_validation(uses.validate)
         .with_read_size(64);
     let ours = ours(decoder, chunks, reading, uses);
-    let (model, failure) = model(bytes, role, limited.then_some(limit as u64), uses.validate);
+    let limit_model = limited.then_some(limit as u64);
+    let (late, (model, failure)) = match reading {
+        Reading::Events => (false, model(bytes, role, limit_model, uses.validate, false)),
+        Reading::Messages => (true, model(bytes, role, limit_model, uses.validate, true)),
+        // Text found invalid in a message not yet whole fails when pieces
+        // are read, and waits when messages are, so either, as the read that
+        // met it was, or, failing when a read by piece meets text gathered
+        // by message, after what the late model finds before then.
+        Reading::Mixed(_) => {
+            let late = model(bytes, role, limit_model, uses.validate, true);
+            let early = model(bytes, role, limit_model, uses.validate, false);
+            if ours == late.0 {
+                (true, late)
+            } else if ours.failure == early.0.failure
+                && ours.seen.starts_with(&early.0.seen)
+                && late.0.seen.starts_with(&ours.seen)
+            {
+                (false, (ours.clone(), early.1))
+            } else {
+                (false, early)
+            }
+        }
+    };
     assert_eq!(
         ours,
         model,
@@ -650,6 +691,13 @@ pub(crate) fn compare(
             DEFAULT_MESSAGE_SIZE_LIMIT
         },
     );
+    // How the model fails when it checks text as it arrives, which differs
+    // only when it checks whole messages.
+    let early_failure = if late {
+        model_early(bytes, role, limit_model, uses.validate)
+    } else {
+        model.failure
+    };
     let mut expected = model.seen;
     if let Some(Seen::Close(Some((1014, _)))) = expected.last() {
         *expected.last_mut().unwrap() = violation();
@@ -667,6 +715,11 @@ pub(crate) fn compare(
         // close frame's reason before its code.
         (Some(_), Some(1009)) => theirs.seen == expected,
         (Some(_), Some(1007)) if failure.bad_reason => theirs.seen == expected,
+        // Tungstenite checks each fragment's text once it is whole, and so
+        // may fail before what the decoder, checking only whole messages,
+        // finds first, frames or a later failure, or at a message never
+        // finished.
+        (_, Some(1007)) if early_failure == Some(1007) => expected.starts_with(&theirs.seen),
         (Some(code), Some(their_code)) => code == their_code && theirs.seen == expected,
         // Pieces are not limited, but tungstenite is; it fails otherwise only
         // where the model does.

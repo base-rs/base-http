@@ -173,7 +173,7 @@ fn a_header_alone_commits_at_most_a_step() {
 }
 
 #[test]
-fn invalid_text_fails_before_its_frame_is_whole() {
+fn invalid_text_read_as_pieces_fails_before_its_frame_is_whole() {
     let scale = if cfg!(miri) { 10 } else { 1 };
     let mut text = "valid ".repeat(1000 / scale).into_bytes();
     text.extend(b"\xff");
@@ -182,9 +182,17 @@ fn invalid_text_fails_before_its_frame_is_whole() {
     let mut decoder = Decoder::new(Role::Server);
     let mut at = 0;
     let error = loop {
-        match decoder.decode_message() {
+        match decoder.decode_event() {
             Err(error) => break error,
-            Ok(found) => assert!(!found, "invalid text accepted"),
+            Ok(found) => {
+                if found {
+                    // Only what came before the invalid byte.
+                    let Some(Event::Data(data)) = decoder.event() else {
+                        panic!("a piece");
+                    };
+                    assert!(!data.payload.as_bytes().contains(&0xff));
+                }
+            }
         }
         at += read(&mut decoder, &wire, at, 8192 / scale);
     };
