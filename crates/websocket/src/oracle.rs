@@ -660,13 +660,16 @@ pub(crate) fn compare(
             let early = model(bytes, role, limit_model, uses.validate, false);
             if ours == late.0 {
                 (true, late)
-            } else if ours.failure == early.0.failure
-                && ours.seen.starts_with(&early.0.seen)
-                && late.0.seen.starts_with(&ours.seen)
-            {
-                (false, (ours.clone(), early.1))
             } else {
-                (false, early)
+                assert!(
+                    ours.failure == early.0.failure
+                        && ours.seen.starts_with(&early.0.seen)
+                        && late.0.seen.starts_with(&ours.seen),
+                    "the decoder disagrees with both models on {bytes:?}, {reading:?}: {ours:?}, late {:?}, early {:?}",
+                    late.0,
+                    early.0
+                );
+                (false, (ours.clone(), early.1))
             }
         }
     };
@@ -1120,7 +1123,8 @@ mod tests {
         // Text in fragments, a read leaked while a fragment is held, then
         // more: found by the fuzzer when its leak skipped handing out the
         // input. Its read leaked, it is left out under Miri, as `LEFT_OUT`.
-        if LEFT_OUT.is_none() {
+        #[cfg(not(miri))]
+        {
             hostile(&[
                 3, 0, 7, 1, 5, 104, 195, 169, 55, 108, 0, 7, 137, 1, 33, 0, 5, 111, 32, 0, 7, 119,
                 195, 182, 137, 1, 33, 0, 5, 7, 5, 114, 108, 100, 44, 32, 137, 0, 7, 1, 0, 0, 175,

@@ -496,3 +496,52 @@ fn headers_and_control_frames_between_fragments_do_not_grow_the_input() {
         assert!(largest <= 256 * 1024, "the input grew to {largest} bytes");
     }
 }
+
+#[test]
+fn whole_fragments_of_every_length_are_gathered() {
+    // Fragments whose lengths take one, two and eight bytes, whole in the
+    // input, masked and not, as binary and as text; then text in more
+    // fragments than are kept masked.
+    let lengths = [0, 125, 126, 300, 65_536];
+    for text in [false, true] {
+        for role in [Role::Server, Role::Client] {
+            let pieces: Vec<Vec<u8>> = lengths
+                .iter()
+                .map(|&n| vec![b'a' + n as u8 % 26; n])
+                .collect();
+            let mut wire = Vec::new();
+            for (index, piece) in pieces.iter().enumerate() {
+                let opcode = match index {
+                    0 if text => TEXT,
+                    0 => BINARY,
+                    _ => CONTINUATION,
+                };
+                let fin = if index + 1 == pieces.len() { FIN } else { 0 };
+                wire.extend(match role {
+                    Role::Server => masked(fin | opcode, piece, [9, 8, 7, 6]),
+                    Role::Client => plain(fin | opcode, piece),
+                });
+            }
+            let mut decoder = Decoder::new(role);
+            decoder.input().extend(&wire);
+            let whole = pieces.concat();
+            match decoder.next_message().unwrap() {
+                Some(Message::Text(found)) => assert!(text && found.as_bytes() == whole),
+                Some(Message::Binary(found)) => assert!(!text && found == whole),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    let piece = "é and more";
+    let mut wire = masked(TEXT, piece.as_bytes(), [1, 2, 3, 4]);
+    for _ in 1..39 {
+        wire.extend(masked(CONTINUATION, piece.as_bytes(), [5, 6, 7, 8]));
+    }
+    wire.extend(masked(FIN | CONTINUATION, piece.as_bytes(), [5, 6, 7, 8]));
+    let mut decoder = Decoder::new(Role::Server);
+    decoder.input().extend(&wire);
+    assert_eq!(
+        decoder.next_message().unwrap(),
+        Some(Message::Text(&piece.repeat(40)))
+    );
+}

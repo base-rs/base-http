@@ -430,7 +430,7 @@ impl Decoder {
                 length,
                 ..
             } => Event::Data(Data {
-                payload: self.payload(kind, start, length)?,
+                payload: self.payload(kind, start, length),
                 frame_end: true,
                 message_end: true,
             }),
@@ -441,7 +441,7 @@ impl Decoder {
                 message_end,
                 ..
             } => Event::Data(Data {
-                payload: self.payload(kind, 0, length)?,
+                payload: self.payload(kind, 0, length),
                 frame_end,
                 message_end,
             }),
@@ -451,7 +451,7 @@ impl Decoder {
                 length,
                 ..
             } => {
-                let payload = self.input.data().get(start..start + length)?;
+                let payload = &self.input.data()[start..start + length];
                 match kind {
                     ControlKind::Ping => Event::Ping(payload),
                     ControlKind::Pong => Event::Pong(payload),
@@ -505,7 +505,7 @@ impl Decoder {
             }
             _ => return None,
         };
-        Some(match self.payload(kind, start, length)? {
+        Some(match self.payload(kind, start, length) {
             Payload::Text(text) => Message::Text(text),
             Payload::Binary(bytes) => Message::Binary(bytes),
             Payload::UncheckedText(bytes) => Message::UncheckedText(bytes),
@@ -577,13 +577,13 @@ impl Decoder {
     // was checked by the decode that found it, and the input has not been
     // handed out since, which would have released it.
     #[inline]
-    fn payload(&self, kind: MessageKind, start: usize, length: usize) -> Option<Payload<'_>> {
-        let bytes = self.input.data().get(start..start + length)?;
-        Some(match kind {
+    fn payload(&self, kind: MessageKind, start: usize, length: usize) -> Payload<'_> {
+        let bytes = &self.input.data()[start..start + length];
+        match kind {
             MessageKind::Binary => Payload::Binary(bytes),
             MessageKind::Text if self.validate => Payload::Text(checked(bytes)),
             MessageKind::Text => Payload::UncheckedText(bytes),
-        })
+        }
     }
 
     #[inline]
@@ -677,7 +677,8 @@ impl Decoder {
         let (header, rest) = data.split_at_mut(size);
         let payload = &mut rest[..length as usize];
         let mask = if masked {
-            Some(*header.last_chunk::<4>()?)
+            // At least six bytes, as `size` is.
+            Some(header.last_chunk::<4>().copied().unwrap_or_default())
         } else {
             None
         };
@@ -775,8 +776,14 @@ impl Decoder {
             if self.state == State::Header {
                 // What `decode_message` assembled of finished frames, read
                 // on as pieces.
-                if !assembling && self.earlier(self.validating())? {
-                    return Ok(true);
+                if !assembling {
+                    let text = self.validating();
+                    if text {
+                        self.check_held()?;
+                    }
+                    if self.earlier(text) {
+                        return Ok(true);
+                    }
                 }
                 if assembling && self.continuations()? {
                     return Ok(true);
@@ -805,28 +812,13 @@ impl Decoder {
                 // offers it, so that nothing checked waits for a later call.
                 // Binary, which nothing checks, is unmasked as it arrives,
                 // while it is in the cache.
+                // A whole text frame is gathered by `continuations`, or found by
+                // `whole`, so one left to here is not whole yet.
                 if assembling && kind == MessageKind::Text && self.validate {
-                    if header.length > (self.input.len() - offset - size) as u64 {
-                        // Within the limit, so within memory.
-                        self.waiting = offset + size + header.length as usize;
-                        return Ok(false);
-                    }
-                    self.start(kind, header);
-                    self.consume(offset, size);
-                    self.gather();
-                    if !header.fin {
-                        continue;
-                    }
-                    self.finish_text()?;
-                    self.end_message();
-                    self.ready = Ready::Data {
-                        kind,
-                        length: self.held,
-                        frame_end: true,
-                        message_end: true,
-                        message: true,
-                    };
-                    return Ok(true);
+                    debug_assert!(header.length > (self.input.len() - offset - size) as u64);
+                    // Within the limit, so within memory.
+                    self.waiting = offset + size + header.length as usize;
+                    return Ok(false);
                 }
                 self.start(kind, header);
                 self.consume(offset, size);
@@ -863,7 +855,7 @@ impl Decoder {
                 return Ok(true);
             }
             let ready = if text { self.checked } else { self.held };
-            if self.earlier(text)? {
+            if self.earlier(text) {
                 return Ok(true);
             }
             if ready == 0 && !frame_end {
@@ -937,23 +929,15 @@ impl Decoder {
     // Find what was assembled of frames before the one being read, as a
     // piece on its own: all of it, or, for checked text, as far as the last
     // whole character, which a character begun in an earlier frame and
-    // finished in a later one joins. Held text not checked since the input
-    // was handed out is checked first.
-    fn earlier(&mut self, text: bool) -> Result<bool, ProtocolError> {
-        self.unmask_held();
+    // finished in a later one joins. Text is offered only as far as it is
+    // checked.
+    fn earlier(&mut self, text: bool) -> bool {
         let mut length = if self.state == State::Header {
             self.held
         } else {
             self.frame_start
         };
         if text {
-            if self.checked < length {
-                let Some((checked, _)) = utf8::split(&self.input.data()[self.checked..length])
-                else {
-                    return Err(ProtocolError::invalid_text());
-                };
-                self.checked += checked.len();
-            }
             if length >= self.checked {
                 length = self.checked;
             } else {
@@ -964,7 +948,7 @@ impl Decoder {
             }
         }
         if length == 0 {
-            return Ok(false);
+            return false;
         }
         self.ready = Ready::Data {
             kind: self.kind,
@@ -973,7 +957,22 @@ impl Decoder {
             message_end: false,
             message: false,
         };
-        Ok(true)
+        true
+    }
+
+    // Unmask what `decode_message` gathered of a message still masked, and
+    // check the held text not checked since the input was handed out, before
+    // it is read on as pieces.
+    fn check_held(&mut self) -> Result<(), ProtocolError> {
+        self.unmask_held();
+        if self.checked < self.held {
+            let Some((checked, _)) = utf8::split(&self.input.data()[self.checked..self.held])
+            else {
+                return Err(ProtocolError::invalid_text());
+            };
+            self.checked += checked.len();
+        }
+        Ok(())
     }
 
     // Unmask the frame's payload that has arrived after the held bytes and
@@ -1039,7 +1038,7 @@ impl Decoder {
         let mut announced = self.message_length;
         let mut fin = false;
         let data = self.input.data_mut();
-        while !fin && self.masked.len() < MASKED_LIMIT {
+        while !fin {
             let [first, second, ..] = data[offset..] else {
                 break;
             };
@@ -1091,6 +1090,11 @@ impl Decoder {
                 // Binary, unmasked as it arrives.
                 unmask_from(&mut data[held..held + length], key);
             } else if length != 0 {
+                if self.masked.len() == MASKED_LIMIT {
+                    // Unmasked now, and checked with the rest, so that a
+                    // message of many small fragments keeps few records.
+                    unmask_records(data, &mut self.masked, held);
+                }
                 match self.masked.last_mut() {
                     Some((before, [0, 0, 0, 0])) if key == [0; 4] => *before += length,
                     _ => self.masked.push((length, key)),
@@ -1129,47 +1133,12 @@ impl Decoder {
         Ok(true)
     }
 
-    // Move a whole text frame of a message being assembled back over the gap
-    // after the held bytes, masked, recording its key.
-    fn gather(&mut self) {
-        let length = self.length as usize;
-        if length == 0 {
-            return;
-        }
-        if self.gap != 0 {
-            let start = self.held + self.gap;
-            self.input
-                .data_mut()
-                .copy_within(start..start + length, self.held);
-        }
-        if self.masked.len() == MASKED_LIMIT {
-            // Unmasked now, and checked with the rest, so that a message of
-            // many small fragments keeps few records.
-            self.unmask_held();
-        }
-        let key = self.mask.unwrap_or_default();
-        match self.masked.last_mut() {
-            Some((before, [0, 0, 0, 0])) if key == [0; 4] => *before += length,
-            _ => self.masked.push((length, key)),
-        }
-        self.held += length;
-        self.remaining = 0;
-    }
-
     // Unmask the held fragments still masked, without checking them.
     fn unmask_held(&mut self) {
         if self.masked.is_empty() {
             return;
         }
-        let mut at = self.held - self.masked.iter().map(|(length, _)| length).sum::<usize>();
-        let data = self.input.data_mut();
-        for &(length, key) in &self.masked {
-            if key != [0; 4] {
-                unmask_from(&mut data[at..at + length], key);
-            }
-            at += length;
-        }
-        self.masked.clear();
+        unmask_records(self.input.data_mut(), &mut self.masked, self.held);
     }
 
     // Unmask the held fragments of a text message that ended, checking them
@@ -1302,6 +1271,19 @@ impl Decoder {
         self.message = None;
         self.message_length = 0;
     }
+}
+
+// Unmask the fragments `records` describes, which end the `held` bytes at the
+// front of `data`, without checking them, and forget them.
+fn unmask_records(data: &mut [u8], records: &mut Vec<(usize, [u8; 4])>, held: usize) {
+    let mut at = held - records.iter().map(|(length, _)| length).sum::<usize>();
+    for &(length, key) in records.iter() {
+        if key != [0; 4] {
+            unmask_from(&mut data[at..at + length], key);
+        }
+        at += length;
+    }
+    records.clear();
 }
 
 // Unmask `data` with `key` when there is one, from `offset` within its
