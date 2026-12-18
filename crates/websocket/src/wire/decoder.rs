@@ -6,7 +6,7 @@ use std::{fmt, mem, str};
 use base_buffer::{SharedBytes, StreamBuffer};
 
 use super::{
-    CONTROL_PAYLOAD_SIZE_LIMIT, ControlKind, DEFAULT_MESSAGE_SIZE_LIMIT, MessageKind,
+    CONTROL_PAYLOAD_SIZE_LIMIT, ControlKind, DEFAULT_MESSAGE_SIZE_LIMIT, Input, MessageKind,
     ProtocolError, Role,
     close::{CloseCode, CloseFrame, parse_close},
     error::fail,
@@ -110,10 +110,6 @@ enum State {
     Closed,
 }
 
-// The most fragments of a text message kept masked; more are unmasked as
-// they arrive.
-const MASKED_LIMIT: usize = 32;
-
 // What a decode found, which the next call to decode, or handing out the
 // input, releases.
 #[derive(Clone, Copy)]
@@ -167,14 +163,13 @@ enum Ready {
 /// [`session::read`](crate::session::read) does, or adds to it only once it
 /// has its data.
 ///
-/// Payload is unmasked in place: binary, and text read as pieces, as it
-/// arrives; text read as messages once its frame is whole, checked in the
-/// same pass. A message in one frame is returned where it arrived, after its
+/// Payload is unmasked in place as it arrives, and text checked in the same
+/// pass. A message in one frame is returned where it arrived, after its
 /// header; a fragmented one is assembled in place, its later fragments moved
 /// back over the headers between them. A frame header or a character split
 /// between reads, and a control frame, wait in the input until they are
-/// whole. Text is checked in the decode that offers it, and nothing checked
-/// is trusted once the input is handed out. A violation of the
+/// whole. The input is handed out only to be added to, so what the decoder
+/// has checked stays as it was. A violation of the
 /// protocol fails the decoder with a [`ProtocolError`], which every later
 /// call returns.
 pub struct Decoder {
@@ -198,25 +193,12 @@ pub struct Decoder {
     // The message's bytes held at the front of the input, unmasked: how
     // many, how many of them are checked as text, ending on a character
     // boundary, and how many belong to frames before the one being read.
-    // What is checked is known only until the input is handed out, which
-    // forgets it, so that held text is checked again, in full, in the decode
-    // that offers it.
     held: usize,
     checked: usize,
     frame_start: usize,
-    // The fragments of a text message `decode_message` assembles, at the end
-    // of the held bytes, still masked: each one's length and key, zero for
-    // bytes unmasked already, unmasked and checked in one pass when the
-    // message ends.
-    masked: Vec<(usize, [u8; 4])>,
     // Bytes consumed after the held bytes, which the rest of the message is
     // moved back over as it arrives.
     gap: usize,
-    // How long the input must be for the frame `decode_message` waits for to
-    // be whole, 0 when it waits for none: until then, a decode finds nothing
-    // without parsing the frame's header again. Only a hint: input changed
-    // while handed out can only make the decoder wait.
-    waiting: usize,
     ready: Ready,
     // Whether the last decode assembled messages, and whether it found too
     // little input.
@@ -253,9 +235,7 @@ impl Decoder {
             held: 0,
             checked: 0,
             frame_start: 0,
-            masked: Vec::new(),
             gap: 0,
-            waiting: 0,
             ready: Ready::Nothing,
             assembling: true,
             starved: true,
@@ -286,12 +266,9 @@ impl Decoder {
     }
 
     /// Whether to check text as UTF-8, as the decoder does by default. With
-    /// checking on, it offers text as `&str`, and fails the connection with
-    /// 1007 on text that is not UTF-8: [`decode_message`](Self::decode_message)
-    /// unmasks and checks each text frame in one pass once it is whole, so it
-    /// fails when the frame is whole, having buffered up to the message limit,
-    /// as for binary; [`decode_event`](Self::decode_event) checks each piece
-    /// as it arrives, failing at the first byte that cannot be text. With it off, text is offered only as bytes,
+    /// checking on, it checks each piece of text as it arrives, unmasking and
+    /// checking it in one pass, fails the connection with 1007 at the first
+    /// byte that cannot be text, and offers text as `&str`. With it off, text is offered only as bytes,
     /// [`Message::UncheckedText`] and [`Payload::UncheckedText`], for an
     /// application that checks it anyway, as a JSON parser does: it must then
     /// fail the connection with 1007 on text that is not UTF-8, to keep to
@@ -321,43 +298,32 @@ impl Decoder {
         self.validate
     }
 
-    /// The input, the one way the decoder is fed: read what was received into
-    /// it with [`spare_up_to`](StreamBuffer::spare_up_to) and
-    /// [`filled`](StreamBuffer::filled), `read_from` with any reader, or a
-    /// loan; copy borrowed bytes into it with
-    /// [`extend`](StreamBuffer::extend); or give it an owned vector with
-    /// [`adopt`](StreamBuffer::adopt), which takes the vector as the input
-    /// without a copy when nothing is unread. Its spare room is the read
-    /// size, or, while a message in one frame larger than that arrives for
+    /// The input, the one way the decoder is fed, handed out append-only:
+    /// read what was received into its spare room with
+    /// [`spare_up_to`](Input::spare_up_to) and [`filled`](Input::filled), or
+    /// [`read_from`](Input::read_from) with any reader; copy borrowed bytes
+    /// into it with [`extend`](Input::extend); or give it an owned vector with
+    /// [`adopt`](Input::adopt), which takes the vector as the input without a
+    /// copy when it holds nothing. Its spare room is the read size, or, while
+    /// a message in one frame larger than that arrives for
     /// [`decode_message`](Self::decode_message), room for more of the frame,
-    /// at most 256 KiB at a time.
-    ///
-    /// Handing out the input releases what the last decode found, as the
-    /// next decode would, so [`message`](Self::message) and
-    /// [`event`](Self::event) return `None` until the decoder decodes again.
-    ///
-    /// Only add to it. The decoder checks text in the decode that offers it,
-    /// so changing or consuming what the input holds, as
-    /// [`data_mut`](StreamBuffer::data_mut), [`advance`](StreamBuffer::advance)
-    /// or [`clear`](StreamBuffer::clear) would, never changes text it offers
-    /// as `&str`: it changes what the decoder reads next, or, when the decoder
-    /// finds input it counted missing, fails it with a protocol error.
-    pub fn input(&mut self) -> &mut StreamBuffer {
-        self.buffer()
+    /// at most 256 KiB at a time. Nothing done with it changes what the
+    /// decoder has read, so what was found stays to be read.
+    pub fn input(&mut self) -> Input<'_> {
+        Input::new(self.buffer())
     }
 
     // Whether the input keeps little beyond the message bytes it holds: the
     // held bytes, the consumed bytes after them, which `settle` keeps no
     // longer than the held bytes or the read size, an incomplete header or
-    // control frame, and a text frame waiting to be whole. The oracle checks
+    // control frame. The oracle checks
     // it whenever more input is needed.
     #[cfg(any(test, fuzzing))]
     pub(crate) fn retains_little(&self) -> bool {
         let bound = self.held
             + self.held.max(self.input.read_size())
             + super::frame::HEADER_SIZE_LIMIT
-            + CONTROL_PAYLOAD_SIZE_LIMIT
-            + self.waiting.saturating_sub(self.held + self.gap);
+            + CONTROL_PAYLOAD_SIZE_LIMIT;
         self.failed.is_some() || self.state == State::Closed || self.input.len() <= bound
     }
 
@@ -367,27 +333,19 @@ impl Decoder {
         &mut self.input
     }
 
-    // The input itself, the one way outside code reaches it, with room
-    // reserved for a large frame in progress. What the last decode found is
-    // released first, and what was checked of the text held is forgotten, so
-    // that whatever is done with the input, the decoder never offers as
-    // `&str` text it did not check after it was handed out.
+    // The input itself, for the session layer to lend a read its spare room
+    // and append what the read added, with room reserved for a large frame
+    // in progress.
     pub(crate) fn buffer(&mut self) -> &mut StreamBuffer {
         self.starved = false;
-        self.release();
-        if self.validating() {
-            self.checked = 0;
-        }
-        let room = if !self.assembling {
-            0
-        } else if self.state == State::Payload {
+        let room = if self.assembling && self.state == State::Payload {
             let arrived = self.input.len().saturating_sub(self.held + self.gap);
             usize::try_from(self.remaining)
                 .unwrap_or(usize::MAX)
                 .saturating_sub(arrived)
                 .min(STEP)
         } else {
-            self.waiting.saturating_sub(self.input.len()).min(STEP)
+            0
         };
         self.input.reserve(room);
         &mut self.input
@@ -477,7 +435,7 @@ impl Decoder {
     }
 
     /// What [`decode_message`](Self::decode_message) found, borrowed from
-    /// the input until the next call to decode or to [`input`](Self::input);
+    /// the input until the next call to decode;
     /// `None` when it found nothing, or when
     /// [`decode_event`](Self::decode_event) found a piece.
     #[inline]
@@ -520,6 +478,12 @@ impl Decoder {
     /// copied. `None` when nothing was found. What was found is released, so
     /// [`message`](Self::message) and [`event`](Self::event) then return
     /// `None`.
+    ///
+    /// Small messages are kept most cheaply in storage of the application's
+    /// own, reused: copying [`message`](Self::message)'s bytes into a vector
+    /// the application keeps, with `extend_from_slice`, allocates nothing,
+    /// and cost about half what this does for 16 bytes, as measured; this
+    /// costs least for large messages, which it shares.
     #[inline]
     pub fn take_payload(&mut self) -> Option<SharedBytes> {
         match mem::replace(&mut self.ready, Ready::Nothing) {
@@ -573,9 +537,8 @@ impl Decoder {
         })
     }
 
-    // The input's `length` bytes at `start` as a payload of `kind`. Text here
-    // was checked by the decode that found it, and the input has not been
-    // handed out since, which would have released it.
+    // The input's `length` bytes at `start` as a payload of `kind`, which a
+    // decode found, and the input still holds, since it is only added to.
     #[inline]
     fn payload(&self, kind: MessageKind, start: usize, length: usize) -> Payload<'_> {
         let bytes = &self.input.data()[start..start + length];
@@ -606,13 +569,6 @@ impl Decoder {
         Ok(found)
     }
 
-    // Fail for input consumed outside the decoder: the held bytes, or the
-    // gap after them, missing.
-    #[cold]
-    fn consumed() -> ProtocolError {
-        ProtocolError::protocol("input consumed outside the decoder")
-    }
-
     // Decode the common case without the general path's bookkeeping: with
     // nothing assembled and nothing failed, after a message in one frame or
     // nothing, a valid message in one frame that is whole in the input. `None`
@@ -630,9 +586,7 @@ impl Decoder {
             Ready::Nothing => {}
             _ => return None,
         }
-        // A frame waited for is found by the general path, which stops
-        // waiting.
-        if (self.held | self.gap | self.waiting) != 0
+        if (self.held | self.gap) != 0
             || self.state != State::Header
             || self.message.is_some()
             || self.failed.is_some()
@@ -761,29 +715,12 @@ impl Decoder {
     // Decode what the input holds until something is found, or more input
     // is needed.
     fn step(&mut self, assembling: bool) -> Result<bool, ProtocolError> {
-        // Outside code may have consumed the input it was handed.
-        if self.input.len() < self.held + self.gap {
-            return Err(Self::consumed());
-        }
-        if self.waiting != 0 {
-            if assembling && self.waiting > self.input.len() {
-                return Ok(false);
-            }
-            // Whole, or read as pieces.
-            self.waiting = 0;
-        }
         loop {
             if self.state == State::Header {
                 // What `decode_message` assembled of finished frames, read
                 // on as pieces.
-                if !assembling {
-                    let text = self.validating();
-                    if text {
-                        self.check_held()?;
-                    }
-                    if self.earlier(text) {
-                        return Ok(true);
-                    }
+                if !assembling && self.earlier(self.validating()) {
+                    return Ok(true);
                 }
                 if assembling && self.continuations()? {
                     return Ok(true);
@@ -812,14 +749,6 @@ impl Decoder {
                 // offers it, so that nothing checked waits for a later call.
                 // Binary, which nothing checks, is unmasked as it arrives,
                 // while it is in the cache.
-                // A whole text frame is gathered by `continuations`, or found by
-                // `whole`, so one left to here is not whole yet.
-                if assembling && kind == MessageKind::Text && self.validate {
-                    debug_assert!(header.length > (self.input.len() - offset - size) as u64);
-                    // Within the limit, so within memory.
-                    self.waiting = offset + size + header.length as usize;
-                    return Ok(false);
-                }
                 self.start(kind, header);
                 self.consume(offset, size);
                 self.frame_start = self.held;
@@ -960,21 +889,6 @@ impl Decoder {
         true
     }
 
-    // Unmask what `decode_message` gathered of a message still masked, and
-    // check the held text not checked since the input was handed out, before
-    // it is read on as pieces.
-    fn check_held(&mut self) -> Result<(), ProtocolError> {
-        self.unmask_held();
-        if self.checked < self.held {
-            let Some((checked, _)) = utf8::split(&self.input.data()[self.checked..self.held])
-            else {
-                return Err(ProtocolError::invalid_text());
-            };
-            self.checked += checked.len();
-        }
-        Ok(())
-    }
-
     // Unmask the frame's payload that has arrived after the held bytes and
     // the gap, move it back over the gap, and check it as text.
     fn arrive(&mut self) -> Result<(), ProtocolError> {
@@ -1004,11 +918,7 @@ impl Decoder {
             self.remaining -= available as u64;
         }
         if self.validating() {
-            // Text read as pieces is checked as it arrives, to offer it; text
-            // assembled, beyond what the fused pass found ASCII, once, when
-            // its message ends, rather than again after each hand-out.
-            let check = !self.assembling || (self.remaining == 0 && self.fin);
-            if check && self.checked < self.held {
+            if self.checked < self.held {
                 let Some((text, _)) = utf8::split(&self.input.data()[self.checked..self.held])
                 else {
                     return Err(ProtocolError::invalid_text());
@@ -1024,7 +934,8 @@ impl Decoder {
     // Gather the whole continuation frames that follow in the input, the
     // common case of a fragmented message, without the general path's
     // bookkeeping for each: their headers read in place, each moved back over
-    // the gap, masked, as `gather` moves it. Anything else, a control frame, a
+    // the gap and unmasked, text checked in the same pass, as `arrive` does.
+    // Anything else, a control frame, a
     // frame not yet whole or breaking a rule, is left to the general path,
     // which checks it. Whether the message ended, found.
     fn continuations(&mut self) -> Result<bool, ProtocolError> {
@@ -1037,6 +948,8 @@ impl Decoder {
         let mut offset = held + self.gap;
         let mut announced = self.message_length;
         let mut fin = false;
+        let mut checked = self.checked;
+        let mut plain = self.plain;
         let data = self.input.data_mut();
         while !fin {
             let [first, second, ..] = data[offset..] else {
@@ -1078,27 +991,34 @@ impl Decoder {
             {
                 break;
             }
+            // The key ends the header, which is whole.
             let key = if masked {
-                [rest[at], rest[at + 1], rest[at + 2], rest[at + 3]]
+                rest[..size].last_chunk::<4>().copied().unwrap_or_default()
             } else {
                 [0; 4]
             };
             let length = length as usize;
             let start = offset + size;
             data.copy_within(start..start + length, held);
-            if !checking {
-                // Binary, unmasked as it arrives.
-                unmask_from(&mut data[held..held + length], key);
-            } else if length != 0 {
-                if self.masked.len() == MASKED_LIMIT {
-                    // Unmasked now, and checked with the rest, so that a
-                    // message of many small fragments keeps few records.
-                    unmask_records(data, &mut self.masked, held);
+            let piece = &mut data[held..held + length];
+            if checking {
+                let fuse = masked && plain == 0;
+                let ascii = unmask(piece, masked.then_some(key), 0, fuse);
+                if masked {
+                    plain = plain_after(plain, fuse, ascii);
                 }
-                match self.masked.last_mut() {
-                    Some((before, [0, 0, 0, 0])) if key == [0; 4] => *before += length,
-                    _ => self.masked.push((length, key)),
+                // ASCII after text checked to a character boundary is
+                // checked; anything else is checked from there.
+                if ascii && checked == held {
+                    checked += length;
+                } else {
+                    let Some((text, _)) = utf8::split(&data[checked..held + length]) else {
+                        return Err(ProtocolError::invalid_text());
+                    };
+                    checked += text.len();
                 }
+            } else if masked {
+                unmask_from(piece, key);
             }
             held += length;
             offset = start + length;
@@ -1114,13 +1034,15 @@ impl Decoder {
         }
         self.gap = offset - held;
         self.held = held;
+        self.checked = if checking { checked } else { held };
+        self.plain = plain;
         self.message_length = announced;
         if !fin {
             self.settle();
             return Ok(false);
         }
-        if checking {
-            self.finish_text()?;
+        if checking && checked != held {
+            return Err(ProtocolError::invalid_text());
         }
         self.end_message();
         self.ready = Ready::Data {
@@ -1131,43 +1053,6 @@ impl Decoder {
             message: true,
         };
         Ok(true)
-    }
-
-    // Unmask the held fragments still masked, without checking them.
-    fn unmask_held(&mut self) {
-        if self.masked.is_empty() {
-            return;
-        }
-        unmask_records(self.input.data_mut(), &mut self.masked, self.held);
-    }
-
-    // Unmask the held fragments of a text message that ended, checking them
-    // in the same pass, and check whatever else is held that was not.
-    fn finish_text(&mut self) -> Result<(), ProtocolError> {
-        let mut at = self.held - self.masked.iter().map(|(length, _)| length).sum::<usize>();
-        let mut ascii = at == self.checked;
-        let data = self.input.data_mut();
-        for &(length, key) in &self.masked {
-            let piece = &mut data[at..at + length];
-            let fuse = self.plain == 0;
-            let found = if fuse {
-                unmask_ascii(piece, key, 0)
-            } else {
-                unmask_from(piece, key);
-                false
-            };
-            if key != [0; 4] {
-                self.plain = plain_after(self.plain, fuse, found);
-            }
-            ascii &= found;
-            at += length;
-        }
-        self.masked.clear();
-        if !ascii && str::from_utf8(&data[self.checked..self.held]).is_err() {
-            return Err(ProtocolError::invalid_text());
-        }
-        self.checked = self.held;
-        Ok(())
     }
 
     // Find a control frame once all of it has arrived, unmasking its payload.
@@ -1273,19 +1158,6 @@ impl Decoder {
     }
 }
 
-// Unmask the fragments `records` describes, which end the `held` bytes at the
-// front of `data`, without checking them, and forget them.
-fn unmask_records(data: &mut [u8], records: &mut Vec<(usize, [u8; 4])>, held: usize) {
-    let mut at = held - records.iter().map(|(length, _)| length).sum::<usize>();
-    for &(length, key) in records.iter() {
-        if key != [0; 4] {
-            unmask_from(&mut data[at..at + length], key);
-        }
-        at += length;
-    }
-    records.clear();
-}
-
 // Unmask `data` with `key` when there is one, from `offset` within its
 // payload, and return whether it is all ASCII, checked in the same pass, when
 // `fuse` and masked; otherwise `false`, leaving the check to the caller.
@@ -1327,27 +1199,29 @@ fn plain_after(plain: u8, fused: bool, ascii: bool) -> u8 {
 }
 
 // Text the decoder checked, as the `&str` it is: the crate's one unsafe
-// operation. Text is checked once, in the decode that offers it, so this does
-// not check it again; debug builds, which the tests and the fuzz targets
-// run, check it again here.
+// operation. Text is checked once, as it arrives, so this does not check it
+// again; debug builds, which the tests and the fuzz targets run, check it
+// again here.
 #[allow(unsafe_code)]
 fn checked(bytes: &[u8]) -> &str {
-    debug_assert!(str::from_utf8(bytes).is_ok(), "text checked by its decode");
-    // SAFETY: the bytes are text the decoder checked in the decode that found
-    // them, and nothing has changed them since:
+    debug_assert!(str::from_utf8(bytes).is_ok(), "text checked as it arrived");
+    // SAFETY: the bytes are text the decoder checked, and only the decoder
+    // reaches them:
     //
     // - What a decode found is a whole frame found valid by `str::from_utf8`
     //   or all ASCII as it was unmasked, or at most `checked` held bytes, the
     //   prefix `utf8::split` or the ASCII pass accepted, ending on a
     //   character boundary, or a prefix of it cut at a boundary by `earlier`.
-    // - Outside code reaches the input only through `buffer`, behind
-    //   `input()` and the session layer's reads, which releases what was
-    //   found, so `message` and `event` offer nothing found before it, and
-    //   sets `checked` to 0, so that held text is checked again, in full,
-    //   before any of it is offered. The `&str` borrows the decoder, so the
-    //   input cannot be handed out while it lives.
+    // - The input, a `StreamBuffer` the decoder owns, is reached outside the
+    //   decoder only through `Input`, which `input()` returns and which only
+    //   adds data after the data, and through the session layer's reads,
+    //   which lend a body only the input's spare room, as a `StreamBuffer`
+    //   built over a `StreamBufferLoan`, whose storage is that room alone,
+    //   and append what the read left there, in place or copied. Making room
+    //   moves the data whole, preserving its bytes. A read leaked keeps its
+    //   loan and commits nothing. The `&str` borrows the decoder.
     // - Inside, unmasking and moving fragments back touch only bytes after
-    //   the held ones, and releasing a gap moves the held bytes whole.
+    //   the checked ones, and releasing a gap moves the held bytes whole.
     unsafe { str::from_utf8_unchecked(bytes) }
 }
 

@@ -8,20 +8,20 @@
 //! upgraded HTTP/1 connection's. [`read`] and [`try_read`] read once from the
 //! body into the decoder's input. A body that reads from a source, as a
 //! connection's does, reads straight into the input, without a copy of their
-//! own: the input's storage is lent to the [`BodyBuffer`] the body reads into
-//! for that read, and returned when it ends, however it ends. Data a body
+//! own: the input's spare room is lent to the [`BodyBuffer`] the body reads
+//! into for that read, and what was read there is added to the input in
+//! place when it ends, however it ends. Data a body
 //! gives rather than reads, as a [`BufferedBody`](base_http::body::BufferedBody)
 //! or a channel does, is copied into the input after what it held, in order,
 //! and once a body has given, its later reads go into a buffer of their own,
 //! so that each copies only what it adds.
 //!
-//! The body is handed the input as it is, so a body that changes or consumes
-//! what the input holds, or a read that is leaked rather than completed or
-//! dropped, which never returns the storage, can only make the decoder read
-//! other frames or fail with a protocol error: handing the input to a read
-//! releases what the decoder found and forgets what it checked, and the
-//! decoder checks text in the decode that offers it, so text it offers as
-//! `&str` is always text.
+//! The body is lent only the input's spare room, as a [`StreamBuffer`] built
+//! over a loan of it, which reaches nothing before the room, so whatever a
+//! body does with its buffer, it can only add data, which may make the
+//! decoder read other frames or fail with a protocol error, and never
+//! changes what the decoder has read; a read that is leaked rather than
+//! completed or dropped keeps its loan and adds nothing.
 use std::mem;
 
 use base_http::body::{BodyBuffer, Read, ReadableBody, StreamBuffer};
@@ -77,10 +77,13 @@ pub fn try_read<B: ReadableBody>(
 }
 
 // The body buffer one read fills for the decoder, and the decoder, borrowed
-// meanwhile, so that nothing sees its input missing: the input's own storage,
-// lent as the buffer's, or, for a body that gave last time, an empty buffer
-// of the input's read size. Dropping it, whether the read completed, was
-// dropped or panicked, returns the storage or copies what the read added.
+// meanwhile: the input's spare room, lent as the buffer's own storage, a
+// `StreamBuffer` over the loan, which reaches nothing before it, or, for a
+// body that gave last time, an empty buffer of the input's read size.
+// Dropping it, whether the read completed, was dropped or panicked, adds
+// what the read left in the buffer after the input's data: the loan taken
+// back and restored in place, or the data copied. A read leaked keeps its
+// loan, and adds nothing.
 struct Lent<'a> {
     decoder: &'a mut Decoder,
     buffer: BodyBuffer,
@@ -90,15 +93,12 @@ struct Lent<'a> {
 impl<'a> Lent<'a> {
     #[inline]
     fn new(decoder: &'a mut Decoder) -> Self {
-        let read_size = decoder.read_size();
-        let mut buffer = BodyBuffer::with_read_size(read_size);
+        let mut buffer = BodyBuffer::with_read_size(decoder.read_size());
         let lent = !decoder.gives;
         // With room reserved for a large frame in progress.
         let input = decoder.buffer();
         if lent {
-            // Left with an empty buffer of its read size, should the read be
-            // leaked.
-            *buffer.own_mut() = mem::replace(input, StreamBuffer::with_read_size(read_size));
+            *buffer.own_mut() = StreamBuffer::from(input.lend());
         }
         Self {
             decoder,
@@ -112,32 +112,29 @@ impl Drop for Lent<'_> {
     fn drop(&mut self) {
         let total = self.buffer.len();
         let own = self.buffer.own_mut();
-        if self.lent && own.len() == total {
-            // All of it is the input's own storage: what it held, then what
-            // the read added.
-            *self.decoder.storage() = mem::take(own);
-            return;
-        }
-        if self.lent {
-            // The body gave data, which the buffer keeps before its own
-            // storage's data, having moved the input's unread data among it
-            // first: the input is all of it, in order, copied once, and later
-            // reads copy only what they add.
-            let mut input = StreamBuffer::with_read_size(own.read_size());
-            for segment in self.buffer.segments() {
-                input.extend(segment);
-            }
-            *self.decoder.storage() = input;
-            self.decoder.gives = true;
-            return;
-        }
         let input = self.decoder.storage();
+        if self.lent && own.len() == total {
+            // All of it was read into the lent room: in place when it is
+            // still there, from its start.
+            match own.take_loan() {
+                Some((loan, n)) => input.restore(loan, n),
+                None => input.extend(own.data()),
+            }
+            return;
+        }
+        let own = mem::take(own);
+        // Given data first, then what was read after it.
         for segment in self.buffer.segments() {
             input.extend(segment);
         }
-        // A body that added data without giving any reads into the input's
-        // storage again.
-        if total != 0 && self.buffer.own_mut().len() == total {
+        input.extend(own.data());
+        if self.lent {
+            // The body gave: later reads go into a buffer of their own, and
+            // copy only what they add.
+            self.decoder.gives = true;
+        } else if total != 0 && own.len() == total {
+            // A body that added data without giving any reads into the
+            // input's room again.
             self.decoder.gives = false;
         }
     }

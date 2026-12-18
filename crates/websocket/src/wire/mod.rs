@@ -28,6 +28,7 @@ mod decoder;
 mod encoder;
 mod error;
 mod frame;
+mod input;
 mod mask;
 mod utf8;
 
@@ -35,6 +36,7 @@ pub use close::{CloseCode, CloseFrame, ClosePayload};
 pub use decoder::{Data, Decoder, Event, Message, Payload};
 pub use encoder::{Encoder, FrameHeader};
 pub use error::ProtocolError;
+pub use input::Input;
 pub use mask::{apply_mask, mask_into};
 
 /// The decoder's input, and the bytes of a message kept beyond the next read,

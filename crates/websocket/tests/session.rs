@@ -339,8 +339,12 @@ fn a_hostile_body_cannot_change_checked_text() {
                         reads: 0,
                     };
                     'reading: loop {
+                        // A read only adds after the input's data, whatever
+                        // the body does with its buffer.
+                        let before = decoder.input().data().to_vec();
                         let read =
                             block_on(session::read(&mut decoder, &mut body, &never)).unwrap();
+                        assert!(decoder.input().data().starts_with(&before));
                         loop {
                             let found = if by_message {
                                 decoder.decode_message()
@@ -374,11 +378,11 @@ fn a_hostile_body_cannot_change_checked_text() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "leaks the input's storage, as a leaked read does")]
-fn a_leaked_read_loses_only_unread_input() {
+#[cfg_attr(miri, ignore = "leaks the lent room, as a leaked read does")]
+fn a_leaked_read_commits_nothing() {
     use std::{alloc::Layout, pin::Pin};
-    // The first fragment's text is found and checked; the second's start is
-    // in the input when a read is leaked, never returning its storage.
+    // The first fragment's text is found and checked, a character split
+    // after it; a read is leaked while the second fragment arrives.
     let wire = [&[0x01, 3][..], b"ab\xc3", &[0x80, 3], b"\xa9cd"].concat();
     let mut decoder = Decoder::new(Role::Client);
     decoder.input().extend(&wire[..7]);
@@ -390,6 +394,7 @@ fn a_leaked_read_loses_only_unread_input() {
         Some(b"ab".to_vec())
     );
     assert_eq!(decoder.next_event().unwrap(), None);
+    let held = decoder.input().data().to_vec();
     let mut body = Stream::new(wire[7..].to_vec(), usize::MAX);
     body.waits = true;
     let never = Cancellation::never();
@@ -405,16 +410,25 @@ fn a_leaked_read_loses_only_unread_input() {
     );
     let layout = Layout::for_value(&**read);
     // SAFETY: the box is never used again; its memory is freed with its own
-    // layout, and its contents, which own no other memory once polled, are
-    // not dropped, as a leak leaves them.
+    // layout, and its contents, whose loan is leaked with them, are not
+    // dropped, as a leak leaves them.
     let memory = Box::into_raw(unsafe {
         Pin::into_inner_unchecked(std::mem::ManuallyDrop::take(&mut read))
     })
     .cast::<u8>();
-    // The input the decoder counted is gone: a protocol error, not text.
-    body.waits = false;
-    assert!(decoder.decode_event().is_err());
-    assert!(decoder.event().is_none());
+    // Nothing was committed: the decoder holds what it held, and reads on
+    // once the rest arrives otherwise.
+    assert_eq!(decoder.input().data(), held);
+    assert_eq!(decoder.next_event().unwrap(), None);
+    decoder.input().extend(&wire[7..]);
+    let Some(base_http_websocket::wire::Event::Data(data)) = decoder.next_event().unwrap() else {
+        panic!("a piece");
+    };
+    assert_eq!(
+        data.payload,
+        base_http_websocket::wire::Payload::Text("\u{e9}cd")
+    );
+    assert!(data.message_end);
     // SAFETY: allocated by the box with this layout, and not freed since.
     unsafe { std::alloc::dealloc(memory, layout) };
 }

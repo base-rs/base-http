@@ -65,7 +65,7 @@ fn payload(length: usize) -> Vec<u8> {
 // Read up to `step` bytes of `wire` from `at` into the decoder's input,
 // returning how many.
 fn read(decoder: &mut Decoder, wire: &[u8], at: usize, step: usize) -> usize {
-    let input = decoder.input();
+    let mut input = decoder.input();
     let spare = input.spare_up_to(step.min(wire.len() - at));
     let n = spare.len();
     spare.copy_from_slice(&wire[at..at + n]);
@@ -167,7 +167,7 @@ fn a_header_alone_commits_at_most_a_step() {
     let mut decoder = Decoder::new(Role::Server).with_message_size_limit(usize::MAX);
     decoder.input().extend(header.as_ref());
     assert!(!decoder.decode_message().unwrap());
-    let input = decoder.input();
+    let mut input = decoder.input();
     assert!(input.capacity() <= 2 * STEP);
     assert!(input.spare_up_to(usize::MAX).len() <= 2 * STEP);
 }
