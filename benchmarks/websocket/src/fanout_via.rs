@@ -14,7 +14,7 @@ use std::{hint::black_box, io::IoSlice, os::fd::AsRawFd};
 use base_http::body::BodyBuffer;
 use base_http_websocket::{
     session,
-    wire::{Decoder, Encoder, Message, MessageKind, Role, apply_mask},
+    wire::{Decoder, Encoder, MessageKind, OwnedMessage, Role, apply_mask},
 };
 
 /// Whether this build measures `mode`.
@@ -28,7 +28,7 @@ pub struct Connections {
     // Where frames are written, with `writev`, when they are.
     sink: Option<std::fs::File>,
     // The message sent, kept once, as a server keeps what one client sent.
-    message: Option<Message<'static>>,
+    message: Option<OwnedMessage>,
 }
 
 impl Connections {
@@ -67,7 +67,7 @@ impl Connections {
 
 // `payload` as a server receives it from a client and keeps it, to send on:
 // a masked frame decoded, and the message kept with `into_owned`.
-fn received(payload: &[u8]) -> Message<'static> {
+fn received(payload: &[u8]) -> OwnedMessage {
     const KEY: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
     let header =
         Encoder::new(Role::Client).data(MessageKind::Binary, true, payload.len(), Some(KEY));

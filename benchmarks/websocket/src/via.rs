@@ -21,7 +21,7 @@ use std::{fmt::Debug, hint::black_box};
 use base_http::body::ReadableBody;
 use base_http_websocket::{
     session,
-    wire::{Decoder, Message, Role},
+    wire::{Decoder, Message, OwnedMessage, Role},
 };
 use base_scheduler::Cancellation;
 
@@ -39,7 +39,7 @@ pub struct Session {
 // The last messages kept, as an application queueing them for another task
 // holds a few: each replaces the oldest, which is dropped then.
 struct Store {
-    kept: Vec<Message<'static>>,
+    kept: Vec<OwnedMessage>,
     boxed: Vec<Box<[u8]>>,
     owned: Vec<Vec<u8>>,
     pool: Vec<Vec<u8>>,
@@ -115,18 +115,17 @@ impl Session {
                 assert!(flow.is_continue());
             } else {
                 while self.decoder.decode_message().unwrap() {
-                    let message = self.decoder.message();
-                    bytes += if keep {
-                        self.store.keep(message.expect("a message"))
+                    if keep {
+                        bytes += self.store.keep(self.decoder.message().expect("a message")) as u64;
                     } else {
-                        match message {
-                            Some(Message::Text(text)) => black_box(text.as_str()).len(),
-                            Some(Message::Binary(data) | Message::UncheckedText(data)) => {
+                        bytes += match self.decoder.message().expect("a message") {
+                            Message::Text(text) => black_box(text.as_str()).len(),
+                            Message::Binary(data) | Message::UncheckedText(data) => {
                                 black_box(data.as_bytes()).len()
                             }
                             other => panic!("{other:?}"),
-                        }
-                    } as u64;
+                        } as u64;
+                    }
                     messages += 1;
                 }
             }
@@ -154,8 +153,8 @@ impl Store {
         let at = self.next;
         self.next = (self.next + 1) % KEPT_AT_ONCE;
         if let Keep::Shared = self.keep {
+            let length = message.payload().expect("a data message").len();
             let kept = message.into_owned();
-            let length = kept.payload().expect("a data message").len();
             if self.kept.len() < KEPT_AT_ONCE {
                 self.kept.push(kept);
             } else {
