@@ -354,19 +354,10 @@ impl Decoder {
 
     // The control frame found, as a message, out of the data messages' way.
     #[inline(never)]
-    fn control_message(&self) -> Option<Message<'_>> {
-        let Ready::Control {
-            kind,
-            start,
-            length,
-            ..
-        } = self.ready
-        else {
-            return None;
-        };
+    fn control_message(&self, kind: ControlKind, start: usize, length: usize) -> Message<'_> {
         let payload = &self.input.data()[start..start + length];
         let input = &self.input;
-        Some(match kind {
+        match kind {
             ControlKind::Ping => Message::Ping(Bytes::input(payload, input, 0)),
             ControlKind::Pong => Message::Pong(Bytes::input(payload, input, 0)),
             ControlKind::Close => Message::Close(close_frame(payload).map(|close| CloseFrame {
@@ -374,7 +365,7 @@ impl Decoder {
                 // After the code, as `parse_close` read it.
                 reason: Text::checked(Bytes::input(&payload[2..], input, 0)),
             })),
-        })
+        }
     }
 
     /// Decode the next piece of a message or control frame, returning whether
@@ -468,7 +459,12 @@ impl Decoder {
                 message: true,
                 ..
             } => (kind, 0, length, 0),
-            Ready::Control { .. } => return self.control_message(),
+            Ready::Control {
+                kind,
+                start,
+                length,
+                ..
+            } => return Some(self.control_message(kind, start, length)),
             _ => return None,
         };
         let bytes = Bytes::input(
@@ -681,10 +677,13 @@ impl Decoder {
                 message: true,
                 ..
             } if length >= SHARED => {
-                let framed = self.fence_frame(kind, start, length);
-                if let Ready::Frame { framed: slot, .. } = &mut self.ready {
-                    *slot = framed;
-                }
+                self.ready = Ready::Frame {
+                    kind,
+                    start,
+                    length,
+                    message: true,
+                    framed: self.fence_frame(kind, start, length),
+                };
             }
             Ready::Data {
                 length,
@@ -713,15 +712,12 @@ impl Decoder {
         };
         let header = FrameHeader::new(true, opcode, length, None);
         let header = header.as_ref();
-        let Some(at) = start.checked_sub(header.len()) else {
-            return 0;
-        };
+        // Within the header the frame arrived with, which is at least as
+        // long: the length in the same shortest form, or longer, and four
+        // bytes of mask when it was masked.
+        let at = start - header.len();
         self.input.data_mut()[at..start].copy_from_slice(header);
-        if self.input.fence(at..start + length) {
-            header.len() as u8
-        } else {
-            0
-        }
+        u8::from(self.input.fence(at..start + length)) * header.len() as u8
     }
 
     // Decode the common case without the general path's bookkeeping: with
