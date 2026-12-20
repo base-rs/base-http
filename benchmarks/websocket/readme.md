@@ -56,6 +56,15 @@ taskset -c 3 target/release/fanout 1
 FANOUT_CASE=shared/65536/256 taskset -c 3 target/release/fanout 1
 ```
 
+## Results: a Copy message kept as an OwnedMessage, hana, 2026-12-21
+
+After the user's decision that day, `Message` `Copy` again and kept as an `OwnedMessage` (`r14`, and `r14b` inside `decode_messages`), against `r13` and `r13b` below, `r12`, `r5`, the floor and `main`, eight ways; the tables are in [`results/copy-owned-20261221`](results/copy-owned-20261221). The host ran about 8% slower than in earlier rounds throughout.
+
+- **Borrowed reading**: 16 bytes 13.2 ns against `r12`'s 14.0, 7.4 by `decode_messages`; every borrowed data case as fast as `r12` or faster.
+- **Kept**: by `decode_messages` less than `r12` and `main`, 16 bytes 31.5 ns against 33.6 and 37.2; after `decode_message` 5–8.5% more than `r12` for 16 and 125 bytes, less than `main`.
+- **Fragmented** up to 1 KiB: 1.5–7.5% more than `r12`, 6–18% by `decode_messages`.
+- **Fan-out**: 64 KiB and 1 MiB at 45–50 ns a connection, no allocation; 125 bytes and 1 KiB as much as encoding and copying or less, 16 bytes 4–10% more.
+
 ## Results: one message kept with into_owned, hana, 2026-12-21
 
 After the user's decision that day, one `Message`, kept with `into_owned` (`r13` after `decode_message`, `r13b` inside `decode_messages`), against the previous round, keeping with `take_payload` (`r12`), the floor and `main`, and the fan-out benchmark; the tables are in [`results/owned-20261221`](results/owned-20261221).
