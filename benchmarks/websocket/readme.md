@@ -47,6 +47,15 @@ Copies of each received byte, beyond the transport's into the connection:
 | A fragmented message | +1: into the assembly buffer | +1 for each fragment after the first, moved back over the headers before it, and 0 for one within 64 bytes of the front |
 | A message kept | +1: into a vector | 0 when at least 512 bytes and half the input's storage, shared; +1 otherwise, into a block of its own |
 
+## Results: decode_messages, hana, 2026-12-20
+
+After the user's decisions that day: `decode_messages` offers every whole message of a read to a closure in one pass, and a read's loan keeps its counted share, lending without it, measured first, having cost the same. Measured as before, floor, this round reading with `decode_message` (`r11`) and with `decode_messages` (`r11b`, `SESSION_BATCH=1`), the branch before freezing (`r5`) and `main` at #128. The tables are in [`results/batches-20261220`](results/batches-20261220), and the comparison of lending pinned against counted over limited reads in its `pinned-reads`.
+
+- **`decode_messages`**: messages of 16 bytes cost 0.62 times the floor for binary and 0.67 for text, against 1.21 and 1.14 with `decode_message`; 125 bytes 0.95–1.08 times, and 1 KiB 1.15–1.21. Kept messages, which it stops at to take, cost more than with `decode_message`, 36.2 against 31.5 ns for 16 bytes, and 5.6% more than `main`.
+- **Against `main`**, every case read with `decode_message` costs less, apart.
+- **Against the previous round**, every case up to 1 KiB costs less or the same; a few of 16 KiB and 64 KiB, which span reads, cost 1.6–4.9% more, apart, from lending the input's room for each read.
+- **Lending pinned**, without the loan's counted share, cost the same as counted over reads of 4 and 16 KiB, within 2.4% either way, and was not taken.
+
 ## Results: the input append-only, hana, 2026-12-18
 
 After the user's decision that day: the decoder's input is handed out append-only, a session's read is lent only its spare room, as a base-buffer `StreamBuffer` over a loan, and text is checked as it arrives again, each message still offered whole where it lies. Measured as before, floor, this round (`r9`), the previous round's branch before freezing (`r5`) and `main` at #128, with large messages over limited reads and their cache misses. The tables are in [`results/append-only-20261218`](results/append-only-20261218): `table-aligned.md`, `table-default.md` and `extra.md`.
