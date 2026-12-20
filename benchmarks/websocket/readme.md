@@ -47,6 +47,14 @@ Copies of each received byte, beyond the transport's into the connection:
 | A fragmented message | +1: into the assembly buffer | +1 for each fragment after the first, moved back over the headers before it, and 0 for one within 64 bytes of the front |
 | A message kept | +1: into a vector | 0 when at least 512 bytes and half the input's storage, shared; +1 otherwise, into a block of its own |
 
+## Results: one body buffer for every read, hana, 2026-12-20
+
+After the user's decision that day to cut what a read spent lending: the decoder keeps the session's body buffer and points it at each read's loan in place (`r12`, and `r12b` with `decode_messages`), against the previous round (`r11`), the branch before the input was append-only (`r5`), the floor and `main` at #128. The tables are in [`results/reads-20261220`](results/reads-20261220).
+
+- **Over limited reads**, every case of 64 KiB and 1 MiB read 4 or 16 KiB at a time costs 1.9–7.4% less than `r11`, apart, and as much as `r5` or less: 2.2–4.9% less, apart, for binary, and within noise for text.
+- **At the default read size**, messages of 16 and 64 KiB are within noise of `r5`, or faster, and cost 0.8–4.0% less than `r11`.
+- **Mixed text** costs 7–10% more in the aligned build, and the floor in the same binary as much, with the same instructions as `r11`: code placement. In the default build it is 13–15% faster than `r5`.
+
 ## Results: decode_messages, hana, 2026-12-20
 
 After the user's decisions that day: `decode_messages` offers every whole message of a read to a closure in one pass, and a read's loan keeps its counted share, lending without it, measured first, having cost the same. Measured as before, floor, this round reading with `decode_message` (`r11`) and with `decode_messages` (`r11b`, `SESSION_BATCH=1`), the branch before freezing (`r5`) and `main` at #128. The tables are in [`results/batches-20261220`](results/batches-20261220), and the comparison of lending pinned against counted over limited reads in its `pinned-reads`.
