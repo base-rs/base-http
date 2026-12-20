@@ -48,11 +48,14 @@ impl<'a> Bytes<'a> {
     fn keep(self, kind: Option<MessageKind>) -> (SharedBytes, u8) {
         // The input is as it was when it fenced them, or not, since they
         // borrow it: bytes shorter than its floor were not.
+        // Only a data message's bytes come with the input.
         if self.bytes.len() >= SHARED
             && let Some(input) = self.input
+            && let Some(kind) = kind
             && self.bytes.len() >= input.fence_floor()
+            && let Some(kept) = keep_shared(self.bytes, input, kind)
         {
-            return keep_shared(self.bytes, input, kind);
+            return kept;
         }
         (SharedBytes::copy_from_slice(self.bytes), 0)
     }
@@ -66,22 +69,19 @@ const SHARED: usize = 512;
 // decoder writes before a large data message it fences is the one a server
 // sends it with, which its kind and length decide, so it is found by
 // sharing that many bytes before the message too, when the input fenced
-// them, and comparing.
+// them, and comparing. `None` when the input did not fence them, which
+// bytes at least its floor always are as the decoder fences them, for the
+// caller to copy them.
 #[inline(never)]
-fn keep_shared(bytes: &[u8], input: &StreamBuffer, kind: Option<MessageKind>) -> (SharedBytes, u8) {
-    if let Some(kind) = kind {
-        let header = FrameHeader::new(true, opcode(kind), bytes.len(), None);
-        let header = header.as_ref();
-        if let Some(frame) = input.share(bytes, header.len())
-            && frame[..header.len()] == *header
-        {
-            return (frame, header.len() as u8);
-        }
+fn keep_shared(bytes: &[u8], input: &StreamBuffer, kind: MessageKind) -> Option<(SharedBytes, u8)> {
+    let header = FrameHeader::new(true, opcode(kind), bytes.len(), None);
+    let header = header.as_ref();
+    if let Some(frame) = input.share(bytes, header.len())
+        && frame[..header.len()] == *header
+    {
+        return Some((frame, header.len() as u8));
     }
-    match input.share(bytes, 0) {
-        Some(shared) => (shared, 0),
-        None => (SharedBytes::copy_from_slice(bytes), 0),
-    }
+    input.share(bytes, 0).map(|shared| (shared, 0))
 }
 
 impl Deref for Bytes<'_> {
@@ -319,6 +319,7 @@ impl<'a> Message<'a> {
         let (payload, framed) = payload.keep(data);
         OwnedMessage {
             kind,
+            data,
             payload,
             framed,
             code,
@@ -379,6 +380,8 @@ pub struct CloseFrame<'a> {
 #[derive(Clone)]
 pub struct OwnedMessage {
     kind: Kind,
+    // The kind a data message is sent as, read without matching on `kind`.
+    data: Option<MessageKind>,
     // The payload, after the header a server sends it with when `framed`
     // is that header's length, or a close frame's reason.
     payload: SharedBytes,
@@ -480,6 +483,12 @@ pub trait Sendable: sealed::Sealed {
 
     #[doc(hidden)]
     fn owned(&self) -> Option<&OwnedMessage>;
+
+    // A data message's kind and payload, read from what holds them without
+    // building a message, so that sending a small one costs what encoding
+    // and copying it directly does; `None` for a control frame.
+    #[doc(hidden)]
+    fn data(&self) -> Option<(MessageKind, &[u8])>;
 }
 
 mod sealed {
@@ -498,6 +507,14 @@ impl Sendable for Message<'_> {
     fn owned(&self) -> Option<&OwnedMessage> {
         None
     }
+
+    #[inline]
+    fn data(&self) -> Option<(MessageKind, &[u8])> {
+        match self.frame() {
+            (Frame::Data(kind), payload) => Some((kind, payload)),
+            (Frame::Control(_), _) => None,
+        }
+    }
 }
 
 impl Sendable for OwnedMessage {
@@ -509,6 +526,12 @@ impl Sendable for OwnedMessage {
     #[inline]
     fn owned(&self) -> Option<&OwnedMessage> {
         Some(self)
+    }
+
+    #[inline]
+    fn data(&self) -> Option<(MessageKind, &[u8])> {
+        let kind = self.data?;
+        Some((kind, &self.payload[usize::from(self.framed)..]))
     }
 }
 

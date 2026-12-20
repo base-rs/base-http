@@ -332,3 +332,19 @@ fn a_large_message_the_input_does_not_fence_is_copied() {
     assert_eq!(segments.len(), 1);
     assert_eq!(segments[0].len(), 1004);
 }
+
+#[test]
+fn the_encoder_writes_the_header_of_any_message() {
+    let large = payload(4096);
+    let message = Message::Binary(Bytes::from(&large[..]));
+    let header = Encoder::new(Role::Server).message(&message, None);
+    assert_eq!(header.as_ref(), [0x82, 126, 0x10, 0x00]);
+    let kept = message.into_owned();
+    let header = Encoder::new(Role::Server).message(&kept, None);
+    assert_eq!(header.as_ref(), [0x82, 126, 0x10, 0x00]);
+    let text = Message::Text("hi".into()).into_owned();
+    assert_eq!(
+        Encoder::new(Role::Server).message(&text, None).as_ref(),
+        [0x81, 2]
+    );
+}
