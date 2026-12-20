@@ -15,6 +15,10 @@ path = "src/codec.rs"
 name = "session"
 path = "src/session.rs"
 
+[[bin]]
+name = "fanout"
+path = "src/fanout.rs"
+
 [dependencies]
 # A session's reading through an upgraded HTTP/1 connection.
 base-endpoint = "0.4.2"

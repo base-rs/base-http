@@ -1,0 +1,118 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! How this build sends one message to many connections: each connection has
+//! an encoder and a body buffer, reused, into which `session::write_message`
+//! writes an owned message's header and gives its payload without a copy,
+//! or, for `copy`, the header and a copy of the payload, as `main`'s
+//! applications do; [`main.patch`](../main.patch) replaces this file with
+//! `main`'s way, a header and a copy of the payload in a vector for each
+//! connection.
+
+use std::{hint::black_box, io::IoSlice, os::fd::AsRawFd};
+
+use base_http::body::BodyBuffer;
+use base_http_websocket::{
+    session,
+    wire::{Decoder, Encoder, Message, MessageKind, Role, apply_mask},
+};
+
+/// Whether this build measures `mode`.
+pub fn supports(mode: &str) -> bool {
+    matches!(mode, "shared" | "copy")
+}
+
+/// A server's connections, each with its encoder and its buffer.
+pub struct Connections {
+    connections: Vec<(Encoder, BodyBuffer)>,
+    // Where frames are written, with `writev`, when they are.
+    sink: Option<std::fs::File>,
+    // The message sent, kept once, as a server keeps what one client sent.
+    message: Option<Message<'static>>,
+}
+
+impl Connections {
+    pub fn new(recipients: usize, write: bool) -> Self {
+        Self {
+            connections: (0..recipients)
+                .map(|_| (Encoder::new(Role::Server), BodyBuffer::new()))
+                .collect(),
+            sink: write.then(|| std::fs::File::create("/dev/null").expect("/dev/null")),
+            message: None,
+        }
+    }
+
+    /// Send `payload`, as a binary message, to every connection, returning
+    /// the bytes sent.
+    pub fn send(&mut self, mode: &str, payload: &[u8]) -> usize {
+        let shared = mode == "shared";
+        if shared && self.message.is_none() {
+            self.message = Some(received(payload));
+        }
+        let mut sent = 0;
+        for (encoder, buffer) in &mut self.connections {
+            if shared {
+                let message = self.message.as_ref().expect("the message");
+                session::write_message(encoder, message, None, buffer);
+            } else {
+                let header = encoder.data(MessageKind::Binary, true, payload.len(), None);
+                buffer.extend(header.as_ref());
+                buffer.extend(payload);
+            }
+            sent += flush(buffer, self.sink.as_ref());
+        }
+        sent
+    }
+}
+
+// `payload` as a server receives it from a client and keeps it, to send on:
+// a masked frame decoded, and the message kept with `into_owned`.
+fn received(payload: &[u8]) -> Message<'static> {
+    const KEY: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+    let header =
+        Encoder::new(Role::Client).data(MessageKind::Binary, true, payload.len(), Some(KEY));
+    let mut frame = header.as_ref().to_vec();
+    let start = frame.len();
+    frame.extend(payload);
+    apply_mask(&mut frame[start..], KEY, 0);
+    let mut decoder = Decoder::new(Role::Server).with_message_size_limit(usize::MAX);
+    decoder.input().adopt(frame);
+    let message = decoder
+        .next_message()
+        .expect("a valid frame")
+        .expect("a message");
+    message.into_owned()
+}
+
+// Gather the buffer's frame for one vectored write, write it when there is
+// a sink, and clear the buffer, returning its length.
+#[inline]
+fn flush(buffer: &mut BodyBuffer, sink: Option<&std::fs::File>) -> usize {
+    let mut slices = [IoSlice::new(&[]); 4];
+    let mut count = 0;
+    let mut length = 0;
+    for segment in buffer.segments() {
+        slices[count] = IoSlice::new(segment);
+        count += 1;
+        length += segment.len();
+    }
+    match sink {
+        Some(sink) => {
+            // SAFETY: the slices are `iovec`s over live segments, as
+            // `IoSlice` guarantees, and `count` of them are initialized.
+            let written = unsafe {
+                libc::writev(
+                    sink.as_raw_fd(),
+                    slices.as_ptr().cast::<libc::iovec>(),
+                    count as libc::c_int,
+                )
+            };
+            assert_eq!(written, length as isize);
+        }
+        None => {
+            black_box(&slices[..count]);
+        }
+    }
+    buffer.clear();
+    length
+}
