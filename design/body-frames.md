@@ -558,9 +558,9 @@ Decided by the user on 2026-12-17, after the freezing round measured text 4–18
 
 Measured on hana on 2026-12-18, against the floor the user asked for that day, the least work a decoder must do on the same input over a plain buffer, in the [WebSocket benchmark](../benchmarks/websocket/readme.md#results-the-floor-hana-2026-12-18). Implementation costs found and fixed: the consumed-input check per message, now once per call; the fast path's header parsed through `Header::parse`, whose large return took 20 instructions, now read in place, and `Header::parse` returns an `Option`, a length with its top bit set refused by `check_length`; the fused unmask inlined into a large caller, its accumulator kept on the stack, more than doubling the cycles of 1 KiB of text, now out of line for whole blocks; room kept after a text frame alone; and keeping copied text of 512 bytes to 16 KiB by taking the copy itself, an allocation for the next. Remaining costs above the floor, and what would remove them, are proposed below; one is an implementation cost not fixed this round: fragments that are whole go through the general path's per-frame bookkeeping, 1.45–2.16 times the floor for fragmented messages up to 1 KiB, which a fast path for whole continuation frames would remove.
 
-### Proposed: decoding several messages per call
+### Proposed: decoding several messages per call (adopted)
 
-Pending the user's decision.
+Adopted by the user on 2026-12-20, in the closure form, as [`decode_messages`](#several-messages-per-call-and-lending-without-a-count).
 
 Proposed on 2026-12-18: should the decoder offer a call that decodes every whole message the input holds, handing each to a closure, or as an iterator that borrows the decoder, keeping its cursor local and committing it to the input once? Recommended: yes, beside `decode_message` and `message`, which stay. Messages of up to 1 KiB cost 1.23–1.52 times the floor, about 60 instructions a message, which go to keeping what was found between `decode_message` and `message`, and to the input's cursor and fence checks in `data_mut` and `advance` for each message; a batch pays them once per read. The trade-off is a second way to read messages, and a closure or iterator that cannot hold a message across the next.
 
@@ -623,9 +623,19 @@ Decided by the user on 2026-12-18, after the no-freezing round, superseding [che
 
 Measured on hana on 2026-12-18, in the [WebSocket benchmark](../benchmarks/websocket/readme.md#results-the-input-append-only-hana-2026-12-18). Every case costs less than `main`; against the previous round, every case costs the same or less, but three of 64 KiB or 1 MiB, by 1.4–2.3%, and the cache gap of checking once whole is closed. Messages arriving over many small reads cost 1.7–5.9% more than the previous round, from lending the input's room for each read.
 
-### Proposed: lending without a counted share
+### Proposed: lending without a counted share (not taken)
+
+Measured and not taken on 2026-12-20, as [decided](#several-messages-per-call-and-lending-without-a-count) that day.
+
 
 Proposed on 2026-12-18: should base-buffer lend a decoder's room without a counted share of the storage, the lender instead marking its storage lent, and leaking rather than freeing storage it drops while a loan is out? Recommended: yes, as a lending of its own beside `lend`, if measured to remove the cost. Each read lends and takes back the input's room, about 180 instructions more than the previous round's swap of the whole input, two of them atomic operations on the storage's count, which keep a leaked loan's room alive; over reads of 4 KiB that costs 4.2–5.9%. A lender cannot be dropped while a session's read borrows the decoder, so storage dropped while lent belongs to a read that was leaked, for which leaking the storage too is what the counted share does now. The trade-off is that a loan outliving its lender by misuse, as a completion-based read abandoned after its buffer is dropped, leaks the storage rather than keeping it alive and freeing it later, which is why `lend` itself would keep its share.
+
+### Several messages per call, and lending without a count
+
+Decided by the user on 2026-12-20, after the append-only round:
+
+1. **Lending without the atomic count, measured first.** A second lending path in base-buffer, `lend_pinned_up_to`, lent the room without a counted handle, the lender marking its storage lent and leaking it, rather than freeing it, when it moved, released or was dropped before the loan was restored in place, so that no safe caller could free storage a loan still reached. Measured on hana, at reads of 4 KiB it cost the same as the counted loan, within 2.4% either way, 14 instructions a read fewer of the 165 a read costs over the previous round's swap of the whole input: the two atomic operations are not that cost; building the body buffer over the loan and taking it back are. As decided for that case, the count is kept and the path removed before release.
+2. **Several messages per call.** `Decoder::decode_messages(each)` decodes every whole message and control frame the input holds, calling `each` with each `Message<'_>`, borrowed for that call. Messages in one frame one after another are read in one pass over the input, with a cursor of its own, which the input advances past once, so the hand-over between `decode_message` and `message` and the input's checks are paid once per read; fragments and control frames among them are read as `decode_message` reads them. `each` returns `ControlFlow`: `Continue(())` reads on; `Break(value)` stops, returning `Ok(ControlFlow::Break(value))` and leaving the message it stopped at found, so `message` and `take_payload` read it, and the next call to decode reads on after it. The call returns `Ok(ControlFlow::Continue(()))` once the input holds no more whole messages, or after the close frame, which `each` sees as `Message::Close`. A violation of the protocol returns `Err`, after `each` has seen the messages before it, and fails the decoder, as `decode_message` does. The decoder is borrowed while `each` runs, so a message is kept by copying its bytes, or by stopping at it and calling `take_payload`. Measured on hana, a message of 16 bytes costs 0.59 times the floor for binary and 0.67 for text, against 1.21 and 1.14 with `decode_message`, 125 bytes about the floor, and 1 KiB 1.15–1.20 times. The oracle reads with it as a fourth way, and the hostile fuzz target with it when its first byte says.
 
 ### Releasing the gap between fragments
 
