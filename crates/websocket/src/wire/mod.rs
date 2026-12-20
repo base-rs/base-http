@@ -11,13 +11,16 @@
 //! - A [`Decoder`] reads from an input of its own, a [`StreamBuffer`] that a
 //!   session reads what it receives into, and finds pieces of messages as
 //!   [`Event`]s, or whole [`Message`]s, assembled in place when they span
-//!   frames, borrowed from the input or kept as [`SharedBytes`]. It unmasks
-//!   payload in place, checks text as UTF-8 as it arrives, unless told not to,
-//!   and enforces RFC 6455's rules and a message limit, failing with the close
-//!   code each violation calls for.
+//!   frames, borrowed from the input, or kept with [`Message::into_owned`],
+//!   shared where they arrived when large, as base-buffer's [`SharedBytes`],
+//!   and copied when small. It unmasks payload in place, checks text as
+//!   UTF-8 as it arrives, unless told not to, and enforces RFC 6455's rules
+//!   and a message limit, failing with the close code each violation calls
+//!   for.
 //! - An [`Encoder`] writes frame headers, as [`FrameHeader`] values that are
-//!   body data without allocating. [`apply_mask`] masks a client's payload in
-//!   place, and [`mask_into`] copies a borrowed one once while masking it.
+//!   body data without allocating, for any [`Message`], borrowed or owned.
+//!   [`apply_mask`] masks a client's payload in place, and [`mask_into`]
+//!   copies a borrowed one once while masking it.
 //!
 //! Neither allocates per frame: the decoder's only allocation is its input's
 //! storage, which grows while a large message arrives and returns to its read
@@ -30,14 +33,16 @@ mod error;
 mod frame;
 mod input;
 mod mask;
+mod message;
 mod utf8;
 
-pub use close::{CloseCode, CloseFrame, ClosePayload};
-pub use decoder::{Data, Decoder, Event, Message, Payload};
+pub use close::{CloseCode, ClosePayload};
+pub use decoder::{Data, Decoder, Event, Payload};
 pub use encoder::{Encoder, FrameHeader};
 pub use error::ProtocolError;
 pub use input::Input;
 pub use mask::{apply_mask, mask_into};
+pub use message::{Bytes, CloseFrame, Message, Text};
 
 /// The decoder's input, and the bytes of a message kept beyond the next read,
 /// from base-buffer.

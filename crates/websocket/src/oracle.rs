@@ -25,14 +25,15 @@ use std::{
     str,
 };
 
-use base_http::body::{BodyBuffer, Read as BodyRead, ReadableBody, SharedBytes, StreamBuffer};
+use base_http::body::{BodyBuffer, Read as BodyRead, ReadableBody, StreamBuffer};
 use base_scheduler::Cancellation;
 use tungstenite::protocol::{Role as TheirRole, WebSocket, WebSocketConfig};
 
 use crate::{
     session,
     wire::{
-        CloseFrame, DEFAULT_MESSAGE_SIZE_LIMIT, Decoder, Event, Message, MessageKind, Payload, Role,
+        CloseFrame, DEFAULT_MESSAGE_SIZE_LIMIT, Decoder, Encoder, Event, Message, MessageKind,
+        Payload, Role,
     },
 };
 
@@ -47,8 +48,84 @@ enum Seen {
     Close(Option<(u16, String)>),
 }
 
-fn close(close: Option<CloseFrame<'_>>) -> Seen {
-    Seen::Close(close.map(|close| (close.code.get(), close.reason.to_owned())))
+fn close(close: Option<&CloseFrame<'_>>) -> Seen {
+    Seen::Close(close.map(|close| (close.code.get(), utf8(&close.reason).to_owned())))
+}
+
+// Messages kept with `into_owned`, each with the payload it had when it was
+// found, which it must keep however the decoder reads on: a payload shared
+// where it arrived is never written again while it is kept.
+#[derive(Default)]
+struct Kept(Vec<(Message<'static>, Option<Vec<u8>>)>);
+
+impl Kept {
+    // Keep `message`, found with `payload`, checking it kept the same bytes,
+    // and that sent, borrowed and kept, it is received as it was.
+    fn keep(&mut self, message: Message<'_>, payload: Option<Vec<u8>>) {
+        sent(&message);
+        let owned = message.into_owned();
+        assert_eq!(owned.payload().map(<[u8]>::to_vec), payload);
+        sent(&owned);
+        // Once in a while, the oldest goes, as an application drops what it
+        // kept, so that the input's storage is reclaimed.
+        if self.0.len() >= 8 {
+            self.0.remove(0);
+        }
+        self.0.push((owned, payload));
+        self.check();
+    }
+
+    // Whether every message kept still holds what it was found with.
+    fn check(&self) {
+        for (message, payload) in &self.0 {
+            assert_eq!(message.payload().map(<[u8]>::to_vec), *payload);
+            if let Message::Text(text) = message {
+                utf8(text);
+            }
+            // A clone shares the same bytes.
+            assert_eq!(message.clone().payload(), message.payload());
+        }
+    }
+}
+
+// Send `message` as a server, with `session::write_message`, and as a
+// client, masked, and check that a decoder at the other end receives it as
+// it was.
+fn sent(message: &Message<'_>) {
+    for (from, to, mask) in [
+        (Role::Server, Role::Client, None),
+        (Role::Client, Role::Server, Some([7, 1, 8, 2])),
+    ] {
+        let mut buffer = BodyBuffer::new();
+        session::write_message(&mut Encoder::new(from), message, mask, &mut buffer);
+        let wire: Vec<u8> = buffer.segments().flatten().copied().collect();
+        let mut decoder = Decoder::new(to)
+            .with_message_size_limit(usize::MAX)
+            .with_text_validation(!matches!(message, Message::UncheckedText(_)));
+        decoder.input().extend(&wire);
+        let received = decoder.next_message().expect("a valid frame");
+        // Unchecked text is sent as text, and received checked when it is.
+        match (message, received) {
+            (Message::UncheckedText(sent), Some(Message::UncheckedText(got))) => {
+                assert_eq!(sent, &got);
+            }
+            (Message::Close(sent), Some(Message::Close(got))) => {
+                let cut = |close: Option<&CloseFrame<'_>>| {
+                    close.map(|close| {
+                        let payload = crate::wire::ClosePayload::new(close.code, &close.reason);
+                        payload.as_ref().to_vec()
+                    })
+                };
+                assert_eq!(cut(sent.as_ref()), cut(got.as_ref()));
+            }
+            (sent, got) => assert_eq!(Some(sent), got.as_ref()),
+        }
+    }
+}
+
+// A message's payload, owned, as the oracle compares it.
+fn payload_of(message: &Message<'_>) -> Option<Vec<u8>> {
+    message.payload().map(<[u8]>::to_vec)
 }
 
 // What a decoder delivered, and the close code with which it failed, if it
@@ -82,7 +159,9 @@ pub(crate) enum Reading {
 }
 
 /// How the `wire` decoder is used besides: whether it checks text, whether
-/// what it finds is kept with `take_payload`, whether input is read into
+/// messages it finds are kept with `Message::into_owned`, after
+/// `decode_message` and inside `decode_messages`'s closure, and checked
+/// until the end, whether input is read into
 /// `input`'s spare room rather than added to it, whether input added is an
 /// owned vector, which the input adopts when it holds nothing unread, or
 /// borrowed bytes, which it copies, whether the next chunk is added as soon
@@ -366,6 +445,7 @@ fn model(bytes: &[u8], role: Role, limit: Option<u64>, validate: bool) -> (Outco
 // lasts, and a close ends reading.
 fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> Outcome {
     let mut outcome = Outcome::default();
+    let mut kept = Kept::default();
     // Pieces read so far of an unfinished message.
     let mut pieces = Vec::new();
     let mut turn = 0u32;
@@ -378,7 +458,7 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
         next += 1;
         loop {
             if let Reading::Batches = reading {
-                match batch(&mut decoder, uses, &mut outcome) {
+                match batch(&mut decoder, uses, &mut outcome, &mut kept, &mut turn) {
                     Some(true) => continue,
                     Some(false) => break,
                     None => return outcome,
@@ -400,10 +480,7 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                             give(&mut decoder, chunks[next], uses);
                             next += 1;
                         }
-                        // Kept with `take_payload` when asked, which must give
-                        // the same bytes.
-                        // What the event holds, owned, so that it can be
-                        // taken afterwards.
+                        // What the event holds, owned.
                         let (bytes, data, seen) = match decoder.event().expect("an event found") {
                             Event::Data(data) => {
                                 // Every piece of a message is of the same
@@ -433,18 +510,10 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                             Event::Pong(payload) => {
                                 (payload.to_vec(), None, Some(Seen::Pong(payload.to_vec())))
                             }
-                            Event::Close(frame) => (Vec::new(), None, Some(close(frame))),
+                            Event::Close(frame) => (Vec::new(), None, Some(close(frame.as_ref()))),
                         };
                         // A piece is not a message; a control frame is.
                         assert_eq!(decoder.message().is_none(), data.is_some());
-                        if uses.take {
-                            let kept = decoder.take_payload().expect("a payload to take");
-                            if !matches!(seen, Some(Seen::Close(_))) {
-                                assert_eq!(kept, bytes);
-                            }
-                            assert!(decoder.event().is_none());
-                            assert!(decoder.take_payload().is_none());
-                        }
                         match data {
                             Some((message_end, kind)) => {
                                 pieces.extend_from_slice(&bytes);
@@ -471,17 +540,10 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                         }
                         // The bytes this read found, which pieces read before
                         // it do not include.
-                        let found = match message {
-                            Message::Text(text) => Some(utf8(text).as_bytes().to_vec()),
-                            Message::Binary(bytes)
-                            | Message::UncheckedText(bytes)
-                            | Message::Ping(bytes)
-                            | Message::Pong(bytes) => Some(bytes.to_vec()),
-                            Message::Close(_) => None,
-                        };
-                        let seen = match message {
+                        let found = payload_of(&message);
+                        let seen = match &message {
                             Message::Text(text) => {
-                                pieces.extend_from_slice(text.as_bytes());
+                                pieces.extend_from_slice(utf8(text).as_bytes());
                                 whole(&mut pieces, MessageKind::Text, validate)
                             }
                             Message::Binary(bytes) => {
@@ -494,14 +556,10 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                             }
                             Message::Ping(payload) => Seen::Ping(payload.to_vec()),
                             Message::Pong(payload) => Seen::Pong(payload.to_vec()),
-                            Message::Close(frame) => close(frame),
+                            Message::Close(frame) => close(frame.as_ref()),
                         };
                         if uses.take {
-                            let kept = decoder.take_payload().expect("a payload to take");
-                            if let Some(found) = found {
-                                assert_eq!(kept, found);
-                            }
-                            assert!(decoder.message().is_none());
+                            kept.keep(message, found);
                         }
                         Some(seen)
                     })
@@ -514,6 +572,7 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
                     // What the input keeps is bounded by what it holds of a
                     // message, however much was consumed between fragments.
                     assert!(decoder.retains_little(), "the input grew: {decoder:?}");
+                    kept.check();
                     break;
                 }
                 Err(error) => {
@@ -528,49 +587,59 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
             }
         }
     }
+    kept.check();
     outcome
 }
 
-// Read every whole message the input holds with `decode_messages`, stopping
-// at each data message to take it when `uses` keeps what is found, and check
-// its contract as `ours` does: whether to read on, `Some(true)`, or wait for
-// more input, `Some(false)`; `None` once the decoder failed.
-fn batch(decoder: &mut Decoder, uses: Use, outcome: &mut Outcome) -> Option<bool> {
+// Read every whole message the input holds with `decode_messages`, keeping
+// data messages with `into_owned` when `uses` keeps what is found, by turns
+// inside the closure and after stopping at one, and check its contract as
+// `ours` does: whether to read on, `Some(true)`, or wait for more input,
+// `Some(false)`; `None` once the decoder failed.
+fn batch(
+    decoder: &mut Decoder,
+    uses: Use,
+    outcome: &mut Outcome,
+    kept: &mut Kept,
+    turn: &mut u32,
+) -> Option<bool> {
     let mut found = None;
     let result = decoder.decode_messages(|message| {
-        let (seen, bytes) = match message {
-            Message::Text(text) => (
-                Seen::Text(utf8(text).to_owned()),
-                Some(text.as_bytes().to_vec()),
-            ),
-            Message::Binary(bytes) => (Seen::Binary(bytes.to_vec()), Some(bytes.to_vec())),
-            Message::UncheckedText(bytes) => {
-                (Seen::UncheckedText(bytes.to_vec()), Some(bytes.to_vec()))
-            }
-            Message::Ping(payload) => (Seen::Ping(payload.to_vec()), None),
-            Message::Pong(payload) => (Seen::Pong(payload.to_vec()), None),
-            Message::Close(frame) => (close(frame), None),
+        let seen = match &message {
+            Message::Text(text) => Seen::Text(utf8(text).to_owned()),
+            Message::Binary(bytes) => Seen::Binary(bytes.to_vec()),
+            Message::UncheckedText(bytes) => Seen::UncheckedText(bytes.to_vec()),
+            Message::Ping(payload) => Seen::Ping(payload.to_vec()),
+            Message::Pong(payload) => Seen::Pong(payload.to_vec()),
+            Message::Close(frame) => close(frame.as_ref()),
         };
         outcome.seen.push(seen);
-        match bytes {
-            Some(bytes) if uses.take => {
-                found = Some(bytes);
-                ControlFlow::Break(())
-            }
-            _ => ControlFlow::Continue(()),
+        if !uses.take || message.kind().is_none() {
+            return ControlFlow::Continue(());
+        }
+        *turn += 1;
+        let payload = payload_of(&message);
+        if turn.is_multiple_of(3) {
+            // Stopped at, to keep after.
+            found = payload;
+            ControlFlow::Break(())
+        } else {
+            kept.keep(message, payload);
+            ControlFlow::Continue(())
         }
     });
     match result {
         Ok(ControlFlow::Break(())) => {
             // Stopped at a data message, which stays found.
-            let kept = decoder.take_payload().expect("a payload to take");
-            assert_eq!(Some(kept.to_vec()), found);
-            assert!(decoder.message().is_none());
+            let message = decoder.message().expect("the message stopped at");
+            assert_eq!(payload_of(&message), found);
+            kept.keep(message, found);
             Some(true)
         }
         Ok(ControlFlow::Continue(())) => {
             assert!(decoder.needs_input() || decoder.is_closed());
             assert!(decoder.retains_little(), "the input grew: {decoder:?}");
+            kept.check();
             Some(false)
         }
         Err(error) => {
@@ -790,36 +859,37 @@ pub(crate) fn fuzz(input: &[u8]) {
     compare(bytes, &chunks, role, reading, limit, uses);
 }
 
-// Poll a read of `body` into `decoder` once, waiting, and leak it: the
-// storage lent is never returned. The fuzzer, whose runs would accumulate the
-// leaks until it ran out of memory, leaves the decoder as a leaked read does,
-// with an empty input of its read size.
-#[cfg(not(fuzzing))]
+// Poll a read of `body` into `decoder` once, waiting, and leak it, as
+// `mem::forget` leaves it, neither completed nor dropped. Its memory is freed
+// without dropping it, so that the fuzzer's memory does not grow with each
+// input; the read's loan stays with the decoder, which drops it at the next
+// read.
+#[allow(unsafe_code)]
 fn leak(decoder: &mut Decoder, body: &mut Fed) {
+    use std::{alloc::Layout, mem::ManuallyDrop, pin::Pin};
     let never = Cancellation::never();
-    let mut read = Box::pin(session::read(decoder, body, &never));
+    let mut read = ManuallyDrop::new(Box::pin(session::read(decoder, body, &never)));
     let waker = std::task::Waker::noop();
     let poll = read
         .as_mut()
         .poll(&mut std::task::Context::from_waker(waker));
     assert!(poll.is_pending());
-    std::mem::forget(read);
-}
-
-#[cfg(fuzzing)]
-fn leak(decoder: &mut Decoder, _: &mut Fed) {
-    // As a leaked read leaves the decoder: its spare room lent, as
-    // `session::read` lends it, and nothing committed. The loan is dropped
-    // rather than leaked, so that the fuzzer's memory does not grow with each
-    // input; the decoder sees the same.
-    drop(decoder.buffer().lend());
+    let layout = Layout::for_value(&**read);
+    // SAFETY: the box is never used again; its contents are not dropped, as
+    // a leak leaves them.
+    let memory = Box::into_raw(unsafe { Pin::into_inner_unchecked(ManuallyDrop::take(&mut read)) })
+        .cast::<u8>();
+    // SAFETY: allocated by the box with this layout, and not freed since.
+    unsafe { std::alloc::dealloc(memory, layout) };
 }
 
 /// Feed a decoder through the session layer from bodies that misbehave as the
 /// fuzzer chooses, checking that whatever they do, the decoder fails with a
 /// protocol error at most, never panics, and offers only UTF-8 as text. The
 /// first byte chooses the role, the reading, whether every message is read
-/// at once with `decode_messages`, and whether what is found is kept; then each read is a byte choosing what its body does, a byte giving
+/// at once with `decode_messages`, and whether messages found are kept with
+/// `into_owned`, and checked to keep their bytes; then each read is a byte
+/// choosing what its body does, a byte giving
 /// its length, at most what is left, and that many bytes: it reads or gives
 /// them, and then changes a byte of the buffer it is handed, consumes some of
 /// it, clears it or swaps its storage for other bytes, or waits, and is
@@ -836,6 +906,10 @@ pub(crate) fn hostile(input: &[u8]) {
     };
     let mut decoder = Decoder::new(role).with_read_size(64);
     let mut turn = 0u32;
+    // Messages kept with `into_owned`, which hold their bytes whatever the
+    // bodies do after.
+    let mut kept = Kept::default();
+    let keeps = choice & 0x80 != 0;
     while let [action, length, after @ ..] = rest {
         let (bytes, after) = after.split_at(usize::from(*length).min(after.len()));
         rest = after;
@@ -864,14 +938,19 @@ pub(crate) fn hostile(input: &[u8]) {
         if choice & 0x40 != 0 {
             // Every whole message at once.
             let result = decoder.decode_messages(|message| {
-                if let Message::Text(text) = message {
+                if let Message::Text(text) = &message {
                     utf8(text);
+                }
+                if keeps {
+                    let payload = payload_of(&message);
+                    kept.keep(message, payload);
                 }
                 ControlFlow::<()>::Continue(())
             });
             if result.is_err() {
                 return;
             }
+            kept.check();
             continue;
         }
         loop {
@@ -892,15 +971,17 @@ pub(crate) fn hostile(input: &[u8]) {
             {
                 utf8(text);
             }
-            if let Some(Message::Text(text)) = decoder.message() {
-                utf8(text);
-            }
-            if choice & 0x80 != 0
-                && let Some(kept) = decoder.take_payload()
-            {
-                let _: SharedBytes = kept;
+            if let Some(message) = decoder.message() {
+                if let Message::Text(text) = &message {
+                    utf8(text);
+                }
+                if keeps {
+                    let payload = payload_of(&message);
+                    kept.keep(message, payload);
+                }
             }
         }
+        kept.check();
     }
 }
 
@@ -1090,14 +1171,6 @@ mod tests {
         agree(role, &huge, LIMIT);
     }
 
-    // The hostile bodies' action left out: none, or, under Miri, which
-    // reports the leak and runs the session tests' leaked read instead, the
-    // read leaked.
-    #[cfg(not(miri))]
-    const LEFT_OUT: Option<u8> = None;
-    #[cfg(miri)]
-    const LEFT_OUT: Option<u8> = Some(5);
-
     #[test]
     fn hostile_bodies_change_no_text() {
         // A text message in fragments, characters split between them and
@@ -1117,11 +1190,8 @@ mod tests {
         for step in [3, 11, 64] {
             let chunks: Vec<&[u8]> = wire.chunks(step).collect();
             for harmed in (0..chunks.len()).step_by(SPLITS) {
-                for action in (0u8..48)
-                    .step_by(SPLITS)
-                    .filter(|action| Some(action & 7) != LEFT_OUT)
-                {
-                    for choice in [0x00, 0x01, 0x03, 0x83, 0x55] {
+                for action in (0u8..48).step_by(SPLITS) {
+                    for choice in [0x00, 0x01, 0x03, 0x83, 0x55, 0xc1] {
                         let mut input = vec![choice];
                         for (index, chunk) in chunks.iter().enumerate() {
                             // Every other chunk given; the one harmed as the
@@ -1147,8 +1217,7 @@ mod tests {
         hostile(&[0x01, 1, 0]);
         // Text in fragments, a read leaked while a fragment is held, then
         // more: found by the fuzzer when its leak skipped handing out the
-        // input. Its read leaked, it is left out under Miri, as `LEFT_OUT`.
-        #[cfg(not(miri))]
+        // input.
         {
             hostile(&[
                 3, 0, 7, 1, 5, 104, 195, 169, 55, 108, 0, 7, 137, 1, 33, 0, 5, 111, 32, 0, 7, 119,
@@ -1174,14 +1243,20 @@ mod tests {
             assert!(read.as_mut().poll(&mut context).is_pending());
             assert!(read.as_mut().poll(&mut context).is_ready());
         }
-        assert_eq!(decoder.next_message(), Ok(Some(Message::Text("woken"))));
+        assert_eq!(
+            decoder.next_message(),
+            Ok(Some(Message::Text("woken".into())))
+        );
         // Read again, without waiting.
         body.bytes = frame(Role::Client, 0x81, b"again");
         {
             let mut read = Box::pin(session::read(&mut decoder, &mut body, &never));
             assert!(read.as_mut().poll(&mut context).is_ready());
         }
-        assert_eq!(decoder.next_message(), Ok(Some(Message::Text("again"))));
+        assert_eq!(
+            decoder.next_message(),
+            Ok(Some(Message::Text("again".into())))
+        );
         body.close(None);
     }
 

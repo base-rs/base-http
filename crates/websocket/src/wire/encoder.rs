@@ -4,7 +4,7 @@
 use std::fmt;
 
 use super::{
-    CONTROL_PAYLOAD_SIZE_LIMIT, ControlKind, MessageKind, Role,
+    CONTROL_PAYLOAD_SIZE_LIMIT, ControlKind, Message, MessageKind, Role,
     frame::{BINARY, CLOSE, CONTINUATION, HEADER_SIZE_LIMIT, PING, PONG, TEXT},
 };
 
@@ -19,7 +19,7 @@ pub struct FrameHeader {
 
 impl FrameHeader {
     // Encode a header, with the payload's length in its shortest form.
-    fn new(fin: bool, opcode: u8, length: usize, mask: Option<[u8; 4]>) -> Self {
+    pub(crate) fn new(fin: bool, opcode: u8, length: usize, mask: Option<[u8; 4]>) -> Self {
         let mut bytes = [0; HEADER_SIZE_LIMIT];
         bytes[0] = (u8::from(fin) << 7) | opcode;
         let masked = if mask.is_some() { 0x80 } else { 0 };
@@ -123,6 +123,32 @@ impl Encoder {
         };
         self.message = if last { None } else { Some(kind) };
         FrameHeader::new(last, opcode, length, mask)
+    }
+
+    /// The header of `message`, borrowed or owned, sent as one frame: a data
+    /// message whole, or a control frame, whose payload follows it, a close
+    /// frame's as [`ClosePayload::new`](super::ClosePayload::new) makes it
+    /// from its code and reason.
+    ///
+    /// # Panics
+    ///
+    /// As [`data`](Self::data) and [`control`](Self::control) do.
+    pub fn message(&mut self, message: &Message<'_>, mask: Option<[u8; 4]>) -> FrameHeader {
+        match message {
+            Message::Text(text) => self.data(MessageKind::Text, true, text.len(), mask),
+            Message::UncheckedText(bytes) => self.data(MessageKind::Text, true, bytes.len(), mask),
+            Message::Binary(bytes) => self.data(MessageKind::Binary, true, bytes.len(), mask),
+            Message::Ping(bytes) => self.control(ControlKind::Ping, bytes.len(), mask),
+            Message::Pong(bytes) => self.control(ControlKind::Pong, bytes.len(), mask),
+            Message::Close(close) => {
+                let length = close.as_ref().map_or(0, |close| {
+                    super::ClosePayload::new(close.code, &close.reason)
+                        .as_ref()
+                        .len()
+                });
+                self.control(ControlKind::Close, length, mask)
+            }
+        }
     }
 
     /// The header of a control frame of `length` bytes.

@@ -3,15 +3,17 @@
 
 use std::{fmt, mem, ops::ControlFlow, str};
 
-use base_buffer::{SharedBytes, StreamBuffer};
+use base_buffer::StreamBuffer;
 
 use super::{
     CONTROL_PAYLOAD_SIZE_LIMIT, ControlKind, DEFAULT_MESSAGE_SIZE_LIMIT, Input, MessageKind,
     ProtocolError, Role,
-    close::{CloseCode, CloseFrame, parse_close},
+    close::{CloseCode, parse_close},
+    encoder::FrameHeader,
     error::fail,
     frame::{BINARY, CLOSE, CONTINUATION, Header, PING, PONG, TEXT},
     mask::{apply_mask, unmask_ascii, unmask_from},
+    message::{Bytes, CloseFrame, Message, Text, text},
     utf8,
 };
 
@@ -19,8 +21,13 @@ use super::{
 // that a header alone commits no more memory than this.
 const STEP: usize = 256 * 1024;
 
+// Messages of at least this many bytes are fenced in the input as they are
+// found, so that keeping one shares it where it arrived, when the input's
+// rule for sharing a piece agrees; smaller ones are copied when kept.
+const SHARED: usize = 512;
+
 /// What the [`Decoder`] read next: a piece of a message or a control frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event<'a> {
     /// Some of a message's data.
     Data(Data<'a>),
@@ -81,28 +88,6 @@ impl<'a> Payload<'a> {
     }
 }
 
-/// A whole message, or a control frame, as [`Decoder::decode_message`]
-/// reads it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Message<'a> {
-    /// A text message.
-    Text(&'a str),
-    /// A binary message.
-    Binary(&'a [u8]),
-    /// A text message the decoder did not check, as it reads with
-    /// [`with_text_validation(false)`](Decoder::with_text_validation): the
-    /// application checks it, and fails the connection with 1007 when it is
-    /// not UTF-8, as RFC 6455's section 8.1 requires.
-    UncheckedText(&'a [u8]),
-    /// A ping, which the receiver answers with a pong carrying its payload.
-    Ping(&'a [u8]),
-    /// A pong.
-    Pong(&'a [u8]),
-    /// The peer's close frame, with its code and reason unless it carried
-    /// none. The decoder reads nothing after it.
-    Close(Option<CloseFrame<'a>>),
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Header,
@@ -116,12 +101,15 @@ enum State {
 enum Ready {
     Nothing,
     // A message in one frame, whole in the input with nothing before it but
-    // its header: its `length` bytes at `start`.
+    // its header: its `length` bytes at `start`, and, when it was fenced to
+    // be kept without a copy, the length of the header a server sends it
+    // with, written over the end of the header it arrived with.
     Frame {
         kind: MessageKind,
         start: usize,
         length: usize,
         message: bool,
+        framed: u8,
     },
     // The first `length` bytes of the input: a piece, or a whole message.
     Data {
@@ -154,7 +142,8 @@ enum Ready {
 /// [`decode_message`](Self::decode_message), message by message, and reads
 /// what each found with [`event`](Self::event) or [`message`](Self::message).
 /// What was found stays the decoder's, borrowed until the next call to
-/// decode, unless [`take_payload`](Self::take_payload) keeps it beyond that.
+/// decode; a message kept beyond that is kept with
+/// [`Message::into_owned`], without a copy when it is large.
 /// [`next_event`](Self::next_event) and [`next_message`](Self::next_message)
 /// do both in one call. The decoder keeps its position between calls, and
 /// its input keeps what was added to it, so a session can stop between reads
@@ -363,6 +352,31 @@ impl Decoder {
         self.state == State::Closed
     }
 
+    // The control frame found, as a message, out of the data messages' way.
+    #[inline(never)]
+    fn control_message(&self) -> Option<Message<'_>> {
+        let Ready::Control {
+            kind,
+            start,
+            length,
+            ..
+        } = self.ready
+        else {
+            return None;
+        };
+        let payload = &self.input.data()[start..start + length];
+        let input = &self.input;
+        Some(match kind {
+            ControlKind::Ping => Message::Ping(Bytes::input(payload, input, 0)),
+            ControlKind::Pong => Message::Pong(Bytes::input(payload, input, 0)),
+            ControlKind::Close => Message::Close(close_frame(payload).map(|close| CloseFrame {
+                code: close.code,
+                // After the code, as `parse_close` read it.
+                reason: Text::checked(Bytes::input(&payload[2..], input, 0)),
+            })),
+        })
+    }
+
     /// Decode the next piece of a message or control frame, returning whether
     /// there is one to read with [`event`](Self::event): `false` until more
     /// input arrives, and after the close frame.
@@ -440,75 +454,29 @@ impl Decoder {
     /// [`decode_event`](Self::decode_event) found a piece.
     #[inline]
     pub fn message(&self) -> Option<Message<'_>> {
-        let (kind, start, length) = match self.ready {
+        let (kind, start, length, framed) = match self.ready {
             Ready::Frame {
                 kind,
                 start,
                 length,
                 message: true,
-            } => (kind, start, length),
+                framed,
+            } => (kind, start, length, framed),
             Ready::Data {
                 kind,
                 length,
                 message: true,
                 ..
-            } => (kind, 0, length),
-            Ready::Control { .. } => {
-                return self.event().map(|event| match event {
-                    Event::Ping(payload) => Message::Ping(payload),
-                    Event::Pong(payload) => Message::Pong(payload),
-                    Event::Close(close) => Message::Close(close),
-                    Event::Data(_) => unreachable!("a control frame"),
-                });
-            }
+            } => (kind, 0, length, 0),
+            Ready::Control { .. } => return self.control_message(),
             _ => return None,
         };
-        Some(match self.payload(kind, start, length) {
-            Payload::Text(text) => Message::Text(text),
-            Payload::Binary(bytes) => Message::Binary(bytes),
-            Payload::UncheckedText(bytes) => Message::UncheckedText(bytes),
-        })
-    }
-
-    /// Take the payload of what was found to keep beyond the next call to
-    /// decode: a message's or a piece's bytes, shared where they arrived
-    /// without a copy when they are large, at least 512 bytes and half the
-    /// input's storage, and copied otherwise, as
-    /// [`StreamBuffer::take_front`] decides; a control frame's payload is
-    /// copied. `None` when nothing was found. What was found is released, so
-    /// [`message`](Self::message) and [`event`](Self::event) then return
-    /// `None`.
-    ///
-    /// Small messages are kept most cheaply in storage of the application's
-    /// own, reused: copying [`message`](Self::message)'s bytes into a vector
-    /// the application keeps, with `extend_from_slice`, allocates nothing,
-    /// and cost about half what this does for 16 bytes, as measured; this
-    /// costs least for large messages, which it shares.
-    #[inline]
-    pub fn take_payload(&mut self) -> Option<SharedBytes> {
-        match mem::replace(&mut self.ready, Ready::Nothing) {
-            Ready::Nothing => None,
-            Ready::Frame { start, length, .. } => {
-                self.input.advance(start);
-                Some(self.input.take_front(length))
-            }
-            Ready::Data { length, .. } => {
-                let payload = self.input.take_front(length);
-                self.consumed_front(length);
-                Some(payload)
-            }
-            Ready::Control {
-                offset,
-                size,
-                start,
-                length,
-                ..
-            } => {
-                let payload = SharedBytes::from(self.input.data()[start..start + length].to_vec());
-                self.consume(offset, size);
-                Some(payload)
-            }
-        }
+        let bytes = Bytes::input(
+            &self.input.data()[start..start + length],
+            &self.input,
+            framed,
+        );
+        Some(message(kind, self.validate, bytes))
     }
 
     /// The next piece of a message or control frame, or `None` until more
@@ -534,12 +502,11 @@ impl Decoder {
     /// Returns `ControlFlow::Continue(())` once the input holds no more whole
     /// messages, or after the close frame, and `ControlFlow::Break` with the
     /// value `each` returned to stop early, leaving the message it stopped
-    /// at found: [`message`](Self::message) and
-    /// [`take_payload`](Self::take_payload) read it, and the next call to
-    /// decode reads on after it. The decoder is borrowed while `each` runs,
-    /// so a message is kept by copying its bytes, or by stopping and taking
-    /// it. A violation of the protocol fails the decoder, after `each` has
-    /// seen the messages before it, as `decode_message` would.
+    /// at found: [`message`](Self::message) reads it, and the next call to
+    /// decode reads on after it. A message `each` keeps beyond its call it
+    /// keeps with [`Message::into_owned`], as anywhere else. A violation of
+    /// the protocol fails the decoder, after `each` has seen the messages
+    /// before it, as `decode_message` would.
     ///
     /// ```rust
     /// use std::ops::ControlFlow;
@@ -599,7 +566,13 @@ impl Decoder {
             return Ok(None);
         }
         self.assembling = true;
-        let limit = Some(self.message_size_limit);
+        // Messages the input would fence, to be shared where they arrived
+        // when kept, are left for `decode_message`, which fences them as it
+        // finds them: those read here are copied when kept.
+        let limit = Some(
+            self.message_size_limit
+                .min(self.input.fence_floor().saturating_sub(1)),
+        );
         let data = self.input.data_mut();
         let mut at = 0;
         let mut stopped = None;
@@ -619,12 +592,7 @@ impl Decoder {
                 }
             };
             let payload = &data[at + start..at + start + length];
-            let message = match kind {
-                MessageKind::Binary => Message::Binary(payload),
-                MessageKind::Text if self.validate => Message::Text(checked(payload)),
-                MessageKind::Text => Message::UncheckedText(payload),
-            };
-            if let ControlFlow::Break(flow) = each(message) {
+            if let ControlFlow::Break(flow) = each(message(kind, self.validate, payload.into())) {
                 stopped = Some((flow, kind, start, length));
                 break;
             }
@@ -645,6 +613,7 @@ impl Decoder {
                 start,
                 length,
                 message: true,
+                framed: 0,
             };
             self.starved = false;
             flow
@@ -671,7 +640,7 @@ impl Decoder {
         let bytes = &self.input.data()[start..start + length];
         match kind {
             MessageKind::Binary => Payload::Binary(bytes),
-            MessageKind::Text if self.validate => Payload::Text(checked(bytes)),
+            MessageKind::Text if self.validate => Payload::Text(text(bytes)),
             MessageKind::Text => Payload::UncheckedText(bytes),
         }
     }
@@ -692,8 +661,67 @@ impl Decoder {
                 .step(assembling)
                 .map_err(|error| fail(&mut self.failed, error))?,
         };
+        if found {
+            self.fence();
+        }
         self.starved = !found;
         Ok(found)
+    }
+
+    // Let a message found be kept without a copy when it is large, by
+    // fencing it in the input, which then never writes it again while it is
+    // shared.
+    #[inline]
+    fn fence(&mut self) {
+        match self.ready {
+            Ready::Frame {
+                kind,
+                start,
+                length,
+                message: true,
+                ..
+            } if length >= SHARED => {
+                let framed = self.fence_frame(kind, start, length);
+                if let Ready::Frame { framed: slot, .. } = &mut self.ready {
+                    *slot = framed;
+                }
+            }
+            Ready::Data {
+                length,
+                message: true,
+                ..
+            } if length >= SHARED => {
+                self.input.fence(0..length);
+            }
+            _ => {}
+        }
+    }
+
+    // Fence a large message found in one frame, after writing the header a
+    // server sends it with over the end of the header it arrived with, which
+    // is never shorter, so that kept, it is sent as it lies, header and
+    // payload in one piece; the header's length, or 0 when it was not
+    // fenced, and is copied when kept.
+    #[inline(never)]
+    fn fence_frame(&mut self, kind: MessageKind, start: usize, length: usize) -> u8 {
+        if length < self.input.fence_floor() {
+            return 0;
+        }
+        let opcode = match kind {
+            MessageKind::Text => TEXT,
+            MessageKind::Binary => BINARY,
+        };
+        let header = FrameHeader::new(true, opcode, length, None);
+        let header = header.as_ref();
+        let Some(at) = start.checked_sub(header.len()) else {
+            return 0;
+        };
+        self.input.data_mut()[at..start].copy_from_slice(header);
+        if self.input.fence(at..start + length) {
+            header.len() as u8
+        } else {
+            0
+        }
     }
 
     // Decode the common case without the general path's bookkeeping: with
@@ -732,11 +760,17 @@ impl Decoder {
             Ok(found) => found,
             Err(error) => return Some(Err(fail(&mut self.failed, error))),
         };
+        let framed = if assembling && length >= SHARED {
+            self.fence_frame(kind, start, length)
+        } else {
+            0
+        };
         self.ready = Ready::Frame {
             kind,
             start,
             length,
             message: assembling,
+            framed,
         };
         self.starved = false;
         Some(Ok(true))
@@ -928,6 +962,7 @@ impl Decoder {
             start: size,
             length,
             message: assembling,
+            framed: 0,
         };
         Ok(true)
     }
@@ -1350,32 +1385,15 @@ fn plain_after(plain: u8, fused: bool, ascii: bool) -> u8 {
     }
 }
 
-// Text the decoder checked, as the `&str` it is: the crate's one unsafe
-// operation. Text is checked once, as it arrives, so this does not check it
-// again; debug builds, which the tests and the fuzz targets run, check it
-// again here.
-#[allow(unsafe_code)]
-fn checked(bytes: &[u8]) -> &str {
-    debug_assert!(str::from_utf8(bytes).is_ok(), "text checked as it arrived");
-    // SAFETY: the bytes are text the decoder checked, and only the decoder
-    // reaches them:
-    //
-    // - What a decode found, or `decode_messages` offers, is a whole frame
-    //   found valid by `str::from_utf8` or all ASCII as it was unmasked, in
-    //   the same call, or at most `checked` held bytes, the
-    //   prefix `utf8::split` or the ASCII pass accepted, ending on a
-    //   character boundary, or a prefix of it cut at a boundary by `earlier`.
-    // - The input, a `StreamBuffer` the decoder owns, is reached outside the
-    //   decoder only through `Input`, which `input()` returns and which only
-    //   adds data after the data, and through the session layer's reads,
-    //   which lend a body only the input's spare room, as a `StreamBuffer`
-    //   built over a `StreamBufferLoan`, whose storage is that room alone,
-    //   and append what the read left there, in place or copied. Making room
-    //   moves the data whole, preserving its bytes. A read leaked keeps its
-    //   loan and commits nothing. The `&str` borrows the decoder.
-    // - Inside, unmasking and moving fragments back touch only bytes after
-    //   the checked ones, and releasing a gap moves the held bytes whole.
-    unsafe { str::from_utf8_unchecked(bytes) }
+// A data message of `kind` from its payload, checked text when the decoder
+// validates text.
+#[inline]
+fn message(kind: MessageKind, validate: bool, bytes: Bytes<'_>) -> Message<'_> {
+    match kind {
+        MessageKind::Binary => Message::Binary(bytes),
+        MessageKind::Text if validate => Message::Text(Text::checked(bytes)),
+        MessageKind::Text => Message::UncheckedText(bytes),
+    }
 }
 
 // A close frame's code and reason, which `parse_close` accepted when the frame

@@ -1,8 +1,8 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Sessions over Base HTTP bodies. So far: reading a body into a
-//! [`Decoder`]'s input.
+//! Sessions over Base HTTP bodies: reading a body into a [`Decoder`]'s
+//! input, and writing messages into a body's buffer with an [`Encoder`].
 //!
 //! A WebSocket session reads its peer's frames from an input body, such as an
 //! upgraded HTTP/1 connection's. [`read`] and [`try_read`] read once from the
@@ -16,12 +16,13 @@
 //! and once a body has given, its later reads go into a buffer of their own,
 //! so that each copies only what it adds.
 //!
-//! The body is lent only the input's spare room, as a [`StreamBuffer`] built
-//! over a loan of it, which reaches nothing before the room, so whatever a
-//! body does with its buffer, it can only add data, which may make the
-//! decoder read other frames or fail with a protocol error, and never
-//! changes what the decoder has read; a read that is leaked rather than
-//! completed or dropped adds nothing, and the next read drops what it left.
+//! The body is lent only the input's spare room, as a
+//! [`StreamBuffer`](base_http::body::StreamBuffer) built over a loan of it,
+//! which reaches nothing before the room, so whatever a body does with its
+//! buffer, it can only add data, which may make the decoder read other
+//! frames or fail with a protocol error, and never changes what the decoder
+//! has read; a read that is leaked rather than completed or dropped adds
+//! nothing, and the next read drops what it left.
 //!
 //! The decoder keeps the body buffer for its reads, so that a read builds no
 //! buffer: each points it at a new loan of the input's room, and takes the
@@ -29,7 +30,7 @@
 use base_http::body::{BodyBuffer, Read, ReadableBody};
 use base_scheduler::Cancellation;
 
-use crate::wire::Decoder;
+use crate::wire::{ClosePayload, Decoder, Encoder, Message, apply_mask};
 
 /// Read once from `body` into `decoder`'s input, waiting until the body adds
 /// data or ends, and return the read's result: how much it added, and the
@@ -54,7 +55,7 @@ use crate::wire::Decoder;
 /// let mut decoder = Decoder::new(Role::Client);
 /// let read = session::read(&mut decoder, &mut body, &Cancellation::never()).await?;
 /// assert_eq!(read.size, 4);
-/// assert_eq!(decoder.next_message()?, Some(Message::Text("hi")));
+/// assert_eq!(decoder.next_message()?, Some(Message::Text("hi".into())));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// # }).unwrap();
 /// ```
@@ -77,6 +78,100 @@ pub fn try_read<B: ReadableBody>(
     let mut lent = Lent::new(decoder);
     body.try_read(lent.buffer(), usize::MAX)
 }
+
+/// Write `message`, borrowed or owned, as one frame after what `buffer`
+/// holds, for a body to send: its header, from `encoder`, then its payload.
+/// An owned message's payload is given without a copy, as base-buffer's
+/// `SharedBytes`, so that one message kept with [`Message::into_owned`] and
+/// sent to many connections costs each a header and a count, and a body
+/// writer sends header and payload together, in one vectored write; a
+/// small payload, of at most 1 KiB, is copied after the header instead, as
+/// [`BodyBuffer::give`] copies it, and a borrowed one copied. A client masks
+/// the payload with `mask`, a new key for each frame, which copies it; a
+/// server gives `None`.
+///
+/// ```rust
+/// use base_http::body::BodyBuffer;
+/// use base_http_websocket::{
+///     session,
+///     wire::{Bytes, Encoder, Message, Role},
+/// };
+///
+/// let message = Message::Binary(Bytes::from(vec![7; 4096]));
+/// let mut buffer = BodyBuffer::new();
+/// session::write_message(&mut Encoder::new(Role::Server), &message, None, &mut buffer);
+/// assert_eq!(buffer.segments().map(<[u8]>::len).collect::<Vec<_>>(), [4, 4096]);
+/// ```
+///
+/// # Panics
+///
+/// As [`Encoder::message`] does.
+pub fn write_message(
+    encoder: &mut Encoder,
+    message: &Message<'_>,
+    mask: Option<[u8; 4]>,
+    buffer: &mut BodyBuffer,
+) {
+    let header = encoder.message(message, mask);
+    if let Some(close) = close_payload(message) {
+        buffer.extend(header.as_ref());
+        buffer.extend(close.as_ref());
+        if let Some(key) = mask {
+            let own = buffer.own_mut();
+            let length = own.len();
+            apply_mask(&mut own.data_mut()[length - close.as_ref().len()..], key, 0);
+        }
+        return;
+    }
+    let payload = match message {
+        Message::Text(text) => text.bytes(),
+        Message::Binary(bytes)
+        | Message::UncheckedText(bytes)
+        | Message::Ping(bytes)
+        | Message::Pong(bytes) => bytes,
+        Message::Close(_) => unreachable!("written above"),
+    };
+    // A payload `give` would copy is copied here, without sharing it first.
+    let shared = (mask.is_none() && payload.len() > GIVEN_COPIED)
+        .then(|| payload.shared())
+        .flatten();
+    match shared {
+        // Kept with the header a server sends it with, which this is: the
+        // frame as it lies, in one piece.
+        Some((frame, framed)) if framed != 0 && frame[..framed] == *header.as_ref() => {
+            buffer.give(frame);
+        }
+        Some((frame, framed)) => {
+            buffer.extend(header.as_ref());
+            buffer.give(match framed {
+                0 => frame,
+                _ => frame.range(framed..frame.len()),
+            });
+        }
+        None => {
+            buffer.extend(header.as_ref());
+            let own = buffer.own_mut();
+            let start = own.len();
+            own.extend(payload);
+            if let Some(key) = mask {
+                apply_mask(&mut own.data_mut()[start..], key, 0);
+            }
+        }
+    }
+}
+
+// A close frame's payload, as it is sent; `None` for any other message.
+fn close_payload(message: &Message<'_>) -> Option<ClosePayload> {
+    match message {
+        Message::Close(Some(frame)) => Some(ClosePayload::new(frame.code, &frame.reason)),
+        Message::Close(None) => Some(ClosePayload::empty()),
+        _ => None,
+    }
+}
+
+// Payloads of at most this many bytes are copied after the header rather
+// than given, as `BodyBuffer::give` copies them.
+const GIVEN_COPIED: usize = 1024;
 
 // The session's state between reads, which the decoder keeps for it: the
 // body buffer each read fills, reused, and whether the last body gave its
@@ -122,10 +217,8 @@ impl<'a> Lent<'a> {
             buffer.clear();
         }
         if reads.gives {
-            let own = buffer.own_mut();
-            if own.read_size() != read_size {
-                own.set_read_size(read_size);
-            }
+            // Of the decoder's read size, rather than the last loan's.
+            buffer.own_mut().set_read_size(read_size);
         } else {
             input.lend_to(buffer.own_mut());
         }

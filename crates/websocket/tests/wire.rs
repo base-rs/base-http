@@ -59,7 +59,7 @@ enum Got {
 }
 
 fn close(close: Option<base_http_websocket::wire::CloseFrame<'_>>) -> Got {
-    Got::Close(close.map(|close| (close.code.get(), close.reason.to_owned())))
+    Got::Close(close.map(|close| (close.code.get(), close.reason.to_string())))
 }
 
 // Decode `chunks` piece by piece, joining pieces into messages.
@@ -102,7 +102,7 @@ fn by_messages(role: Role, chunks: &[Vec<u8>]) -> Result<Vec<Got>, ProtocolError
         decoder.input().extend(&chunk.clone());
         while let Some(message) = decoder.next_message()? {
             got.push(match message {
-                Message::Text(text) => Got::Text(text.to_owned()),
+                Message::Text(text) => Got::Text(text.to_string()),
                 Message::Binary(bytes) => Got::Binary(bytes.to_vec()),
                 Message::UncheckedText(_) => unreachable!("text is checked"),
                 Message::Ping(payload) => Got::Ping(payload.to_vec()),
@@ -224,7 +224,7 @@ fn a_message_in_one_frame_is_borrowed_where_it_arrived() {
     // After its header, unmasked in place.
     assert_eq!(bytes.as_ptr(), range.start.wrapping_add(frame.len() - 5));
     // Found until the next call to decode.
-    assert_eq!(decoder.message(), Some(Message::Binary(b"hello")));
+    assert_eq!(decoder.message(), Some(Message::Binary(b"hello".into())));
     assert!(!decoder.decode_message().unwrap());
     assert_eq!((decoder.message(), decoder.event()), (None, None));
     assert!(decoder.needs_input());
@@ -361,13 +361,19 @@ fn adding_input_before_reading_the_last_loses_nothing() {
     let mut bytes = raw(FIN | TEXT, b"one", None);
     bytes.extend(raw(FIN | TEXT, b"two", None));
     decoder.input().extend(&bytes);
-    assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("one")));
-    assert!(!decoder.needs_input());
-    decoder.input().extend(&raw(FIN | TEXT, b"three", None));
-    assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("two")));
     assert_eq!(
         decoder.next_message().unwrap(),
-        Some(Message::Text("three"))
+        Some(Message::Text("one".into()))
+    );
+    assert!(!decoder.needs_input());
+    decoder.input().extend(&raw(FIN | TEXT, b"three", None));
+    assert_eq!(
+        decoder.next_message().unwrap(),
+        Some(Message::Text("two".into()))
+    );
+    assert_eq!(
+        decoder.next_message().unwrap(),
+        Some(Message::Text("three".into()))
     );
     assert_eq!(decoder.next_message().unwrap(), None);
     assert!(decoder.needs_input());
@@ -399,7 +405,7 @@ fn messages_over_the_limit_fail_with_1009() {
     exact.input().extend(&raw(FIN | TEXT, &[b'a'; 10], None));
     assert_eq!(
         exact.next_message().unwrap(),
-        Some(Message::Text("aaaaaaaaaa"))
+        Some(Message::Text("aaaaaaaaaa".into()))
     );
     let mut pieces = decoder();
     pieces.input().extend(&raw(FIN | BINARY, &[0; 11], None));
@@ -427,10 +433,13 @@ fn assembled_messages_reuse_their_buffer() {
         bytes.extend(raw(BINARY, &[round; 3], None));
         bytes.extend(raw(FIN | CONTINUATION, &[round; 2], None));
         decoder.input().extend(&bytes);
-        assert_eq!(decoder.next_message().unwrap(), Some(Message::Text(&text)));
         assert_eq!(
             decoder.next_message().unwrap(),
-            Some(Message::Binary(&[round; 5]))
+            Some(Message::Text(text.as_str().into()))
+        );
+        assert_eq!(
+            decoder.next_message().unwrap(),
+            Some(Message::Binary((&[round; 5]).into()))
         );
         assert_eq!(decoder.next_message().unwrap(), None);
     }
@@ -447,7 +456,10 @@ fn the_rest_of_a_message_begun_as_pieces_is_assembled() {
     };
     assert_eq!(payload, Payload::Text("one "));
     assert_eq!(payload.as_bytes(), b"one ");
-    assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("two")));
+    assert_eq!(
+        decoder.next_message().unwrap(),
+        Some(Message::Text("two".into()))
+    );
 }
 
 #[test]
@@ -662,7 +674,10 @@ fn reading_pieces_while_a_message_is_assembled_hands_out_what_was_assembled() {
         assert_eq!(data.payload.as_bytes(), rest);
         assert!(data.message_end);
         decoder.input().extend(&raw(FIN | TEXT, b"new", None));
-        assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("new")));
+        assert_eq!(
+            decoder.next_message().unwrap(),
+            Some(Message::Text("new".into()))
+        );
     }
 }
 
@@ -784,7 +799,7 @@ fn failures_after_an_assembled_message_are_reported() {
         decoder.input().extend(&bytes);
         assert_eq!(
             decoder.next_message().unwrap(),
-            Some(Message::Text("one two"))
+            Some(Message::Text("one two".into()))
         );
         assert!(decoder.next_message().is_err());
     }
@@ -796,7 +811,10 @@ fn pieces_read_after_a_message_are_not_limited() {
     let mut bytes = raw(FIN | TEXT, b"ok", None);
     bytes.extend(raw(FIN | BINARY, &[1; 10], None));
     decoder.input().extend(&bytes);
-    assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("ok")));
+    assert_eq!(
+        decoder.next_message().unwrap(),
+        Some(Message::Text("ok".into()))
+    );
     let Some(Event::Data(data)) = decoder.next_event().unwrap() else {
         panic!("a piece");
     };

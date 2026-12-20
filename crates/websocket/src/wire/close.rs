@@ -3,7 +3,10 @@
 
 use std::fmt;
 
-use super::{CONTROL_PAYLOAD_SIZE_LIMIT, ProtocolError};
+use super::{
+    CONTROL_PAYLOAD_SIZE_LIMIT, ProtocolError,
+    message::{CloseFrame, Text},
+};
 
 /// A close frame's status code.
 ///
@@ -70,15 +73,6 @@ impl fmt::Debug for CloseCode {
     }
 }
 
-/// A received close frame's code and reason.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CloseFrame<'a> {
-    /// Why the peer is closing.
-    pub code: CloseCode,
-    /// The peer's explanation, possibly empty.
-    pub reason: &'a str,
-}
-
 // Read a close frame's payload: none, or a valid code and a UTF-8 reason.
 pub(crate) fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame<'_>>, ProtocolError> {
     let [high, low, reason @ ..] = payload else {
@@ -95,7 +89,10 @@ pub(crate) fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame<'_>>, Prot
         ));
     }
     let reason = std::str::from_utf8(reason).map_err(|_| ProtocolError::invalid_text())?;
-    Ok(Some(CloseFrame { code, reason }))
+    Ok(Some(CloseFrame {
+        code,
+        reason: Text::from(reason),
+    }))
 }
 
 /// The payload of a close frame to send: a code and a reason, held inline, so
@@ -112,6 +109,14 @@ pub struct ClosePayload {
 impl ClosePayload {
     /// The length limit on the reason a close frame carries, in bytes.
     pub const REASON_LENGTH_LIMIT: usize = CONTROL_PAYLOAD_SIZE_LIMIT - 2;
+
+    // The empty payload of a close frame with no code.
+    pub(crate) fn empty() -> Self {
+        Self {
+            bytes: [0; CONTROL_PAYLOAD_SIZE_LIMIT],
+            length: 0,
+        }
+    }
 
     /// The payload for `code` and `reason`. A reason longer than
     /// [`REASON_LENGTH_LIMIT`](Self::REASON_LENGTH_LIMIT) bytes is cut at the

@@ -126,11 +126,11 @@ fn a_large_message_is_kept_without_a_copy() {
         panic!("a binary message");
     };
     let address = bytes.as_ptr();
-    let kept = decoder.take_payload().expect("the message");
+    let owned = decoder.message().unwrap().into_owned();
+    let kept = owned.payload().unwrap();
     // Shared where it arrived, unmasked in place.
     assert_eq!(kept.as_ptr(), address);
     assert_eq!(kept, payload(length));
-    assert_eq!(decoder.message(), None);
     assert!(!decoder.decode_message().unwrap());
     // The decoder reads on, while the kept message is unchanged.
     decoder
@@ -138,7 +138,7 @@ fn a_large_message_is_kept_without_a_copy() {
         .extend(&masked(FIN | BINARY, b"next", [1, 1, 1, 1]));
     assert_eq!(
         decoder.next_message().unwrap(),
-        Some(Message::Binary(b"next"))
+        Some(Message::Binary(b"next".into()))
     );
     assert_eq!(kept, payload(length));
 }
@@ -152,12 +152,10 @@ fn a_small_message_kept_is_copied() {
         Message::Text(text) => text.as_ptr(),
         _ => panic!("text"),
     });
-    let kept = decoder.take_payload().unwrap();
+    let owned = decoder.message().unwrap().into_owned();
+    let kept = owned.payload().unwrap();
     assert_eq!(kept, b"small");
     assert_ne!(Some(kept.as_ptr()), address);
-    // Nothing is found once taken, nor before anything is decoded.
-    assert_eq!(decoder.take_payload(), None);
-    assert_eq!(Decoder::new(Role::Client).take_payload(), None);
 }
 
 #[test]
@@ -229,7 +227,7 @@ fn text_split_within_a_character_is_whole_once_it_arrives() {
                 let Some(Message::Text(whole)) = decoder.message() else {
                     panic!("text");
                 };
-                got.push_str(whole);
+                got.push_str(&whole);
                 break;
             }
             at += read(&mut decoder, &wire, at, 3);
@@ -259,7 +257,7 @@ fn fragmented_messages_are_assembled_in_place() {
             if decoder.decode_message().unwrap() {
                 found.push(match decoder.message().unwrap() {
                     Message::Binary(bytes) => bytes.to_vec(),
-                    Message::Ping(payload) => [b"ping:", payload].concat(),
+                    Message::Ping(payload) => [&b"ping:"[..], &payload].concat(),
                     Message::Text(text) => text.as_bytes().to_vec(),
                     other => panic!("{other:?}"),
                 });
@@ -282,7 +280,10 @@ fn reading_pieces_after_a_long_assembly_hands_it_out_first() {
     let mut decoder = Decoder::new(Role::Client);
     decoder.input().extend(&wire);
     // The ping between the fragments, then the assembly waits for more.
-    assert_eq!(decoder.next_message().unwrap(), Some(Message::Ping(b"!")));
+    assert_eq!(
+        decoder.next_message().unwrap(),
+        Some(Message::Ping(b"!".into()))
+    );
     assert_eq!(decoder.next_message().unwrap(), None);
     // As pieces: what was assembled of the frames that ended, as one.
     let Some(Event::Data(data)) = decoder.next_event().unwrap() else {
@@ -335,7 +336,7 @@ fn text_left_unchecked_is_offered_as_bytes() {
     decoder.input().extend(&wire);
     assert_eq!(
         decoder.next_message().unwrap(),
-        Some(Message::UncheckedText(b"ok\xff"))
+        Some(Message::UncheckedText(b"ok\xff".into()))
     );
     // As pieces, a piece can end within a character.
     let Some(Event::Data(data)) = decoder.next_event().unwrap() else {
@@ -358,9 +359,11 @@ fn a_control_frame_kept_is_copied() {
     let mut decoder = Decoder::new(Role::Client);
     decoder.input().extend(&plain(FIN | PING, b"ping"));
     assert!(decoder.decode_event().unwrap());
-    assert_eq!(decoder.message(), Some(Message::Ping(b"ping")));
-    assert_eq!(decoder.take_payload().unwrap(), b"ping");
-    assert_eq!(decoder.event(), None);
+    assert_eq!(decoder.message(), Some(Message::Ping(b"ping".into())));
+    assert_eq!(
+        decoder.message().unwrap().into_owned(),
+        Message::Ping(b"ping".into())
+    );
     assert!(!decoder.decode_event().unwrap());
 }
 
@@ -392,14 +395,15 @@ fn an_owned_chunk_is_adopted_when_nothing_is_unread() {
     let address = first.as_ptr();
     decoder.input().adopt(first);
     assert!(decoder.decode_message().unwrap());
-    let kept = decoder.take_payload().unwrap();
+    let owned = decoder.message().unwrap().into_owned();
+    let kept = owned.payload().unwrap();
     assert_eq!(kept.as_ptr(), address.wrapping_add(4));
     // With part of a frame unread, the next chunk is copied after it.
     assert!(!decoder.decode_message().unwrap());
     decoder.input().adopt(rest);
     assert_eq!(
         decoder.next_message().unwrap(),
-        Some(Message::Binary(b"split"))
+        Some(Message::Binary(b"split".into()))
     );
     assert_eq!(kept, payload(1000));
 }
@@ -439,7 +443,10 @@ fn text_beyond_ascii_is_checked_alike_however_it_is_unmasked() {
     decoder
         .input()
         .extend(&masked(FIN | TEXT, "é".as_bytes(), [1, 2, 3, 4]));
-    assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("é")));
+    assert_eq!(
+        decoder.next_message().unwrap(),
+        Some(Message::Text("é".into()))
+    );
     decoder
         .input()
         .extend(&masked(FIN | TEXT, b"\xff", [1, 2, 3, 4]));
@@ -526,7 +533,7 @@ fn whole_fragments_of_every_length_are_gathered() {
             decoder.input().extend(&wire);
             let whole = pieces.concat();
             match decoder.next_message().unwrap() {
-                Some(Message::Text(found)) => assert!(text && found.as_bytes() == whole),
+                Some(Message::Text(found)) => assert!(text && found.as_bytes() == &whole[..]),
                 Some(Message::Binary(found)) => assert!(!text && found == whole),
                 other => panic!("{other:?}"),
             }
@@ -542,7 +549,7 @@ fn whole_fragments_of_every_length_are_gathered() {
     decoder.input().extend(&wire);
     assert_eq!(
         decoder.next_message().unwrap(),
-        Some(Message::Text(&piece.repeat(40)))
+        Some(Message::Text(piece.repeat(40).into()))
     );
 }
 
@@ -571,8 +578,14 @@ fn the_input_is_fed_by_any_reader() {
     .unwrap();
     assert_eq!(n, 5);
     assert_eq!(input.len(), wire.len());
-    assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("one")));
-    assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("two")));
+    assert_eq!(
+        decoder.next_message().unwrap(),
+        Some(Message::Text("one".into()))
+    );
+    assert_eq!(
+        decoder.next_message().unwrap(),
+        Some(Message::Text("two".into()))
+    );
 }
 
 #[test]
@@ -626,14 +639,20 @@ fn decode_messages_reads_every_message_the_input_holds() {
         _ => ControlFlow::Continue(()),
     });
     assert_eq!(flow, Ok(ControlFlow::Break(3)));
-    assert_eq!(decoder.message(), Some(Message::Binary(&[1, 2, 3])));
-    assert_eq!(decoder.take_payload().unwrap(), [1, 2, 3]);
+    assert_eq!(
+        decoder.message(),
+        Some(Message::Binary((&[1, 2, 3]).into()))
+    );
+    assert_eq!(
+        decoder.message().unwrap().into_owned().payload(),
+        Some(&[1, 2, 3][..])
+    );
     let flow = decoder.decode_messages(|message| match message {
         Message::Ping(_) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     });
     assert_eq!(flow, Ok(ControlFlow::Break(())));
-    assert_eq!(decoder.message(), Some(Message::Ping(b"!")));
+    assert_eq!(decoder.message(), Some(Message::Ping(b"!".into())));
     assert_eq!(all(&mut decoder).len(), 3);
     // A violation fails the decoder after the messages before it.
     let mut wire = plain(FIN | TEXT, b"fine");

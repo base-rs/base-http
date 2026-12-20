@@ -153,12 +153,13 @@ fn a_large_frame_read_from_a_body_is_borrowed_where_it_arrived() {
             break;
         }
     }
-    // Taken without a copy: the input grew for the frame as it arrived.
+    // Kept without a copy: the input grew for the frame as it arrived.
     let Some(Message::Binary(bytes)) = decoder.message() else {
         panic!("a message");
     };
     let address = bytes.as_ptr();
-    let kept = decoder.take_payload().unwrap();
+    let owned = decoder.message().unwrap().into_owned();
+    let kept = owned.payload().unwrap();
     assert_eq!(kept.as_ptr(), address);
     assert_eq!(kept, payload(600_000));
 }
@@ -215,7 +216,7 @@ fn a_read_that_does_not_wait_takes_what_is_ready() {
     assert!(read.end.is_some());
     assert_eq!(
         decoder.next_message().unwrap(),
-        Some(Message::Binary(b"ready"))
+        Some(Message::Binary(b"ready".into()))
     );
 }
 
@@ -358,7 +359,7 @@ fn a_hostile_body_cannot_change_checked_text() {
                                 Err(_) => break 'reading,
                             }
                             if let Some(Message::Text(text)) = decoder.message() {
-                                utf8(text);
+                                utf8(&text);
                             }
                             if let Some(base_http_websocket::wire::Event::Data(data)) =
                                 decoder.event()
@@ -475,7 +476,10 @@ fn what_a_leaked_read_added_is_dropped_by_the_next() {
         // The next read adds only what it reads.
         let mut body = Stream::new(b"i".to_vec(), usize::MAX);
         session::try_read(&mut decoder, &mut body).unwrap();
-        assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("hi")));
+        assert_eq!(
+            decoder.next_message().unwrap(),
+            Some(Message::Text("hi".into()))
+        );
         assert_eq!(decoder.next_message().unwrap(), None);
     }
 }

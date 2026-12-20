@@ -41,7 +41,7 @@ fn text(length: usize) -> String {
 
 fn message(decoder: &mut Decoder) -> Option<String> {
     match decoder.next_message().unwrap() {
-        Some(Message::Text(text)) => Some(text.to_owned()),
+        Some(Message::Text(text)) => Some(text.to_string()),
         None => None,
         Some(other) => panic!("{other:?}"),
     }
@@ -81,7 +81,10 @@ fn a_large_text_frame_is_found_where_it_arrived_and_kept() {
     decoder.input().extend(&frame(0x89, b"!"));
     decoder.input().extend(&frame(0x81, content.as_bytes()));
     decoder.input().extend(&frame(0x81, content.as_bytes()));
-    assert_eq!(decoder.next_message().unwrap(), Some(Message::Ping(b"!")));
+    assert_eq!(
+        decoder.next_message().unwrap(),
+        Some(Message::Ping(b"!".into()))
+    );
     assert_eq!(message(&mut decoder).as_deref(), Some(&content[..]));
     assert_eq!(message(&mut decoder).as_deref(), Some(&content[..]));
     // Large, and at least half the storage, it is kept where it is.
@@ -92,7 +95,8 @@ fn a_large_text_frame_is_found_where_it_arrived_and_kept() {
         panic!("a message");
     };
     let address = found.as_ptr();
-    let kept = decoder.take_payload().unwrap();
+    let owned = decoder.message().unwrap().into_owned();
+    let kept = owned.payload().unwrap();
     assert_eq!(kept.as_ptr(), address);
     assert_eq!(kept, content.as_bytes());
 }
@@ -224,6 +228,8 @@ fn what_was_found_stays_to_be_read_as_input_is_added() {
             other => panic!("{other:?}"),
         };
         assert_eq!(bytes, payload);
-        assert_eq!(decoder.take_payload().unwrap(), payload);
+        if let Some(message) = decoder.message() {
+            assert_eq!(message.into_owned().payload(), Some(payload));
+        }
     }
 }
