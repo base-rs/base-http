@@ -10,6 +10,9 @@
 //! - **shared**: the message is owned, as `Message::into_owned` keeps it,
 //!   and each connection is given its payload without a copy, after a
 //!   header of its own, with `session::write_message`.
+//! - **direct**: each connection encodes a header and copies the owned
+//!   message's payload, read from it, into its buffer, as an application
+//!   would without `write_message`, which it costs no less than.
 //! - **copy**: each connection encodes a header and copies the payload into
 //!   its buffer, as an application does with `main`'s encoder, which writes
 //!   headers only; [`main.patch`](../main.patch) builds this case alone
@@ -59,7 +62,7 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-const MODES: [&str; 2] = ["shared", "copy"];
+const MODES: [&str; 3] = ["shared", "direct", "copy"];
 const SIZES: [usize; 5] = [16, 125, 1024, 65536, 1048576];
 const RECIPIENTS: [usize; 3] = [1, 16, 256];
 

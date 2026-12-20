@@ -19,7 +19,7 @@ use base_http_websocket::{
 
 /// Whether this build measures `mode`.
 pub fn supports(mode: &str) -> bool {
-    matches!(mode, "shared" | "copy")
+    matches!(mode, "shared" | "direct" | "copy")
 }
 
 /// A server's connections, each with its encoder and its buffer.
@@ -45,14 +45,20 @@ impl Connections {
     /// Send `payload`, as a binary message, to every connection, returning
     /// the bytes sent.
     pub fn send(&mut self, mode: &str, payload: &[u8]) -> usize {
-        let shared = mode == "shared";
-        if shared && self.message.is_none() {
+        let direct = mode == "direct";
+        if mode != "copy" && self.message.is_none() {
             self.message = Some(received(payload));
         }
+        let message = self.message.as_ref();
         let mut sent = 0;
         for (encoder, buffer) in &mut self.connections {
-            if shared {
-                let message = self.message.as_ref().expect("the message");
+            if direct && let Some(message) = message {
+                let kind = message.kind().expect("a data message");
+                let payload = message.payload().expect("a data message");
+                let header = encoder.data(kind, true, payload.len(), None);
+                buffer.extend(header.as_ref());
+                buffer.extend(payload);
+            } else if let Some(message) = message {
                 session::write_message(encoder, message, None, buffer);
             } else {
                 let header = encoder.data(MessageKind::Binary, true, payload.len(), None);
