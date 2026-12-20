@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use std::{fmt, mem, str};
+use std::{fmt, mem, ops::ControlFlow, str};
 
 use base_buffer::{SharedBytes, StreamBuffer};
 
@@ -524,6 +524,129 @@ impl Decoder {
         })
     }
 
+    /// Decode every whole message and control frame the input holds, as
+    /// [`decode_message`](Self::decode_message) would one by one, calling
+    /// `each` with each, borrowed for that call: messages in one frame one
+    /// after another are read in one pass over the input, without the
+    /// decoder keeping each between calls, and anything else, fragments and
+    /// control frames among them, as `decode_message` reads it.
+    ///
+    /// Returns `ControlFlow::Continue(())` once the input holds no more whole
+    /// messages, or after the close frame, and `ControlFlow::Break` with the
+    /// value `each` returned to stop early, leaving the message it stopped
+    /// at found: [`message`](Self::message) and
+    /// [`take_payload`](Self::take_payload) read it, and the next call to
+    /// decode reads on after it. The decoder is borrowed while `each` runs,
+    /// so a message is kept by copying its bytes, or by stopping and taking
+    /// it. A violation of the protocol fails the decoder, after `each` has
+    /// seen the messages before it, as `decode_message` would.
+    ///
+    /// ```rust
+    /// use std::ops::ControlFlow;
+    ///
+    /// use base_http_websocket::wire::{Decoder, Message, Role};
+    ///
+    /// let mut decoder = Decoder::new(Role::Client);
+    /// decoder.input().extend(&[0x81, 2, b'h', b'i', 0x89, 0, 0x82, 1, 7]);
+    /// let mut seen = Vec::new();
+    /// let flow = decoder.decode_messages(|message| {
+    ///     seen.push(format!("{message:?}"));
+    ///     ControlFlow::<()>::Continue(())
+    /// })?;
+    /// assert_eq!(flow, ControlFlow::Continue(()));
+    /// assert_eq!(seen, ["Text(\"hi\")", "Ping([])", "Binary([7])"]);
+    /// # Ok::<(), base_http_websocket::wire::ProtocolError>(())
+    /// ```
+    pub fn decode_messages<B>(
+        &mut self,
+        mut each: impl FnMut(Message<'_>) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>, ProtocolError> {
+        loop {
+            if let Some(flow) = self.whole_messages(&mut each)? {
+                return Ok(ControlFlow::Break(flow));
+            }
+            if !self.decode_message()? {
+                return Ok(ControlFlow::Continue(()));
+            }
+            let message = self.message().expect("a message found");
+            if let ControlFlow::Break(flow) = each(message) {
+                return Ok(ControlFlow::Break(flow));
+            }
+        }
+    }
+
+    // Offer each message in one frame, whole in the input one after another,
+    // to `each`, with a cursor of its own over the input, which the input
+    // advances past once: the value `each` stopped with, the message it
+    // stopped at left found, or `None` once anything else is next.
+    fn whole_messages<B>(
+        &mut self,
+        each: &mut impl FnMut(Message<'_>) -> ControlFlow<B>,
+    ) -> Result<Option<B>, ProtocolError> {
+        match self.ready {
+            Ready::Frame { start, length, .. } => {
+                self.ready = Ready::Nothing;
+                self.input.advance(start + length);
+            }
+            Ready::Nothing => {}
+            _ => return Ok(None),
+        }
+        if (self.held | self.gap) != 0
+            || self.state != State::Header
+            || self.message.is_some()
+            || self.failed.is_some()
+        {
+            return Ok(None);
+        }
+        self.assembling = true;
+        let limit = Some(self.message_size_limit);
+        let data = self.input.data_mut();
+        let mut at = 0;
+        let mut stopped = None;
+        let mut failed = None;
+        while let Some(found) = frame_at(
+            &mut data[at..],
+            self.role,
+            limit,
+            self.validate,
+            &mut self.plain,
+        ) {
+            let (kind, start, length) = match found {
+                Ok(found) => found,
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            };
+            let payload = &data[at + start..at + start + length];
+            let message = match kind {
+                MessageKind::Binary => Message::Binary(payload),
+                MessageKind::Text if self.validate => Message::Text(checked(payload)),
+                MessageKind::Text => Message::UncheckedText(payload),
+            };
+            if let ControlFlow::Break(flow) = each(message) {
+                stopped = Some((flow, kind, start, length));
+                break;
+            }
+            at += start + length;
+        }
+        self.input.advance(at);
+        if let Some(error) = failed {
+            return Err(fail(&mut self.failed, error));
+        }
+        Ok(stopped.map(|(flow, kind, start, length)| {
+            // Left found, as `decode_message` leaves it.
+            self.ready = Ready::Frame {
+                kind,
+                start,
+                length,
+                message: true,
+            };
+            self.starved = false;
+            flow
+        }))
+    }
+
     /// The next whole message or control frame, or `None` until more input
     /// arrives, and after the close frame:
     /// [`decode_message`](Self::decode_message) and
@@ -594,66 +717,21 @@ impl Decoder {
             return None;
         }
         self.assembling = assembling;
-        let data = self.input.data_mut();
-        // The header read where it is, as `Header::parse` reads it, for the
-        // frames this path takes: final, without reserved bits, text or
-        // binary, masked as the role requires, and whole.
-        let [first, second, ..] = *data else {
-            return None;
+        let limit = assembling.then_some(self.message_size_limit);
+        let (kind, start, length) = match frame_at(
+            self.input.data_mut(),
+            self.role,
+            limit,
+            self.validate,
+            &mut self.plain,
+        )? {
+            Ok(found) => found,
+            Err(error) => return Some(Err(fail(&mut self.failed, error))),
         };
-        let kind = match first {
-            0x81 => MessageKind::Text,
-            0x82 => MessageKind::Binary,
-            _ => return None,
-        };
-        let masked = second & 0x80 != 0;
-        if masked != (self.role == Role::Server) {
-            return None;
-        }
-        let (length, at) = match second & 0x7f {
-            126 if data.len() >= 4 => (u64::from(u16::from_be_bytes([data[2], data[3]])), 4),
-            127 if data.len() >= 10 => {
-                let mut length = [0; 8];
-                length.copy_from_slice(&data[2..10]);
-                // A length with its top bit set is never whole.
-                (u64::from_be_bytes(length), 10)
-            }
-            126 | 127 => return None,
-            length => (u64::from(length), 2),
-        };
-        let size = if masked { at + 4 } else { at };
-        if data.len() < size
-            || length > (data.len() - size) as u64
-            || (assembling && length > self.message_size_limit as u64)
-        {
-            return None;
-        }
-        let (header, rest) = data.split_at_mut(size);
-        let payload = &mut rest[..length as usize];
-        let mask = if masked {
-            // At least six bytes, as `size` is.
-            Some(header.last_chunk::<4>().copied().unwrap_or_default())
-        } else {
-            None
-        };
-        if kind == MessageKind::Text && self.validate {
-            let fuse = self.plain == 0;
-            let ascii = unmask(payload, mask, 0, fuse);
-            if mask.is_some() {
-                self.plain = plain_after(self.plain, fuse, ascii);
-            }
-            // Unmasked, the frame cannot go to the general path, which would
-            // unmask it again: invalid text fails here, as it would there.
-            if !ascii && str::from_utf8(payload).is_err() {
-                return Some(Err(fail(&mut self.failed, ProtocolError::invalid_text())));
-            }
-        } else {
-            unmask(payload, mask, 0, false);
-        }
         self.ready = Ready::Frame {
             kind,
-            start: size,
-            length: length as usize,
+            start,
+            length,
             message: assembling,
         };
         self.starved = false;
@@ -1158,6 +1236,76 @@ impl Decoder {
     }
 }
 
+// Read a message in one frame, whole at the start of `data`, where it is, the
+// common case, without the general path's bookkeeping: its header read in
+// place, as `Header::parse` reads it, for the frames this path takes, final,
+// without reserved bits, text or binary, masked as `role` receives them,
+// whole, and within `limit`, and its payload unmasked, and checked as text
+// when `validate`, in one pass. Its kind, and where its payload starts and
+// how long it is; `None` for anything else, which the general path decodes,
+// checking each rule, and an error for text that is not UTF-8, which, once
+// unmasked, cannot go to the general path, which would unmask it again.
+#[inline(always)]
+fn frame_at(
+    data: &mut [u8],
+    role: Role,
+    limit: Option<usize>,
+    validate: bool,
+    plain: &mut u8,
+) -> Option<Result<(MessageKind, usize, usize), ProtocolError>> {
+    let [first, second, ..] = *data else {
+        return None;
+    };
+    let kind = match first {
+        0x81 => MessageKind::Text,
+        0x82 => MessageKind::Binary,
+        _ => return None,
+    };
+    let masked = second & 0x80 != 0;
+    if masked != (role == Role::Server) {
+        return None;
+    }
+    let (length, at) = match second & 0x7f {
+        126 if data.len() >= 4 => (u64::from(u16::from_be_bytes([data[2], data[3]])), 4),
+        127 if data.len() >= 10 => {
+            let mut length = [0; 8];
+            length.copy_from_slice(&data[2..10]);
+            // A length with its top bit set is never whole.
+            (u64::from_be_bytes(length), 10)
+        }
+        126 | 127 => return None,
+        length => (u64::from(length), 2),
+    };
+    let size = if masked { at + 4 } else { at };
+    if data.len() < size
+        || length > (data.len() - size) as u64
+        || limit.is_some_and(|limit| length > limit as u64)
+    {
+        return None;
+    }
+    let (header, rest) = data.split_at_mut(size);
+    let payload = &mut rest[..length as usize];
+    let mask = if masked {
+        // At least six bytes, as `size` is.
+        Some(header.last_chunk::<4>().copied().unwrap_or_default())
+    } else {
+        None
+    };
+    if kind == MessageKind::Text && validate {
+        let fuse = *plain == 0;
+        let ascii = unmask(payload, mask, 0, fuse);
+        if mask.is_some() {
+            *plain = plain_after(*plain, fuse, ascii);
+        }
+        if !ascii && str::from_utf8(payload).is_err() {
+            return Some(Err(ProtocolError::invalid_text()));
+        }
+    } else {
+        unmask(payload, mask, 0, false);
+    }
+    Some(Ok((kind, size, length as usize)))
+}
+
 // Unmask `data` with `key` when there is one, from `offset` within its
 // payload, and return whether it is all ASCII, checked in the same pass, when
 // `fuse` and masked; otherwise `false`, leaving the check to the caller.
@@ -1208,8 +1356,9 @@ fn checked(bytes: &[u8]) -> &str {
     // SAFETY: the bytes are text the decoder checked, and only the decoder
     // reaches them:
     //
-    // - What a decode found is a whole frame found valid by `str::from_utf8`
-    //   or all ASCII as it was unmasked, or at most `checked` held bytes, the
+    // - What a decode found, or `decode_messages` offers, is a whole frame
+    //   found valid by `str::from_utf8` or all ASCII as it was unmasked, in
+    //   the same call, or at most `checked` held bytes, the
     //   prefix `utf8::split` or the ASCII pass accepted, ending on a
     //   character boundary, or a prefix of it cut at a boundary by `earlier`.
     // - The input, a `StreamBuffer` the decoder owns, is reached outside the

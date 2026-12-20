@@ -98,7 +98,7 @@ impl<'a> Lent<'a> {
         // With room reserved for a large frame in progress.
         let input = decoder.buffer();
         if lent {
-            *buffer.own_mut() = StreamBuffer::from(input.lend());
+            *buffer.own_mut() = StreamBuffer::from(input.lend_pinned_up_to(usize::MAX));
         }
         Self {
             decoder,
@@ -114,25 +114,30 @@ impl Drop for Lent<'_> {
         let own = self.buffer.own_mut();
         let input = self.decoder.storage();
         if self.lent && own.len() == total {
-            // All of it was read into the lent room: in place when it is
-            // still there, from its start.
+            // All of it was read into the lent room: in place, from its
+            // start, unless the body moved it to storage of its own.
             match own.take_loan() {
                 Some((loan, n)) => input.restore(loan, n),
                 None => input.extend(own.data()),
             }
             return;
         }
-        let own = mem::take(own);
-        // Given data first, then what was read after it.
+        // Given data first, then what was read after it, which may lie in
+        // the lent room, so it is copied aside before the room is given back.
+        let mut own = mem::take(own);
+        let rest = own.data().to_vec();
+        if let Some((loan, _)) = own.take_loan() {
+            input.restore(loan, 0);
+        }
         for segment in self.buffer.segments() {
             input.extend(segment);
         }
-        input.extend(own.data());
+        input.extend(&rest);
         if self.lent {
             // The body gave: later reads go into a buffer of their own, and
             // copy only what they add.
             self.decoder.gives = true;
-        } else if total != 0 && own.len() == total {
+        } else if total != 0 && rest.len() == total {
             // A body that added data without giving any reads into the
             // input's room again.
             self.decoder.gives = false;

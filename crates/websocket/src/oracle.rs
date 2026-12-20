@@ -21,6 +21,7 @@
 //! large one.
 use std::{
     io::{self, Read, Write},
+    ops::ControlFlow,
     str,
 };
 
@@ -76,6 +77,8 @@ pub(crate) enum Reading {
     Events,
     Messages,
     Mixed(u8),
+    // Every whole message at once, with `decode_messages`.
+    Batches,
 }
 
 /// How the `wire` decoder is used besides: whether it checks text, whether
@@ -374,9 +377,16 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
         give(&mut decoder, chunks[next], uses);
         next += 1;
         loop {
+            if let Reading::Batches = reading {
+                match batch(&mut decoder, uses, &mut outcome) {
+                    Some(true) => continue,
+                    Some(false) => break,
+                    None => return outcome,
+                }
+            }
             let by_event = match reading {
                 Reading::Events => true,
-                Reading::Messages => false,
+                Reading::Messages | Reading::Batches => false,
                 Reading::Mixed(pattern) => pattern.rotate_right(turn) & 1 != 0,
             };
             turn += 1;
@@ -521,6 +531,56 @@ fn ours(mut decoder: Decoder, chunks: &[&[u8]], reading: Reading, uses: Use) -> 
     outcome
 }
 
+// Read every whole message the input holds with `decode_messages`, stopping
+// at each data message to take it when `uses` keeps what is found, and check
+// its contract as `ours` does: whether to read on, `Some(true)`, or wait for
+// more input, `Some(false)`; `None` once the decoder failed.
+fn batch(decoder: &mut Decoder, uses: Use, outcome: &mut Outcome) -> Option<bool> {
+    let mut found = None;
+    let result = decoder.decode_messages(|message| {
+        let (seen, bytes) = match message {
+            Message::Text(text) => (
+                Seen::Text(utf8(text).to_owned()),
+                Some(text.as_bytes().to_vec()),
+            ),
+            Message::Binary(bytes) => (Seen::Binary(bytes.to_vec()), Some(bytes.to_vec())),
+            Message::UncheckedText(bytes) => {
+                (Seen::UncheckedText(bytes.to_vec()), Some(bytes.to_vec()))
+            }
+            Message::Ping(payload) => (Seen::Ping(payload.to_vec()), None),
+            Message::Pong(payload) => (Seen::Pong(payload.to_vec()), None),
+            Message::Close(frame) => (close(frame), None),
+        };
+        outcome.seen.push(seen);
+        match bytes {
+            Some(bytes) if uses.take => {
+                found = Some(bytes);
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    });
+    match result {
+        Ok(ControlFlow::Break(())) => {
+            // Stopped at a data message, which stays found.
+            let kept = decoder.take_payload().expect("a payload to take");
+            assert_eq!(Some(kept.to_vec()), found);
+            assert!(decoder.message().is_none());
+            Some(true)
+        }
+        Ok(ControlFlow::Continue(())) => {
+            assert!(decoder.needs_input() || decoder.is_closed());
+            assert!(decoder.retains_little(), "the input grew: {decoder:?}");
+            Some(false)
+        }
+        Err(error) => {
+            assert_eq!(decoder.next_message(), Err(error));
+            outcome.failure = Some(error.code().get());
+            None
+        }
+    }
+}
+
 // A finished message from the pieces read of it.
 fn whole(pieces: &mut Vec<u8>, kind: MessageKind, validate: bool) -> Seen {
     let bytes = std::mem::take(pieces);
@@ -622,7 +682,7 @@ pub(crate) fn compare(
     limit: usize,
     uses: Use,
 ) {
-    let limited = matches!(reading, Reading::Messages);
+    let limited = matches!(reading, Reading::Messages | Reading::Batches);
     let decoder = Decoder::new(role)
         .with_message_size_limit(if limited { limit } else { usize::MAX })
         .with_text_validation(uses.validate)
@@ -698,7 +758,8 @@ pub(crate) fn fuzz(input: &[u8]) {
     let reading = match (choice >> 1) & 3 {
         0 => Reading::Events,
         1 => Reading::Messages,
-        _ => Reading::Mixed(*pattern),
+        2 => Reading::Mixed(*pattern),
+        _ => Reading::Batches,
     };
     let uses = Use {
         validate: choice & 0x20 == 0,
@@ -757,8 +818,8 @@ fn leak(decoder: &mut Decoder, _: &mut Fed) {
 /// Feed a decoder through the session layer from bodies that misbehave as the
 /// fuzzer chooses, checking that whatever they do, the decoder fails with a
 /// protocol error at most, never panics, and offers only UTF-8 as text. The
-/// first byte chooses the role, the reading, and whether what is found is
-/// kept; then each read is a byte choosing what its body does, a byte giving
+/// first byte chooses the role, the reading, whether every message is read
+/// at once with `decode_messages`, and whether what is found is kept; then each read is a byte choosing what its body does, a byte giving
 /// its length, at most what is left, and that many bytes: it reads or gives
 /// them, and then changes a byte of the buffer it is handed, consumes some of
 /// it, clears it or swaps its storage for other bytes, or waits, and is
@@ -799,6 +860,19 @@ pub(crate) fn hostile(input: &[u8]) {
         } else {
             session::try_read(&mut decoder, &mut body).expect("read");
             assert!(decoder.storage().data().starts_with(&before));
+        }
+        if choice & 0x40 != 0 {
+            // Every whole message at once.
+            let result = decoder.decode_messages(|message| {
+                if let Message::Text(text) = message {
+                    utf8(text);
+                }
+                ControlFlow::<()>::Continue(())
+            });
+            if result.is_err() {
+                return;
+            }
+            continue;
         }
         loop {
             let by_event = choice.rotate_right(turn) & 2 != 0;
@@ -863,6 +937,7 @@ mod tests {
             Reading::Messages,
             Reading::Mixed(0b0101_0101),
             Reading::Mixed(0b0011_1001),
+            Reading::Batches,
         ] {
             for uses in [
                 Use::PLAIN,

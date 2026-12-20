@@ -574,3 +574,88 @@ fn the_input_is_fed_by_any_reader() {
     assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("one")));
     assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("two")));
 }
+
+#[test]
+fn decode_messages_reads_every_message_the_input_holds() {
+    use std::ops::ControlFlow;
+    // Messages in one frame, a fragmented one with a ping between its
+    // fragments, text and binary, then a close.
+    let mut wire = plain(FIN | TEXT, "héllo".as_bytes());
+    wire.extend(plain(FIN | BINARY, &[1, 2, 3]));
+    wire.extend(plain(TEXT, b"frag"));
+    wire.extend(plain(FIN | PING, b"!"));
+    wire.extend(plain(FIN | CONTINUATION, b"ment"));
+    wire.extend(plain(FIN | BINARY, &payload(300)));
+    wire.extend(plain(FIN | CLOSE, &[0x03, 0xe8]));
+    wire.extend(plain(FIN | TEXT, b"after"));
+    let all = |decoder: &mut Decoder| {
+        let mut seen = Vec::new();
+        let flow = decoder
+            .decode_messages(|message| {
+                seen.push(format!("{message:?}").chars().take(24).collect::<String>());
+                ControlFlow::<()>::Continue(())
+            })
+            .unwrap();
+        assert_eq!(flow, ControlFlow::Continue(()));
+        seen
+    };
+    let mut decoder = Decoder::new(Role::Client);
+    decoder.input().extend(&wire);
+    let seen = all(&mut decoder);
+    assert_eq!(seen.len(), 6);
+    assert_eq!(seen[0], "Text(\"héllo\")");
+    assert_eq!(seen[1], "Binary([1, 2, 3])");
+    assert_eq!(seen[2], "Ping([33])");
+    assert_eq!(seen[3], "Text(\"fragment\")");
+    assert!(seen[5].starts_with("Close(Some("));
+    assert!(decoder.is_closed());
+    // Read a byte at a time, the same.
+    let mut decoder = Decoder::new(Role::Client);
+    let mut found = Vec::new();
+    for byte in &wire {
+        decoder.input().extend(&[*byte]);
+        found.extend(all(&mut decoder));
+    }
+    assert_eq!(found, seen);
+    // Stopped early, the message it stopped at stays found, to read and
+    // take, and the next call reads on after it.
+    let mut decoder = Decoder::new(Role::Client);
+    decoder.input().extend(&wire);
+    let flow = decoder.decode_messages(|message| match message {
+        Message::Binary(bytes) => ControlFlow::Break(bytes.len()),
+        _ => ControlFlow::Continue(()),
+    });
+    assert_eq!(flow, Ok(ControlFlow::Break(3)));
+    assert_eq!(decoder.message(), Some(Message::Binary(&[1, 2, 3])));
+    assert_eq!(decoder.take_payload().unwrap(), [1, 2, 3]);
+    let flow = decoder.decode_messages(|message| match message {
+        Message::Ping(_) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    });
+    assert_eq!(flow, Ok(ControlFlow::Break(())));
+    assert_eq!(decoder.message(), Some(Message::Ping(b"!")));
+    assert_eq!(all(&mut decoder).len(), 3);
+    // A violation fails the decoder after the messages before it.
+    let mut wire = plain(FIN | TEXT, b"fine");
+    wire.extend(plain(FIN | TEXT, b"\xff"));
+    for role in [Role::Client, Role::Server] {
+        let mut decoder = Decoder::new(role);
+        decoder.input().extend(&match role {
+            Role::Client => wire.clone(),
+            Role::Server => [
+                masked(FIN | TEXT, b"fine", [1, 2, 3, 4]),
+                masked(FIN | TEXT, b"\xff", [1, 2, 3, 4]),
+            ]
+            .concat(),
+        });
+        let mut seen = 0;
+        let error = decoder
+            .decode_messages(|_| {
+                seen += 1;
+                ControlFlow::<()>::Continue(())
+            })
+            .unwrap_err();
+        assert_eq!((seen, error.code()), (1, CloseCode::INVALID_DATA));
+        assert_eq!(decoder.decode_message(), Err(error));
+    }
+}
