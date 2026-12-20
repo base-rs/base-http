@@ -81,10 +81,7 @@ fn a_large_text_frame_is_found_where_it_arrived_and_kept() {
     decoder.input().extend(&frame(0x89, b"!"));
     decoder.input().extend(&frame(0x81, content.as_bytes()));
     decoder.input().extend(&frame(0x81, content.as_bytes()));
-    assert_eq!(
-        decoder.next_message().unwrap(),
-        Some(Message::Ping(b"!".into()))
-    );
+    assert_eq!(decoder.next_message().unwrap(), Some(Message::Ping(b"!")));
     assert_eq!(message(&mut decoder).as_deref(), Some(&content[..]));
     assert_eq!(message(&mut decoder).as_deref(), Some(&content[..]));
     // Large, and at least half the storage, it is kept where it is.

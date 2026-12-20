@@ -30,7 +30,10 @@
 use base_http::body::{BodyBuffer, Read, ReadableBody};
 use base_scheduler::Cancellation;
 
-use crate::wire::{ClosePayload, Decoder, Encoder, Message, apply_mask};
+use crate::wire::{
+    ClosePayload, Decoder, Encoder, FrameHeader, Message, OwnedMessage, Sendable, apply_mask,
+    message::Frame,
+};
 
 /// Read once from `body` into `decoder`'s input, waiting until the body adds
 /// data or ends, and return the read's result: how much it added, and the
@@ -79,93 +82,110 @@ pub fn try_read<B: ReadableBody>(
     body.try_read(lent.buffer(), usize::MAX)
 }
 
-/// Write `message`, borrowed or owned, as one frame after what `buffer`
-/// holds, for a body to send: its header, from `encoder`, then its payload.
-/// An owned message's payload is given without a copy, as base-buffer's
-/// `SharedBytes`, so that one message kept with [`Message::into_owned`] and
-/// sent to many connections costs each a header and a count, and a body
-/// writer sends header and payload together, in one vectored write; a
-/// small payload, of at most 1 KiB, is copied after the header instead, as
-/// [`BodyBuffer::give`] copies it, and a borrowed one copied. A client masks
-/// the payload with `mask`, a new key for each frame, which copies it; a
-/// server gives `None`.
+/// Write `message`, a borrowed [`Message`] or an
+/// [`OwnedMessage`], as one frame after what
+/// `buffer` holds, for a body to send: its header, from `encoder`, then its
+/// payload. An owned message's payload of more than 1 KiB is given without a
+/// copy, as base-buffer's `SharedBytes`, so that one message kept with
+/// [`Message::into_owned`] and sent to many connections costs each a count,
+/// and a body writer sends header and payload together, in one vectored
+/// write: kept as a server received it, it is given with the header a
+/// server sends it with, which the decoder wrote before it, as one piece.
+/// Anything else is copied after the header, as [`BodyBuffer::give`] copies
+/// a small piece, costing what encoding the header and copying the payload
+/// does. A client masks the payload with `mask`, a new key for each frame,
+/// which copies it; a server gives `None`.
 ///
 /// ```rust
 /// use base_http::body::BodyBuffer;
 /// use base_http_websocket::{
 ///     session,
-///     wire::{Bytes, Encoder, Message, Role},
+///     wire::{Encoder, Message, Role},
 /// };
 ///
-/// let message = Message::Binary(Bytes::from(vec![7; 4096]));
 /// let mut buffer = BodyBuffer::new();
+/// let message = Message::Binary((&[7; 3]).into());
 /// session::write_message(&mut Encoder::new(Role::Server), &message, None, &mut buffer);
-/// assert_eq!(buffer.segments().map(<[u8]>::len).collect::<Vec<_>>(), [4, 4096]);
+/// assert_eq!(buffer.data(), [0x82, 3, 7, 7, 7]);
+/// // Kept, it is sent as it was.
+/// let mut kept = BodyBuffer::new();
+/// let owned = message.into_owned();
+/// session::write_message(&mut Encoder::new(Role::Server), &owned, None, &mut kept);
+/// assert_eq!(kept.data(), buffer.data());
 /// ```
 ///
 /// # Panics
 ///
 /// As [`Encoder::message`] does.
+#[inline]
 pub fn write_message(
     encoder: &mut Encoder,
-    message: &Message<'_>,
+    message: &impl Sendable,
     mask: Option<[u8; 4]>,
     buffer: &mut BodyBuffer,
 ) {
-    let header = encoder.message(message, mask);
-    if let Some(close) = close_payload(message) {
-        buffer.extend(header.as_ref());
-        buffer.extend(close.as_ref());
-        if let Some(key) = mask {
-            let own = buffer.own_mut();
-            let length = own.len();
-            apply_mask(&mut own.data_mut()[length - close.as_ref().len()..], key, 0);
-        }
-        return;
-    }
-    let payload = match message {
-        Message::Text(text) => text.bytes(),
-        Message::Binary(bytes)
-        | Message::UncheckedText(bytes)
-        | Message::Ping(bytes)
-        | Message::Pong(bytes) => bytes,
-        Message::Close(_) => unreachable!("written above"),
+    let borrowed = message.message();
+    let (frame, payload) = borrowed.frame();
+    let Frame::Data(kind) = frame else {
+        return write_control(encoder, borrowed, mask, buffer);
     };
-    // A payload `give` would copy is copied here, without sharing it first.
-    let shared = (mask.is_none() && payload.len() > GIVEN_COPIED)
-        .then(|| payload.shared())
-        .flatten();
-    match shared {
-        // Kept with the header a server sends it with, which this is: the
-        // frame as it lies, in one piece.
-        Some((frame, framed)) if framed != 0 && frame[..framed] == *header.as_ref() => {
-            buffer.give(frame);
-        }
-        Some((frame, framed)) => {
-            buffer.extend(header.as_ref());
-            buffer.give(match framed {
-                0 => frame,
-                _ => frame.range(framed..frame.len()),
-            });
-        }
-        None => {
-            buffer.extend(header.as_ref());
+    let header = encoder.data(kind, true, payload.len(), mask);
+    if mask.is_none()
+        && payload.len() > GIVEN_COPIED
+        && let Some(owned) = message.owned()
+    {
+        return give(&header, owned, buffer);
+    }
+    buffer.extend(header.as_ref());
+    copy(payload, mask, buffer);
+}
+
+// Copy `payload` after what `buffer` holds, masked with `mask` when given.
+#[inline]
+fn copy(payload: &[u8], mask: Option<[u8; 4]>, buffer: &mut BodyBuffer) {
+    match mask {
+        None => buffer.extend(payload),
+        Some(key) => {
             let own = buffer.own_mut();
             let start = own.len();
             own.extend(payload);
-            if let Some(key) = mask {
-                apply_mask(&mut own.data_mut()[start..], key, 0);
-            }
+            apply_mask(&mut own.data_mut()[start..], key, 0);
         }
     }
 }
 
-// A close frame's payload, as it is sent; `None` for any other message.
-fn close_payload(message: &Message<'_>) -> Option<ClosePayload> {
+// Give an owned message's payload after `header`: as it lies, in one piece,
+// when it was kept with that header before it.
+fn give(header: &FrameHeader, owned: &OwnedMessage, buffer: &mut BodyBuffer) {
+    let (shared, framed) = owned.shared();
+    if framed != 0 && shared[..framed] == *header.as_ref() {
+        buffer.give(shared.clone());
+        return;
+    }
+    buffer.extend(header.as_ref());
+    buffer.give(match framed {
+        0 => shared.clone(),
+        _ => shared.range(framed..shared.len()),
+    });
+}
+
+// Write a control frame, copied after its header.
+fn write_control(
+    encoder: &mut Encoder,
+    message: Message<'_>,
+    mask: Option<[u8; 4]>,
+    buffer: &mut BodyBuffer,
+) {
+    let header = encoder.message(&message, mask);
+    buffer.extend(header.as_ref());
     match message {
-        Message::Close(Some(frame)) => Some(ClosePayload::new(frame.code, &frame.reason)),
-        Message::Close(None) => Some(ClosePayload::empty()),
-        _ => None,
+        Message::Close(frame) => {
+            let close = frame.map_or_else(ClosePayload::empty, |frame| {
+                ClosePayload::new(frame.code, frame.reason)
+            });
+            copy(close.as_ref(), mask, buffer);
+        }
+        _ => copy(message.frame().1, mask, buffer),
     }
 }
 

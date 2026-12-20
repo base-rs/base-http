@@ -3,10 +3,7 @@
 
 use std::fmt;
 
-use super::{
-    CONTROL_PAYLOAD_SIZE_LIMIT, ProtocolError,
-    message::{CloseFrame, Text},
-};
+use super::{CONTROL_PAYLOAD_SIZE_LIMIT, ProtocolError, message::CloseFrame};
 
 /// A close frame's status code.
 ///
@@ -89,10 +86,7 @@ pub(crate) fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame<'_>>, Prot
         ));
     }
     let reason = std::str::from_utf8(reason).map_err(|_| ProtocolError::invalid_text())?;
-    Ok(Some(CloseFrame {
-        code,
-        reason: Text::from(reason),
-    }))
+    Ok(Some(CloseFrame { code, reason }))
 }
 
 /// The payload of a close frame to send: a code and a reason, held inline, so

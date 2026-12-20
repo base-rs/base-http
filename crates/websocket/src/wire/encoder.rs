@@ -4,8 +4,9 @@
 use std::fmt;
 
 use super::{
-    CONTROL_PAYLOAD_SIZE_LIMIT, ControlKind, Message, MessageKind, Role,
+    CONTROL_PAYLOAD_SIZE_LIMIT, ControlKind, Message, MessageKind, Role, Sendable,
     frame::{BINARY, CLOSE, CONTINUATION, HEADER_SIZE_LIMIT, PING, PONG, TEXT},
+    message::Frame,
 };
 
 /// A frame's header, held inline: at most 14 bytes, so that sending one
@@ -43,6 +44,14 @@ impl FrameHeader {
             bytes,
             length: size as u8,
         }
+    }
+}
+
+// A data frame's opcode for a message of `kind`, when it begins the message.
+pub(crate) fn opcode(kind: MessageKind) -> u8 {
+    match kind {
+        MessageKind::Text => TEXT,
+        MessageKind::Binary => BINARY,
     }
 }
 
@@ -125,7 +134,8 @@ impl Encoder {
         FrameHeader::new(last, opcode, length, mask)
     }
 
-    /// The header of `message`, borrowed or owned, sent as one frame: a data
+    /// The header of `message`, a borrowed [`Message`] or an
+    /// [`OwnedMessage`](super::OwnedMessage), sent as one frame: a data
     /// message whole, or a control frame, whose payload follows it, a close
     /// frame's as [`ClosePayload::new`](super::ClosePayload::new) makes it
     /// from its code and reason.
@@ -133,21 +143,22 @@ impl Encoder {
     /// # Panics
     ///
     /// As [`data`](Self::data) and [`control`](Self::control) do.
-    pub fn message(&mut self, message: &Message<'_>, mask: Option<[u8; 4]>) -> FrameHeader {
-        match message {
-            Message::Text(text) => self.data(MessageKind::Text, true, text.len(), mask),
-            Message::UncheckedText(bytes) => self.data(MessageKind::Text, true, bytes.len(), mask),
-            Message::Binary(bytes) => self.data(MessageKind::Binary, true, bytes.len(), mask),
-            Message::Ping(bytes) => self.control(ControlKind::Ping, bytes.len(), mask),
-            Message::Pong(bytes) => self.control(ControlKind::Pong, bytes.len(), mask),
-            Message::Close(close) => {
-                let length = close.as_ref().map_or(0, |close| {
-                    super::ClosePayload::new(close.code, &close.reason)
-                        .as_ref()
-                        .len()
-                });
+    pub fn message(&mut self, message: &impl Sendable, mask: Option<[u8; 4]>) -> FrameHeader {
+        let message = message.message();
+        match message.frame() {
+            (Frame::Data(kind), payload) => self.data(kind, true, payload.len(), mask),
+            (Frame::Control(ControlKind::Close), _) => {
+                let length = match message {
+                    Message::Close(Some(close)) => {
+                        super::ClosePayload::new(close.code, close.reason)
+                            .as_ref()
+                            .len()
+                    }
+                    _ => 0,
+                };
                 self.control(ControlKind::Close, length, mask)
             }
+            (Frame::Control(kind), payload) => self.control(kind, payload.len(), mask),
         }
     }
 

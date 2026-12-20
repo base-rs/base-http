@@ -9,7 +9,7 @@ use super::{
     CONTROL_PAYLOAD_SIZE_LIMIT, ControlKind, DEFAULT_MESSAGE_SIZE_LIMIT, Input, MessageKind,
     ProtocolError, Role,
     close::{CloseCode, parse_close},
-    encoder::FrameHeader,
+    encoder::{FrameHeader, opcode},
     error::fail,
     frame::{BINARY, CLOSE, CONTINUATION, Header, PING, PONG, TEXT},
     mask::{apply_mask, unmask_ascii, unmask_from},
@@ -27,7 +27,7 @@ const STEP: usize = 256 * 1024;
 const SHARED: usize = 512;
 
 /// What the [`Decoder`] read next: a piece of a message or a control frame.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event<'a> {
     /// Some of a message's data.
     Data(Data<'a>),
@@ -101,15 +101,12 @@ enum State {
 enum Ready {
     Nothing,
     // A message in one frame, whole in the input with nothing before it but
-    // its header: its `length` bytes at `start`, and, when it was fenced to
-    // be kept without a copy, the length of the header a server sends it
-    // with, written over the end of the header it arrived with.
+    // its header: its `length` bytes at `start`.
     Frame {
         kind: MessageKind,
         start: usize,
         length: usize,
         message: bool,
-        framed: u8,
     },
     // The first `length` bytes of the input: a piece, or a whole message.
     Data {
@@ -356,15 +353,10 @@ impl Decoder {
     #[inline(never)]
     fn control_message(&self, kind: ControlKind, start: usize, length: usize) -> Message<'_> {
         let payload = &self.input.data()[start..start + length];
-        let input = &self.input;
         match kind {
-            ControlKind::Ping => Message::Ping(Bytes::input(payload, input, 0)),
-            ControlKind::Pong => Message::Pong(Bytes::input(payload, input, 0)),
-            ControlKind::Close => Message::Close(close_frame(payload).map(|close| CloseFrame {
-                code: close.code,
-                // After the code, as `parse_close` read it.
-                reason: Text::checked(Bytes::input(&payload[2..], input, 0)),
-            })),
+            ControlKind::Ping => Message::Ping(payload),
+            ControlKind::Pong => Message::Pong(payload),
+            ControlKind::Close => Message::Close(close_frame(payload)),
         }
     }
 
@@ -445,20 +437,19 @@ impl Decoder {
     /// [`decode_event`](Self::decode_event) found a piece.
     #[inline]
     pub fn message(&self) -> Option<Message<'_>> {
-        let (kind, start, length, framed) = match self.ready {
+        let (kind, start, length) = match self.ready {
             Ready::Frame {
                 kind,
                 start,
                 length,
                 message: true,
-                framed,
-            } => (kind, start, length, framed),
+            } => (kind, start, length),
             Ready::Data {
                 kind,
                 length,
                 message: true,
                 ..
-            } => (kind, 0, length, 0),
+            } => (kind, 0, length),
             Ready::Control {
                 kind,
                 start,
@@ -467,11 +458,7 @@ impl Decoder {
             } => return Some(self.control_message(kind, start, length)),
             _ => return None,
         };
-        let bytes = Bytes::input(
-            &self.input.data()[start..start + length],
-            &self.input,
-            framed,
-        );
+        let bytes = Bytes::input(&self.input.data()[start..start + length], &self.input);
         Some(message(kind, self.validate, bytes))
     }
 
@@ -609,7 +596,6 @@ impl Decoder {
                 start,
                 length,
                 message: true,
-                framed: 0,
             };
             self.starved = false;
             flow
@@ -669,55 +655,38 @@ impl Decoder {
     // shared.
     #[inline]
     fn fence(&mut self) {
-        match self.ready {
+        let (kind, start, length) = match self.ready {
             Ready::Frame {
                 kind,
                 start,
                 length,
                 message: true,
-                ..
-            } if length >= SHARED => {
-                self.ready = Ready::Frame {
-                    kind,
-                    start,
-                    length,
-                    message: true,
-                    framed: self.fence_frame(kind, start, length),
-                };
-            }
+            } => (kind, start, length),
             Ready::Data {
+                kind,
                 length,
                 message: true,
                 ..
-            } if length >= SHARED => {
-                self.input.fence(0..length);
-            }
-            _ => {}
+            } => (kind, 0, length),
+            _ => return,
+        };
+        if length >= SHARED && length >= self.input.fence_floor() {
+            self.fence_frame(kind, start, length);
         }
     }
 
-    // Fence a large message found in one frame, after writing the header a
-    // server sends it with over the end of the header it arrived with, which
-    // is never shorter, so that kept, it is sent as it lies, header and
-    // payload in one piece; the header's length, or 0 when it was not
-    // fenced, and is copied when kept.
+    // Fence a large message found at `start` in the input, with the header
+    // a server sends it with written right before it, so that kept, it is
+    // sent as it lies, header and payload in one piece: over the end of the
+    // header a message in one frame arrived with, which is never shorter, or,
+    // for a message assembled from fragments at the input's front, over the
+    // first fragment's header and whatever was consumed before it, when the
+    // input still has those bytes and nothing shares them; `Bytes::keep`
+    // finds the header again, and a message not fenced is copied when kept.
     #[inline(never)]
-    fn fence_frame(&mut self, kind: MessageKind, start: usize, length: usize) -> u8 {
-        if length < self.input.fence_floor() {
-            return 0;
-        }
-        let opcode = match kind {
-            MessageKind::Text => TEXT,
-            MessageKind::Binary => BINARY,
-        };
-        let header = FrameHeader::new(true, opcode, length, None);
-        let header = header.as_ref();
-        // Within the header the frame arrived with, which is at least as
-        // long: the length in the same shortest form, or longer, and four
-        // bytes of mask when it was masked.
-        let at = start - header.len();
-        self.input.data_mut()[at..start].copy_from_slice(header);
-        u8::from(self.input.fence(at..start + length)) * header.len() as u8
+    fn fence_frame(&mut self, kind: MessageKind, start: usize, length: usize) {
+        let header = FrameHeader::new(true, opcode(kind), length, None);
+        self.input.fence(start..start + length, header.as_ref());
     }
 
     // Decode the common case without the general path's bookkeeping: with
@@ -756,17 +725,14 @@ impl Decoder {
             Ok(found) => found,
             Err(error) => return Some(Err(fail(&mut self.failed, error))),
         };
-        let framed = if assembling && length >= SHARED {
-            self.fence_frame(kind, start, length)
-        } else {
-            0
-        };
+        if assembling && length >= SHARED && length >= self.input.fence_floor() {
+            self.fence_frame(kind, start, length);
+        }
         self.ready = Ready::Frame {
             kind,
             start,
             length,
             message: assembling,
-            framed,
         };
         self.starved = false;
         Some(Ok(true))
@@ -958,7 +924,6 @@ impl Decoder {
             start: size,
             length,
             message: assembling,
-            framed: 0,
         };
         Ok(true)
     }
@@ -1063,6 +1028,13 @@ impl Decoder {
         let mut fin = false;
         let mut checked = self.checked;
         let mut plain = self.plain;
+        // A message's first fragment at the input's front stays where it
+        // arrived, its header consumed rather than moved over, so that the
+        // input keeps the header's bytes before the message, where the
+        // header a server sends it with goes when it is fenced: the held
+        // bytes start this far into the data until the input advances past
+        // it, once they are gathered.
+        let mut skip = 0;
         let data = self.input.data_mut();
         while !fin {
             let [first, second, ..] = data[offset..] else {
@@ -1112,8 +1084,12 @@ impl Decoder {
             };
             let length = length as usize;
             let start = offset + size;
-            data.copy_within(start..start + length, held);
-            let piece = &mut data[held..held + length];
+            if offset == 0 {
+                skip = size;
+            }
+            let to = skip + held;
+            data.copy_within(start..start + length, to);
+            let piece = &mut data[to..to + length];
             if checking {
                 let fuse = masked && plain == 0;
                 let ascii = unmask(piece, masked.then_some(key), 0, fuse);
@@ -1125,7 +1101,7 @@ impl Decoder {
                 if ascii && checked == held {
                     checked += length;
                 } else {
-                    let Some((text, _)) = utf8::split(&data[checked..held + length]) else {
+                    let Some((text, _)) = utf8::split(&data[skip + checked..to + length]) else {
                         return Err(ProtocolError::invalid_text());
                     };
                     checked += text.len();
@@ -1145,7 +1121,10 @@ impl Decoder {
             self.message = Some(kind);
             self.kind = kind;
         }
-        self.gap = offset - held;
+        if skip != 0 {
+            self.input.advance(skip);
+        }
+        self.gap = offset - skip - held;
         self.held = held;
         self.checked = if checking { checked } else { held };
         self.plain = plain;

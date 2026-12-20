@@ -5,106 +5,82 @@ use std::{fmt, hash, ops::Deref, str};
 
 use base_buffer::{SharedBytes, StreamBuffer};
 
-use super::{CloseCode, MessageKind};
+use super::{
+    CloseCode, ControlKind, MessageKind,
+    encoder::{FrameHeader, opcode},
+};
 
-/// A message's bytes: borrowed, from the decoder's input or anywhere, or
-/// owned. Reading them is the same either way, as a `&[u8]`, through
-/// [`Deref`]; [`into_owned`](Self::into_owned) keeps them beyond the borrow,
-/// sharing them where they arrived when they are large, and copying them
-/// otherwise, and an owned one is cloned by sharing them again.
-#[derive(Clone)]
-pub struct Bytes<'a>(Repr<'a>);
+/// A data message's bytes, borrowed: read as a `&[u8]`, through [`Deref`] or
+/// [`as_bytes`](Self::as_bytes). `Copy`, with no destructor, so reading
+/// them costs what reading a slice does; [`Message::into_owned`] keeps them,
+/// sharing them where they arrived when they are large and copying them
+/// otherwise, which is why they remember where they lie.
+#[derive(Clone, Copy)]
+pub struct Bytes<'a> {
+    bytes: &'a [u8],
+    // The decoder's input they lie in, which shares them when the decoder
+    // fenced them as it found them, as `StreamBuffer::share` finds; `None`
+    // for bytes from anywhere else, which are copied.
+    input: Option<&'a StreamBuffer>,
+}
 
-#[derive(Clone)]
-#[repr(u8)]
-enum Repr<'a> {
-    // Borrowed from anywhere: kept by a copy.
-    Slice(&'a [u8]),
-    // Borrowed from the decoder's input, which keeps them: shared without a
-    // copy when the decoder fenced them as it found them, as
-    // `StreamBuffer::share` finds, and copied otherwise. The length of the
-    // header a server sends them with, when the decoder wrote one before
-    // them, or 0.
-    Input(&'a [u8], &'a StreamBuffer, u8),
-    // Owned: shared where they arrived, as they were given, or a copy of
-    // their own, in one allocation, after a header of that length, which a
-    // server sends with them as one piece, or none.
-    Shared(SharedBytes, u8),
+impl<'a> Bytes<'a> {
+    // Bytes of the decoder's input, which keeps them.
+    #[inline]
+    pub(crate) fn input(bytes: &'a [u8], input: &'a StreamBuffer) -> Self {
+        Self {
+            bytes,
+            input: Some(input),
+        }
+    }
+
+    /// The bytes, for as long as they are borrowed.
+    #[inline]
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    // The bytes of a data message of `kind` kept: shared where they lie in
+    // the input when it fenced them, with the header a server sends them
+    // with when the decoder wrote it before them, and copied otherwise; and
+    // the length of that header, or 0.
+    #[inline]
+    fn keep(self, kind: Option<MessageKind>) -> (SharedBytes, u8) {
+        // The input is as it was when it fenced them, or not, since they
+        // borrow it: bytes shorter than its floor were not.
+        if self.bytes.len() >= SHARED
+            && let Some(input) = self.input
+            && self.bytes.len() >= input.fence_floor()
+        {
+            return keep_shared(self.bytes, input, kind);
+        }
+        (SharedBytes::copy_from_slice(self.bytes), 0)
+    }
 }
 
 // Bytes shorter than this are never fenced, and so copied when kept without
 // asking the input; the input decides for longer ones.
 const SHARED: usize = 512;
 
-impl<'a> Bytes<'a> {
-    // Bytes of the decoder's input, which keeps them.
-    #[inline]
-    pub(crate) fn input(bytes: &'a [u8], input: &'a StreamBuffer, framed: u8) -> Self {
-        Self(Repr::Input(bytes, input, framed))
-    }
-
-    /// The bytes.
-    #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
-        match &self.0 {
-            Repr::Slice(bytes) | Repr::Input(bytes, ..) => bytes,
-            Repr::Shared(shared, framed) => &shared[usize::from(*framed)..],
+// Keep large bytes of the input, as `Bytes::keep` does: the header the
+// decoder writes before a large data message it fences is the one a server
+// sends it with, which its kind and length decide, so it is found by
+// sharing that many bytes before the message too, when the input fenced
+// them, and comparing.
+#[inline(never)]
+fn keep_shared(bytes: &[u8], input: &StreamBuffer, kind: Option<MessageKind>) -> (SharedBytes, u8) {
+    if let Some(kind) = kind {
+        let header = FrameHeader::new(true, opcode(kind), bytes.len(), None);
+        let header = header.as_ref();
+        if let Some(frame) = input.share(bytes, header.len())
+            && frame[..header.len()] == *header
+        {
+            return (frame, header.len() as u8);
         }
     }
-
-    /// The bytes kept beyond the borrow they came with: borrowed bytes of the
-    /// decoder's input shared where they lie, without a copy, when they are
-    /// large, at least 512 bytes and half of the input's storage, and copied
-    /// into storage of their own otherwise; owned bytes as they are.
-    #[inline(always)]
-    pub fn into_owned(self) -> Bytes<'static> {
-        Bytes(match self.0 {
-            Repr::Input(bytes, input, framed) if bytes.len() >= SHARED => {
-                // With the header before them, when the decoder wrote one.
-                let frame = match framed {
-                    0 => bytes,
-                    _ => {
-                        let data = input.data();
-                        let at = bytes.as_ptr() as usize - data.as_ptr() as usize;
-                        &data[at - usize::from(framed)..at + bytes.len()]
-                    }
-                };
-                match input.share(frame) {
-                    Some(shared) => Repr::Shared(shared, framed),
-                    None => Repr::Shared(SharedBytes::copy_from_slice(bytes), 0),
-                }
-            }
-            Repr::Slice(bytes) | Repr::Input(bytes, ..) => {
-                Repr::Shared(SharedBytes::copy_from_slice(bytes), 0)
-            }
-            Repr::Shared(shared, framed) => Repr::Shared(shared, framed),
-        })
-    }
-
-    /// The bytes kept, as [`into_owned`](Self::into_owned) keeps them, as
-    /// base-buffer's [`SharedBytes`].
-    #[inline(always)]
-    pub fn into_shared(self) -> SharedBytes {
-        match self.0 {
-            Repr::Input(bytes, input, _) if bytes.len() >= SHARED => input
-                .share(bytes)
-                .unwrap_or_else(|| SharedBytes::copy_from_slice(bytes)),
-            Repr::Slice(bytes) | Repr::Input(bytes, ..) => SharedBytes::copy_from_slice(bytes),
-            Repr::Shared(shared, 0) => shared,
-            Repr::Shared(shared, framed) => shared.range(usize::from(framed)..shared.len()),
-        }
-    }
-
-    // The bytes as `SharedBytes` without a copy, when they are owned, so
-    // that a writer gives them as they are, and the length of the header a
-    // server sends them with before them in it, or 0; `None` when they are
-    // borrowed.
-    #[inline]
-    pub(crate) fn shared(&self) -> Option<(SharedBytes, usize)> {
-        match &self.0 {
-            Repr::Shared(shared, framed) => Some((shared.clone(), usize::from(*framed))),
-            _ => None,
-        }
+    match input.share(bytes, 0) {
+        Some(shared) => (shared, 0),
+        None => (SharedBytes::copy_from_slice(bytes), 0),
     }
 }
 
@@ -113,49 +89,35 @@ impl Deref for Bytes<'_> {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        self.as_bytes()
+        self.bytes
     }
 }
 
 impl AsRef<[u8]> for Bytes<'_> {
     #[inline]
     fn as_ref(&self) -> &[u8] {
-        self.as_bytes()
+        self.bytes
     }
 }
 
 impl<'a> From<&'a [u8]> for Bytes<'a> {
     #[inline]
     fn from(bytes: &'a [u8]) -> Self {
-        Self(Repr::Slice(bytes))
+        Self { bytes, input: None }
     }
 }
 
 impl<'a, const N: usize> From<&'a [u8; N]> for Bytes<'a> {
     #[inline]
     fn from(bytes: &'a [u8; N]) -> Self {
-        Self(Repr::Slice(bytes))
-    }
-}
-
-impl From<SharedBytes> for Bytes<'static> {
-    #[inline]
-    fn from(bytes: SharedBytes) -> Self {
-        Self(Repr::Shared(bytes, 0))
-    }
-}
-
-impl From<Vec<u8>> for Bytes<'static> {
-    #[inline]
-    fn from(bytes: Vec<u8>) -> Self {
-        Self::from(SharedBytes::from(bytes))
+        Self::from(&bytes[..])
     }
 }
 
 impl PartialEq for Bytes<'_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_bytes() == other.as_bytes()
+        self.bytes == other.bytes
     }
 }
 
@@ -164,54 +126,54 @@ impl Eq for Bytes<'_> {}
 impl PartialEq<[u8]> for Bytes<'_> {
     #[inline]
     fn eq(&self, other: &[u8]) -> bool {
-        self.as_bytes() == other
+        self.bytes == other
     }
 }
 
 impl PartialEq<&[u8]> for Bytes<'_> {
     #[inline]
     fn eq(&self, other: &&[u8]) -> bool {
-        self.as_bytes() == *other
+        self.bytes == *other
     }
 }
 
 impl<const N: usize> PartialEq<[u8; N]> for Bytes<'_> {
     #[inline]
     fn eq(&self, other: &[u8; N]) -> bool {
-        self.as_bytes() == other
+        self.bytes == other
     }
 }
 
 impl<const N: usize> PartialEq<&[u8; N]> for Bytes<'_> {
     #[inline]
     fn eq(&self, other: &&[u8; N]) -> bool {
-        self.as_bytes() == *other
+        self.bytes == *other
     }
 }
 
 impl PartialEq<Vec<u8>> for Bytes<'_> {
     #[inline]
     fn eq(&self, other: &Vec<u8>) -> bool {
-        self.as_bytes() == other
+        self.bytes == other
     }
 }
 
 impl hash::Hash for Bytes<'_> {
     fn hash<H: hash::Hasher>(&self, state: &mut H) {
-        self.as_bytes().hash(state);
+        self.bytes.hash(state);
     }
 }
 
 impl fmt::Debug for Bytes<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_bytes(), formatter)
+        fmt::Debug::fmt(self.bytes, formatter)
     }
 }
 
-/// A message's text: [`Bytes`] that are UTF-8, read as a `&str` through
-/// [`Deref`], borrowed or owned as they are. Text the decoder checked stays
-/// checked when kept with [`into_owned`](Self::into_owned).
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// A text message's text, borrowed: [`Bytes`] that are UTF-8, read as a
+/// `&str`, through [`Deref`] or [`as_str`](Self::as_str), and `Copy` as they
+/// are.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Text<'a>(Bytes<'a>);
 
 impl<'a> Text<'a> {
@@ -222,34 +184,21 @@ impl<'a> Text<'a> {
         Self(bytes)
     }
 
-    /// The text.
+    /// The text, for as long as it is borrowed.
     #[inline]
-    pub fn as_str(&self) -> &str {
-        text(self.0.as_bytes())
+    pub fn as_str(&self) -> &'a str {
+        text(self.0.bytes)
     }
 
     /// The text's bytes.
     #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
-        self.0.as_bytes()
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.0.bytes
     }
 
-    // The text's bytes, borrowed or owned as they are.
+    // The text's bytes, as the input holds them.
     #[inline]
-    pub(crate) fn bytes(&self) -> &Bytes<'a> {
-        &self.0
-    }
-
-    /// The text kept beyond the borrow it came with, as
-    /// [`Bytes::into_owned`] keeps bytes.
-    #[inline(always)]
-    pub fn into_owned(self) -> Text<'static> {
-        Text(self.0.into_owned())
-    }
-
-    /// The text's bytes, as [`Bytes`].
-    #[inline]
-    pub fn into_bytes(self) -> Bytes<'a> {
+    pub(crate) fn bytes(self) -> Bytes<'a> {
         self.0
     }
 }
@@ -274,13 +223,6 @@ impl<'a> From<&'a str> for Text<'a> {
     #[inline]
     fn from(text: &'a str) -> Self {
         Self(Bytes::from(text.as_bytes()))
-    }
-}
-
-impl From<String> for Text<'static> {
-    #[inline]
-    fn from(text: String) -> Self {
-        Self(Bytes::from(text.into_bytes()))
     }
 }
 
@@ -318,21 +260,20 @@ impl fmt::Display for Text<'_> {
 }
 
 /// A whole message, or a control frame, as [`Decoder::decode_message`]
-/// finds it, borrowed from the decoder's input, or owned, which an
-/// [`Encoder`](super::Encoder) sends either way.
+/// finds it, borrowed from the decoder's input: `Copy`, with no destructor,
+/// read where it lies.
 ///
-/// Reading a message borrows its bytes where they are. One that must
-/// outlive the borrow, the decode loop that found it, is kept with
-/// [`into_owned`](Self::into_owned), anywhere it is held, inside
+/// One that must outlive the borrow, the decode loop that found it, is kept
+/// with [`into_owned`](Self::into_owned), anywhere it is held, inside
 /// [`Decoder::decode_messages`]'s closure too: a large payload is shared
-/// where it arrived, without a copy, and a small one copied. An owned
-/// message is `Send`, and cloned by sharing its bytes again, so that one
-/// message sent to many connections is neither copied nor encoded again.
+/// where it arrived, without a copy, and a small one copied, into an
+/// [`OwnedMessage`], which the [`Encoder`](super::Encoder) and
+/// [`session::write_message`](crate::session::write_message) send as they
+/// send a borrowed one.
 ///
 /// [`Decoder::decode_message`]: super::Decoder::decode_message
 /// [`Decoder::decode_messages`]: super::Decoder::decode_messages
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Message<'a> {
     /// A text message.
     Text(Text<'a>),
@@ -344,40 +285,54 @@ pub enum Message<'a> {
     /// it is not UTF-8, as RFC 6455's section 8.1 requires.
     UncheckedText(Bytes<'a>),
     /// A ping, which the receiver answers with a pong carrying its payload.
-    Ping(Bytes<'a>),
+    Ping(&'a [u8]),
     /// A pong.
-    Pong(Bytes<'a>),
+    Pong(&'a [u8]),
     /// The peer's close frame, with its code and reason unless it carried
     /// none. The decoder reads nothing after it.
     Close(Option<CloseFrame<'a>>),
 }
 
-impl Message<'_> {
-    /// The message kept beyond the borrow it came with: its payload kept as
-    /// [`Bytes::into_owned`] keeps bytes, shared where it arrived when it is
-    /// large and copied otherwise.
-    #[inline(always)]
-    pub fn into_owned(self) -> Message<'static> {
-        match self {
-            Self::Text(text) => Message::Text(text.into_owned()),
-            Self::Binary(bytes) => Message::Binary(bytes.into_owned()),
-            Self::UncheckedText(bytes) => Message::UncheckedText(bytes.into_owned()),
-            Self::Ping(bytes) => Message::Ping(bytes.into_owned()),
-            Self::Pong(bytes) => Message::Pong(bytes.into_owned()),
-            Self::Close(close) => Message::Close(close.map(CloseFrame::into_owned)),
+impl<'a> Message<'a> {
+    /// The message kept beyond the borrow it came with: a data message's
+    /// payload shared where it arrived, without a copy, when it is large, at
+    /// least 512 bytes and half of the input's storage, and copied into a
+    /// block of its own otherwise; a control frame's copied.
+    #[inline]
+    pub fn into_owned(self) -> OwnedMessage {
+        let (kind, payload, code, data) = match self {
+            Self::Text(text) => (Kind::Text, text.bytes(), None, Some(MessageKind::Text)),
+            Self::Binary(bytes) => (Kind::Binary, bytes, None, Some(MessageKind::Binary)),
+            Self::UncheckedText(bytes) => {
+                (Kind::UncheckedText, bytes, None, Some(MessageKind::Text))
+            }
+            Self::Ping(bytes) => (Kind::Ping, Bytes::from(bytes), None, None),
+            Self::Pong(bytes) => (Kind::Pong, Bytes::from(bytes), None, None),
+            Self::Close(None) => (Kind::Close, Bytes::from(&[][..]), None, None),
+            Self::Close(Some(close)) => (
+                Kind::Close,
+                Bytes::from(close.reason.as_bytes()),
+                Some(close.code),
+                None,
+            ),
+        };
+        let (payload, framed) = payload.keep(data);
+        OwnedMessage {
+            kind,
+            payload,
+            framed,
+            code,
         }
     }
 
     /// The payload's bytes: a data message's, a ping's or a pong's, and
     /// `None` for a close frame.
     #[inline]
-    pub fn payload(&self) -> Option<&[u8]> {
-        match self {
+    pub fn payload(&self) -> Option<&'a [u8]> {
+        match *self {
             Self::Text(text) => Some(text.as_bytes()),
-            Self::Binary(bytes)
-            | Self::UncheckedText(bytes)
-            | Self::Ping(bytes)
-            | Self::Pong(bytes) => Some(bytes),
+            Self::Binary(bytes) | Self::UncheckedText(bytes) => Some(bytes.as_bytes()),
+            Self::Ping(bytes) | Self::Pong(bytes) => Some(bytes),
             Self::Close(_) => None,
         }
     }
@@ -391,24 +346,169 @@ impl Message<'_> {
             _ => None,
         }
     }
+
+    // What sending the message takes: a data message's kind and payload, or
+    // a control frame's.
+    #[inline]
+    pub(crate) fn frame(&self) -> (Frame, &'a [u8]) {
+        match *self {
+            Self::Text(text) => (Frame::Data(MessageKind::Text), text.as_bytes()),
+            Self::UncheckedText(bytes) => (Frame::Data(MessageKind::Text), bytes.as_bytes()),
+            Self::Binary(bytes) => (Frame::Data(MessageKind::Binary), bytes.as_bytes()),
+            Self::Ping(bytes) => (Frame::Control(ControlKind::Ping), bytes),
+            Self::Pong(bytes) => (Frame::Control(ControlKind::Pong), bytes),
+            Self::Close(_) => (Frame::Control(ControlKind::Close), &[]),
+        }
+    }
 }
 
 /// A received close frame's code and reason.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloseFrame<'a> {
     /// Why the peer is closing.
     pub code: CloseCode,
     /// The peer's explanation, possibly empty.
-    pub reason: Text<'a>,
+    pub reason: &'a str,
 }
 
-impl CloseFrame<'_> {
-    /// The frame kept beyond the borrow it came with, its reason copied.
-    pub fn into_owned(self) -> CloseFrame<'static> {
-        CloseFrame {
-            code: self.code,
-            reason: self.reason.into_owned(),
+/// A message kept beyond the decode loop that found it, with
+/// [`Message::into_owned`]: `Send`, and cloned by sharing its payload again,
+/// so that one message sent to many connections is neither copied nor
+/// encoded again. It is read as the borrowed message it holds, with
+/// [`as_message`](Self::as_message).
+#[derive(Clone)]
+pub struct OwnedMessage {
+    kind: Kind,
+    // The payload, after the header a server sends it with when `framed`
+    // is that header's length, or a close frame's reason.
+    payload: SharedBytes,
+    framed: u8,
+    // A close frame's code, when it carried one.
+    code: Option<CloseCode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Text,
+    Binary,
+    UncheckedText,
+    Ping,
+    Pong,
+    Close,
+}
+
+impl OwnedMessage {
+    /// The message, borrowed, read as any message is.
+    #[inline]
+    pub fn as_message(&self) -> Message<'_> {
+        let bytes = &self.payload[usize::from(self.framed)..];
+        match self.kind {
+            Kind::Text => Message::Text(Text(Bytes::from(bytes))),
+            Kind::Binary => Message::Binary(Bytes::from(bytes)),
+            Kind::UncheckedText => Message::UncheckedText(Bytes::from(bytes)),
+            Kind::Ping => Message::Ping(bytes),
+            Kind::Pong => Message::Pong(bytes),
+            Kind::Close => Message::Close(self.code.map(|code| CloseFrame {
+                code,
+                reason: text(bytes),
+            })),
         }
+    }
+
+    /// The payload's bytes, as [`Message::payload`] gives them.
+    #[inline]
+    pub fn payload(&self) -> Option<&[u8]> {
+        self.as_message().payload()
+    }
+
+    /// Whether a data message is text or binary, as [`Message::kind`] says.
+    #[inline]
+    pub fn kind(&self) -> Option<MessageKind> {
+        self.as_message().kind()
+    }
+
+    /// The payload, or a close frame's reason, as base-buffer's
+    /// [`SharedBytes`], without a copy.
+    pub fn into_payload(self) -> SharedBytes {
+        match self.framed {
+            0 => self.payload,
+            framed => self.payload.range(usize::from(framed)..self.payload.len()),
+        }
+    }
+
+    // The payload as it is held, and the length of the header a server
+    // sends it with before it there, or 0.
+    #[inline]
+    pub(crate) fn shared(&self) -> (&SharedBytes, usize) {
+        (&self.payload, usize::from(self.framed))
+    }
+}
+
+impl PartialEq for OwnedMessage {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_message() == other.as_message()
+    }
+}
+
+impl Eq for OwnedMessage {}
+
+impl PartialEq<Message<'_>> for OwnedMessage {
+    fn eq(&self, other: &Message<'_>) -> bool {
+        self.as_message() == *other
+    }
+}
+
+impl fmt::Debug for OwnedMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.as_message(), formatter)
+    }
+}
+
+// What a frame carries: a data message of a kind, or a control frame.
+#[derive(Clone, Copy)]
+pub(crate) enum Frame {
+    Data(MessageKind),
+    Control(ControlKind),
+}
+
+/// A message the [`Encoder`](super::Encoder) and
+/// [`session::write_message`](crate::session::write_message) send: a
+/// borrowed [`Message`] or an [`OwnedMessage`]. Sealed.
+pub trait Sendable: sealed::Sealed {
+    #[doc(hidden)]
+    fn message(&self) -> Message<'_>;
+
+    #[doc(hidden)]
+    fn owned(&self) -> Option<&OwnedMessage>;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::Message<'_> {}
+    impl Sealed for super::OwnedMessage {}
+}
+
+impl Sendable for Message<'_> {
+    #[inline]
+    fn message(&self) -> Message<'_> {
+        *self
+    }
+
+    #[inline]
+    fn owned(&self) -> Option<&OwnedMessage> {
+        None
+    }
+}
+
+impl Sendable for OwnedMessage {
+    #[inline]
+    fn message(&self) -> Message<'_> {
+        self.as_message()
+    }
+
+    #[inline]
+    fn owned(&self) -> Option<&OwnedMessage> {
+        Some(self)
     }
 }
 
@@ -423,11 +523,12 @@ pub(crate) fn text(bytes: &[u8]) -> &str {
     // SAFETY: the bytes are UTF-8, and nothing changes them while they are
     // borrowed:
     //
-    // - A `Text` is built only from a `&str`, a `String`, or bytes the
-    //   decoder checked, through `Text::checked`, and keeps them as they
-    //   were: borrowed, a `SharedBytes` holding a copy, or one sharing them
-    //   where they lie in the decoder's input, which the input never writes
-    //   again while they are shared, having fenced them.
+    // - A `Text` is built only from a `&str`, or bytes the decoder checked,
+    //   through `Text::checked`, and an `OwnedMessage` of text, or a close
+    //   frame's reason, only from a `Text` or a `&str`, keeping its bytes as
+    //   they were: a copy, or a share of them where they lie in the
+    //   decoder's input, which the input never writes again while they are
+    //   shared, having fenced them.
     // - What a decode found, or `decode_messages` offers, is a whole frame
     //   found valid by `str::from_utf8` or all ASCII as it was unmasked, in
     //   the same call, or at most `checked` held bytes, the prefix
@@ -443,6 +544,8 @@ pub(crate) fn text(bytes: &[u8]) -> &str {
     //   whole, preserving its bytes. A read leaked commits nothing. A
     //   borrowed `&str` borrows the decoder.
     // - Inside, unmasking and moving fragments back touch only bytes after
-    //   the checked ones, and releasing a gap moves the held bytes whole.
+    //   the checked ones, releasing a gap moves the held bytes whole, and
+    //   the header a server sends a large message with is written only
+    //   before the message, never over it.
     unsafe { str::from_utf8_unchecked(bytes) }
 }

@@ -33,7 +33,7 @@ use crate::{
     session,
     wire::{
         CloseFrame, DEFAULT_MESSAGE_SIZE_LIMIT, Decoder, Encoder, Event, Message, MessageKind,
-        Payload, Role,
+        OwnedMessage, Payload, Role, Sendable,
     },
 };
 
@@ -49,23 +49,24 @@ enum Seen {
 }
 
 fn close(close: Option<&CloseFrame<'_>>) -> Seen {
-    Seen::Close(close.map(|close| (close.code.get(), utf8(&close.reason).to_owned())))
+    Seen::Close(close.map(|close| (close.code.get(), utf8(close.reason).to_owned())))
 }
 
 // Messages kept with `into_owned`, each with the payload it had when it was
 // found, which it must keep however the decoder reads on: a payload shared
 // where it arrived is never written again while it is kept.
 #[derive(Default)]
-struct Kept(Vec<(Message<'static>, Option<Vec<u8>>)>);
+struct Kept(Vec<(OwnedMessage, Option<Vec<u8>>)>);
 
 impl Kept {
     // Keep `message`, found with `payload`, checking it kept the same bytes,
     // and that sent, borrowed and kept, it is received as it was.
     fn keep(&mut self, message: Message<'_>, payload: Option<Vec<u8>>) {
-        sent(&message);
+        sent(&message, message);
         let owned = message.into_owned();
         assert_eq!(owned.payload().map(<[u8]>::to_vec), payload);
-        sent(&owned);
+        assert_eq!(owned, message);
+        sent(&owned, message);
         // Once in a while, the oldest goes, as an application drops what it
         // kept, so that the input's storage is reclaimed.
         if self.0.len() >= 8 {
@@ -79,8 +80,8 @@ impl Kept {
     fn check(&self) {
         for (message, payload) in &self.0 {
             assert_eq!(message.payload().map(<[u8]>::to_vec), *payload);
-            if let Message::Text(text) = message {
-                utf8(text);
+            if let Message::Text(text) = message.as_message() {
+                utf8(&text);
             }
             // A clone shares the same bytes.
             assert_eq!(message.clone().payload(), message.payload());
@@ -91,7 +92,7 @@ impl Kept {
 // Send `message` as a server, with `session::write_message`, and as a
 // client, masked, and check that a decoder at the other end receives it as
 // it was.
-fn sent(message: &Message<'_>) {
+fn sent(message: &impl Sendable, borrowed: Message<'_>) {
     for (from, to, mask) in [
         (Role::Server, Role::Client, None),
         (Role::Client, Role::Server, Some([7, 1, 8, 2])),
@@ -101,24 +102,24 @@ fn sent(message: &Message<'_>) {
         let wire: Vec<u8> = buffer.segments().flatten().copied().collect();
         let mut decoder = Decoder::new(to)
             .with_message_size_limit(usize::MAX)
-            .with_text_validation(!matches!(message, Message::UncheckedText(_)));
+            .with_text_validation(!matches!(borrowed, Message::UncheckedText(_)));
         decoder.input().extend(&wire);
         let received = decoder.next_message().expect("a valid frame");
         // Unchecked text is sent as text, and received checked when it is.
-        match (message, received) {
+        match (borrowed, received) {
             (Message::UncheckedText(sent), Some(Message::UncheckedText(got))) => {
-                assert_eq!(sent, &got);
+                assert_eq!(sent, got);
             }
             (Message::Close(sent), Some(Message::Close(got))) => {
                 let cut = |close: Option<&CloseFrame<'_>>| {
                     close.map(|close| {
-                        let payload = crate::wire::ClosePayload::new(close.code, &close.reason);
+                        let payload = crate::wire::ClosePayload::new(close.code, close.reason);
                         payload.as_ref().to_vec()
                     })
                 };
                 assert_eq!(cut(sent.as_ref()), cut(got.as_ref()));
             }
-            (sent, got) => assert_eq!(Some(sent), got.as_ref()),
+            (sent, got) => assert_eq!(Some(sent), got),
         }
     }
 }

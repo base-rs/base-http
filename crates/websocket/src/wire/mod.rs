@@ -11,14 +11,15 @@
 //! - A [`Decoder`] reads from an input of its own, a [`StreamBuffer`] that a
 //!   session reads what it receives into, and finds pieces of messages as
 //!   [`Event`]s, or whole [`Message`]s, assembled in place when they span
-//!   frames, borrowed from the input, or kept with [`Message::into_owned`],
-//!   shared where they arrived when large, as base-buffer's [`SharedBytes`],
-//!   and copied when small. It unmasks payload in place, checks text as
+//!   frames, borrowed from the input, or kept with [`Message::into_owned`]
+//!   as an [`OwnedMessage`], shared where they arrived when large, as
+//!   base-buffer's [`SharedBytes`], and copied when small. It unmasks payload in place, checks text as
 //!   UTF-8 as it arrives, unless told not to, and enforces RFC 6455's rules
 //!   and a message limit, failing with the close code each violation calls
 //!   for.
 //! - An [`Encoder`] writes frame headers, as [`FrameHeader`] values that are
-//!   body data without allocating, for any [`Message`], borrowed or owned.
+//!   body data without allocating, for any [`Message`] or
+//!   [`OwnedMessage`].
 //!   [`apply_mask`] masks a client's payload in place, and [`mask_into`]
 //!   copies a borrowed one once while masking it.
 //!
@@ -33,7 +34,7 @@ mod error;
 mod frame;
 mod input;
 mod mask;
-mod message;
+pub(crate) mod message;
 mod utf8;
 
 pub use close::{CloseCode, ClosePayload};
@@ -42,7 +43,7 @@ pub use encoder::{Encoder, FrameHeader};
 pub use error::ProtocolError;
 pub use input::Input;
 pub use mask::{apply_mask, mask_into};
-pub use message::{Bytes, CloseFrame, Message, Text};
+pub use message::{Bytes, CloseFrame, Message, OwnedMessage, Sendable, Text};
 
 /// The decoder's input, and the bytes of a message kept beyond the next read,
 /// from base-buffer.

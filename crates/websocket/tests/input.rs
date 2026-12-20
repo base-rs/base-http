@@ -257,7 +257,7 @@ fn fragmented_messages_are_assembled_in_place() {
             if decoder.decode_message().unwrap() {
                 found.push(match decoder.message().unwrap() {
                     Message::Binary(bytes) => bytes.to_vec(),
-                    Message::Ping(payload) => [&b"ping:"[..], &payload].concat(),
+                    Message::Ping(payload) => [&b"ping:"[..], payload].concat(),
                     Message::Text(text) => text.as_bytes().to_vec(),
                     other => panic!("{other:?}"),
                 });
@@ -280,10 +280,7 @@ fn reading_pieces_after_a_long_assembly_hands_it_out_first() {
     let mut decoder = Decoder::new(Role::Client);
     decoder.input().extend(&wire);
     // The ping between the fragments, then the assembly waits for more.
-    assert_eq!(
-        decoder.next_message().unwrap(),
-        Some(Message::Ping(b"!".into()))
-    );
+    assert_eq!(decoder.next_message().unwrap(), Some(Message::Ping(b"!")));
     assert_eq!(decoder.next_message().unwrap(), None);
     // As pieces: what was assembled of the frames that ended, as one.
     let Some(Event::Data(data)) = decoder.next_event().unwrap() else {
@@ -359,10 +356,10 @@ fn a_control_frame_kept_is_copied() {
     let mut decoder = Decoder::new(Role::Client);
     decoder.input().extend(&plain(FIN | PING, b"ping"));
     assert!(decoder.decode_event().unwrap());
-    assert_eq!(decoder.message(), Some(Message::Ping(b"ping".into())));
+    assert_eq!(decoder.message(), Some(Message::Ping(b"ping")));
     assert_eq!(
         decoder.message().unwrap().into_owned(),
-        Message::Ping(b"ping".into())
+        Message::Ping(b"ping")
     );
     assert!(!decoder.decode_event().unwrap());
 }
@@ -547,9 +544,10 @@ fn whole_fragments_of_every_length_are_gathered() {
     wire.extend(masked(FIN | CONTINUATION, piece.as_bytes(), [5, 6, 7, 8]));
     let mut decoder = Decoder::new(Role::Server);
     decoder.input().extend(&wire);
+    let whole = piece.repeat(40);
     assert_eq!(
         decoder.next_message().unwrap(),
-        Some(Message::Text(piece.repeat(40).into()))
+        Some(Message::Text(whole.as_str().into()))
     );
 }
 
@@ -652,7 +650,7 @@ fn decode_messages_reads_every_message_the_input_holds() {
         _ => ControlFlow::Continue(()),
     });
     assert_eq!(flow, Ok(ControlFlow::Break(())));
-    assert_eq!(decoder.message(), Some(Message::Ping(b"!".into())));
+    assert_eq!(decoder.message(), Some(Message::Ping(b"!")));
     assert_eq!(all(&mut decoder).len(), 3);
     // A violation fails the decoder after the messages before it.
     let mut wire = plain(FIN | TEXT, b"fine");
