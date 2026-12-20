@@ -853,13 +853,13 @@ pub(crate) fn hostile(input: &[u8]) {
         };
         // A read only adds after the input's data, whatever the body does
         // with its buffer, and a leaked read adds nothing.
-        let before = decoder.storage().data().to_vec();
+        let before = decoder.storage().0.data().to_vec();
         if body.waits {
             leak(&mut decoder, &mut body);
-            assert_eq!(decoder.storage().data(), before);
+            assert_eq!(decoder.storage().0.data(), before);
         } else {
             session::try_read(&mut decoder, &mut body).expect("read");
-            assert!(decoder.storage().data().starts_with(&before));
+            assert!(decoder.storage().0.data().starts_with(&before));
         }
         if choice & 0x40 != 0 {
             // Every whole message at once.

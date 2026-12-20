@@ -207,10 +207,10 @@ pub struct Decoder {
     // Masked text frames left to unmask and check in two passes, after the
     // fused pass last found text that is not all ASCII.
     plain: u8,
-    // Whether the last body the session layer read into the input gave its
-    // data rather than reading it into the input's storage, so that the next
-    // read copies only what it adds.
-    pub(crate) gives: bool,
+    // The session layer's state between reads, which the decoder only
+    // keeps: the body buffer its reads fill, reused rather than built for
+    // each read.
+    pub(crate) reads: crate::session::Reads,
 }
 
 impl Decoder {
@@ -240,7 +240,7 @@ impl Decoder {
             assembling: true,
             starved: true,
             plain: 0,
-            gives: false,
+            reads: crate::session::Reads::new(),
         }
     }
 
@@ -310,7 +310,7 @@ impl Decoder {
     /// at most 256 KiB at a time. Nothing done with it changes what the
     /// decoder has read, so what was found stays to be read.
     pub fn input(&mut self) -> Input<'_> {
-        Input::new(self.buffer())
+        Input::new(self.buffer().0)
     }
 
     // Whether the input keeps little beyond the message bytes it holds: the
@@ -328,15 +328,15 @@ impl Decoder {
     }
 
     // The input itself, as it is, for the session layer to take back the
-    // storage it lent.
-    pub(crate) fn storage(&mut self) -> &mut StreamBuffer {
-        &mut self.input
+    // storage it lent, and the session's state.
+    pub(crate) fn storage(&mut self) -> (&mut StreamBuffer, &mut crate::session::Reads) {
+        (&mut self.input, &mut self.reads)
     }
 
     // The input itself, for the session layer to lend a read its spare room
     // and append what the read added, with room reserved for a large frame
-    // in progress.
-    pub(crate) fn buffer(&mut self) -> &mut StreamBuffer {
+    // in progress, and the session's state.
+    pub(crate) fn buffer(&mut self) -> (&mut StreamBuffer, &mut crate::session::Reads) {
         self.starved = false;
         let room = if self.assembling && self.state == State::Payload {
             let arrived = self.input.len().saturating_sub(self.held + self.gap);
@@ -348,7 +348,7 @@ impl Decoder {
             0
         };
         self.input.reserve(room);
-        &mut self.input
+        (&mut self.input, &mut self.reads)
     }
 
     /// Whether the decoder has decoded all it can from its input, so that

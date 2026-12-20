@@ -377,10 +377,31 @@ fn a_hostile_body_cannot_change_checked_text() {
     }
 }
 
-#[test]
-#[cfg_attr(miri, ignore = "leaks the lent room, as a leaked read does")]
-fn a_leaked_read_commits_nothing() {
+// Poll `read` once, which must wait, then leak it, as `mem::forget` would
+// leave it, its memory freed without dropping it, so that nothing reports
+// the leak.
+fn leak<F: Future>(read: F) {
     use std::{alloc::Layout, pin::Pin};
+    let mut read = std::mem::ManuallyDrop::new(Box::pin(read));
+    let waker = std::task::Waker::noop();
+    assert!(
+        read.as_mut()
+            .poll(&mut std::task::Context::from_waker(waker))
+            .is_pending()
+    );
+    let layout = Layout::for_value(&**read);
+    // SAFETY: the box is never used again; its memory is freed with its own
+    // layout, and its contents are not dropped, as a leak leaves them.
+    let memory = Box::into_raw(unsafe {
+        Pin::into_inner_unchecked(std::mem::ManuallyDrop::take(&mut read))
+    })
+    .cast::<u8>();
+    // SAFETY: allocated by the box with this layout, and not freed since.
+    unsafe { std::alloc::dealloc(memory, layout) };
+}
+
+#[test]
+fn a_leaked_read_commits_nothing() {
     // The first fragment's text is found and checked, a character split
     // after it; a read is leaked while the second fragment arrives.
     let wire = [&[0x01, 3][..], b"ab\xc3", &[0x80, 3], b"\xa9cd"].concat();
@@ -398,24 +419,7 @@ fn a_leaked_read_commits_nothing() {
     let mut body = Stream::new(wire[7..].to_vec(), usize::MAX);
     body.waits = true;
     let never = Cancellation::never();
-    let read = Box::pin(session::read(&mut decoder, &mut body, &never));
-    // Leaked, as `mem::forget` would leave it, its memory freed below without
-    // dropping it, so that nothing reports the leak.
-    let mut read = std::mem::ManuallyDrop::new(read);
-    let waker = std::task::Waker::noop();
-    assert!(
-        read.as_mut()
-            .poll(&mut std::task::Context::from_waker(waker))
-            .is_pending()
-    );
-    let layout = Layout::for_value(&**read);
-    // SAFETY: the box is never used again; its memory is freed with its own
-    // layout, and its contents, whose loan is leaked with them, are not
-    // dropped, as a leak leaves them.
-    let memory = Box::into_raw(unsafe {
-        Pin::into_inner_unchecked(std::mem::ManuallyDrop::take(&mut read))
-    })
-    .cast::<u8>();
+    leak(session::read(&mut decoder, &mut body, &never));
     // Nothing was committed: the decoder holds what it held, and reads on
     // once the rest arrives otherwise.
     assert_eq!(decoder.input().data(), held);
@@ -429,8 +433,51 @@ fn a_leaked_read_commits_nothing() {
         base_http_websocket::wire::Payload::Text("\u{e9}cd")
     );
     assert!(data.message_end);
-    // SAFETY: allocated by the box with this layout, and not freed since.
-    unsafe { std::alloc::dealloc(memory, layout) };
+}
+
+// A body that adds bytes, given or read, and then waits for ever.
+struct Stalls {
+    gives: bool,
+}
+
+impl ReadableBody for Stalls {
+    type Error = io::Error;
+
+    fn close(&mut self, _: Option<io::Error>) {}
+
+    async fn read(
+        &mut self,
+        buffer: &mut BodyBuffer,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, io::Error> {
+        if self.gives {
+            buffer.give(SharedBytes::from(vec![0xff; 4096]));
+        } else {
+            buffer.extend(&[0xff; 16]);
+        }
+        std::future::pending().await
+    }
+
+    fn try_read(&mut self, _: &mut BodyBuffer, _: usize) -> Result<Option<Read>, io::Error> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn what_a_leaked_read_added_is_dropped_by_the_next() {
+    let never = Cancellation::never();
+    for gives in [false, true] {
+        let mut decoder = Decoder::new(Role::Client);
+        decoder.input().extend(&[0x81, 2, b'h']);
+        leak(session::read(&mut decoder, &mut Stalls { gives }, &never));
+        assert_eq!(decoder.input().data(), [0x81, 2, b'h']);
+        // The next read adds only what it reads.
+        let mut body = Stream::new(b"i".to_vec(), usize::MAX);
+        session::try_read(&mut decoder, &mut body).unwrap();
+        assert_eq!(decoder.next_message().unwrap(), Some(Message::Text("hi")));
+        assert_eq!(decoder.next_message().unwrap(), None);
+    }
 }
 
 #[test]
