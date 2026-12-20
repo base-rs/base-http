@@ -630,7 +630,11 @@ impl Decoder {
             }
             at += start + length;
         }
-        self.input.advance(at);
+        // Only past what was read: advancing an empty input by nothing
+        // would count as an emptying, which shrinks storage still needed.
+        if at != 0 {
+            self.input.advance(at);
+        }
         if let Some(error) = failed {
             return Err(fail(&mut self.failed, error));
         }

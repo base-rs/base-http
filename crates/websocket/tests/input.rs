@@ -659,3 +659,24 @@ fn decode_messages_reads_every_message_the_input_holds() {
         assert_eq!(decoder.decode_message(), Err(error));
     }
 }
+
+#[test]
+fn decode_messages_on_an_empty_input_keeps_its_storage() {
+    use std::ops::ControlFlow;
+    // Storage grown for a large message stays while large messages keep
+    // coming, however often the input is found empty in between.
+    let wire = plain(FIN | BINARY, &payload(LARGE));
+    let mut decoder = Decoder::new(Role::Client);
+    let mut capacity = 0;
+    for round in 0..3 {
+        decoder.input().extend(&wire);
+        for _ in 0..40 {
+            let flow = decoder.decode_messages(|_| ControlFlow::<()>::Continue(()));
+            assert_eq!(flow, Ok(ControlFlow::Continue(())));
+        }
+        if round > 0 {
+            assert_eq!(decoder.input().capacity(), capacity);
+        }
+        capacity = decoder.input().capacity();
+    }
+}

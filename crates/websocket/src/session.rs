@@ -98,7 +98,7 @@ impl<'a> Lent<'a> {
         // With room reserved for a large frame in progress.
         let input = decoder.buffer();
         if lent {
-            *buffer.own_mut() = StreamBuffer::from(input.lend_pinned_up_to(usize::MAX));
+            *buffer.own_mut() = StreamBuffer::from(input.lend());
         }
         Self {
             decoder,
