@@ -24,7 +24,7 @@ Decoding frees each chunk as the next is given, inside the timed region. On glib
 
 ## Session
 
-`session` measures a WebSocket session's reading, as the decoder's [fourth step](../../design/body-frames.md#the-websocket-decoder) changes it: a server answers an upgrade request on an HTTP/1 connection with 101 and reads the client's masked frames, 32 MiB of them per round, from the connection's raw input body into the decoder, as [`src/via.rs`](src/via.rs) does. On this branch the body reads into the decoder's own input with `session::read`, which lends the input's storage to the body buffer for each read, and a message kept is taken with `take_payload`; [`main.patch`](main.patch) adds the same benchmark to `main`, whose `via.rs` copies each read's data into a vector pushed to the decoder and copies a kept message into a vector.
+`session` measures a WebSocket session's reading, as the decoder's [fourth step](../../design/body-frames.md#the-websocket-decoder) changes it: a server answers an upgrade request on an HTTP/1 connection with 101 and reads the client's masked frames, 32 MiB of them per round, from the connection's raw input body into the decoder, as [`src/via.rs`](src/via.rs) does. On this branch the body reads into the decoder's own input with `session::read`, which lends the input's storage to the body buffer for each read, and a message kept is kept with `Message::into_owned`, after `decode_message` or, with `SESSION_BATCH=1`, inside `decode_messages`' closure; [`main.patch`](main.patch) adds the same benchmark to `main`, whose `via.rs` copies each read's data into a vector pushed to the decoder and copies a kept message into a vector.
 
 - **binary**: binary messages of one frame, read borrowed; **binary-kept**: each kept beyond the next read, as an application queueing messages for another task keeps them, replacing the oldest of the last four kept, which is dropped then.
 - **text** and **text-unchecked**: JSON-like ASCII text, checked by the decoder and not; **text-mixed** and **text-mixed-unchecked**: text of which about half the characters take two or three bytes. `main` always checks text, so it has no unchecked cases.
@@ -46,6 +46,23 @@ Copies of each received byte, beyond the transport's into the connection:
 | A message spanning reads, assembled | +1: into the assembly buffer | 0: it arrives contiguous, the input growing for it |
 | A fragmented message | +1: into the assembly buffer | +1 for each fragment after the first, moved back over the headers before it, and 0 for one within 64 bytes of the front |
 | A message kept | +1: into a vector | 0 when at least 512 bytes and half the input's storage, shared; +1 otherwise, into a block of its own |
+
+## Fan-out
+
+`fanout` measures sending one message to many connections, as a server broadcasting what one client sent does: one binary message of 16 bytes to 1 MiB to 1, 16 and 256 connections, each with its encoder and body buffer, whose frame is gathered for one vectored write and the buffer cleared, as a body writer sends it. **shared** sends the message as a server received it, decoded from a masked frame and kept with `into_owned`, with `session::write_message`, which gives each connection the payload without a copy, and, for a payload shared where it arrived, the header a server sends it with too, which the decoder wrote before it, as one piece; **copy** encodes a header and copies the payload into each connection's buffer, as an application does with `main`'s encoder, which writes headers only, and [`main.patch`](main.patch) builds this case alone for `main`, from [`src/fanout_via.rs`](src/fanout_via.rs) of its own. With `FANOUT_WRITE=1`, each frame is written to `/dev/null` with `writev`. Each case runs in a process of its own and prints nanoseconds and allocations per message sent to one connection.
+
+```sh
+taskset -c 3 target/release/fanout 1
+FANOUT_CASE=shared/65536/256 taskset -c 3 target/release/fanout 1
+```
+
+## Results: one message kept with into_owned, hana, 2026-12-21
+
+After the user's decision that day, one `Message`, kept with `into_owned` (`r13` after `decode_message`, `r13b` inside `decode_messages`), against the previous round, keeping with `take_payload` (`r12`), the floor and `main`, and the fan-out benchmark; the tables are in [`results/owned-20261221`](results/owned-20261221).
+
+- **Fan-out**: 64 KiB and 1 MiB to 1, 16 or 256 connections, 46–51 ns a connection, no allocation, against 1.5–3.2 µs and 420 µs to encode and copy, 97–100% less. Small messages cost 12–30% more than copying them directly.
+- **Large messages**, kept or not, from 16 KiB: as before, within 2.5%.
+- **Small messages** cost more read after `decode_message`, up to 46% for 16 and 125 bytes, mixed text 1–9%, and kept, 25–37%; through `decode_messages` reading costs less than before and keeping 10–15% more, 16 bytes 36.2 ns against 31.3 and `main`'s 34.2. Fragmented messages up to 1 KiB cost 6–25% more.
 
 ## Results: one body buffer for every read, hana, 2026-12-20
 
