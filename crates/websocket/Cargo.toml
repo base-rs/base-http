@@ -9,8 +9,9 @@ description = "WebSocket over Base HTTP bodies, with a sans-IO frame codec"
 readme = "readme.md"
 keywords = ["websocket", "http", "codec", "rfc6455"]
 categories = ["web-programming::websocket", "network-programming"]
-# Unpublished until permessage-deflate lands, as the WebSocket design's roadmap
-# placement requires; the version then joins the workspace's.
+# Unpublished until it is usable, with the opening handshake and sessions, as
+# the WebSocket design's roadmap placement records; the version then joins the
+# workspace's.
 publish = false
 
 [dependencies]
