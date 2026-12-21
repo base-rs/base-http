@@ -431,10 +431,11 @@ pub struct CloseFrame<'a> {
 }
 
 /// A message kept beyond the decode loop that found it, with
-/// [`Message::into_owned`]: `Send`, and cloned by sharing its payload again,
-/// so that one message sent to many connections is neither copied nor
-/// encoded again. It is read as the borrowed message it holds, with
-/// [`as_message`](Self::as_message).
+/// [`Message::into_owned`], or made from an application's own buffer,
+/// without a copy, with [`binary`](Self::binary) and [`text`](Self::text):
+/// `Send`, and cloned by sharing its payload again, so that one message sent
+/// to many connections is neither copied nor encoded again. It is read as
+/// the borrowed message it holds, with [`as_message`](Self::as_message).
 #[derive(Clone)]
 pub struct OwnedMessage {
     kind: Kind,
@@ -463,6 +464,63 @@ enum Kind {
 }
 
 impl OwnedMessage {
+    /// A binary message of `payload`, the application's own buffer, a
+    /// `Vec<u8>`, `Box<[u8]>`, `String` or base-buffer's [`SharedBytes`],
+    /// adopted without a copy when it is large, at least 512 bytes, and
+    /// copied, as [`Message::into_owned`] copies a small payload, otherwise.
+    /// Sent unmasked with
+    /// [`session::write_message`](crate::session::write_message), one of
+    /// more than 1 KiB is given after a block of the header a server sends it
+    /// with and its first bytes, built the first time it is sent so, so that
+    /// sending it to many connections costs each counts and no allocation.
+    /// Control frames, whose payloads are at most 125 bytes and always
+    /// copied, are made with [`Message::into_owned`].
+    ///
+    /// ```
+    /// use base_http_websocket::wire::{Message, OwnedMessage};
+    ///
+    /// let message = OwnedMessage::binary(vec![7; 4096]);
+    /// assert_eq!(message, Message::Binary((&[7; 4096]).into()));
+    /// ```
+    pub fn binary(payload: impl Into<SharedBytes>) -> Self {
+        Self::adopt(Kind::Binary, MessageKind::Binary, payload.into())
+    }
+
+    /// A text message of `text`, the application's own string, adopted
+    /// without a copy when it is large, and checked, since a `String` is
+    /// UTF-8: as [`binary`](Self::binary) makes a binary one.
+    ///
+    /// ```
+    /// use base_http_websocket::wire::{Message, OwnedMessage};
+    ///
+    /// let message = OwnedMessage::text("é".repeat(2048));
+    /// assert_eq!(message.as_message(), Message::Text("é".repeat(2048).as_str().into()));
+    /// ```
+    pub fn text(text: String) -> Self {
+        Self::adopt(Kind::Text, MessageKind::Text, text.into())
+    }
+
+    // Keep `payload` as a data message of `kind`: adopted when large, with
+    // a cell for the block it is sent after when more than `GIVEN_COPIED`,
+    // and copied when small, so that a small piece of a larger buffer does
+    // not keep the rest alive.
+    fn adopt(kind: Kind, data: MessageKind, payload: SharedBytes) -> Self {
+        let length = payload.len();
+        let payload = if length < SHARED {
+            SharedBytes::copy_from_slice(&payload)
+        } else {
+            payload
+        };
+        Self {
+            kind,
+            data: Some(data),
+            payload,
+            framed: 0,
+            apart: (length > GIVEN_COPIED).then(|| Arc::new(OnceLock::new())),
+            code: None,
+        }
+    }
+
     /// The message, borrowed, read as any message is.
     #[inline]
     pub fn as_message(&self) -> Message<'_> {

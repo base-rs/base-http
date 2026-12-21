@@ -526,3 +526,73 @@ fn a_message_an_application_builds_is_given_to_each_connection_as_one_piece() {
         }
     }
 }
+
+#[test]
+fn a_message_made_from_an_applications_buffer_is_adopted_and_given_without_a_copy() {
+    // Adopted from 512 bytes, without a copy, and copied below; over 1 KiB,
+    // given to every connection as the same pieces, the block of its header
+    // and first bytes, whole up to 2049 bytes, and the rest; received as it
+    // was sent, by a server and masked by a client.
+    for length in [16, 511, 512, 1024, 1025, 2049, 2050, 65535, 65536, 1 << 20] {
+        let bytes = payload(length);
+        let text = "é".repeat(length / 2) + if length % 2 == 1 { "a" } else { "" };
+        let (bytes_at, text_at) = (bytes.as_ptr(), text.as_ptr());
+        let adopted = [
+            (OwnedMessage::binary(bytes.clone()), None),
+            (OwnedMessage::binary(bytes), Some(bytes_at)),
+            (OwnedMessage::text(text.clone()), None),
+            (OwnedMessage::text(text), Some(text_at)),
+        ];
+        for (message, at) in adopted {
+            let expected: Vec<u8> = message.payload().unwrap().to_vec();
+            match message.kind() {
+                Some(MessageKind::Text) => {
+                    assert!(matches!(message.as_message(), Message::Text(_)))
+                }
+                _ => assert!(matches!(message.as_message(), Message::Binary(_))),
+            }
+            if let Some(at) = at {
+                assert_eq!(
+                    message.payload().unwrap().as_ptr() == at,
+                    length >= 512,
+                    "{length}"
+                );
+            }
+            let mut buffers = [BodyBuffer::new(), BodyBuffer::new()];
+            for buffer in &mut buffers {
+                session::write_message(&mut Encoder::new(Role::Server), &message, None, buffer);
+            }
+            let [first, second] = &buffers;
+            let pieces = |buffer: &BodyBuffer| -> Vec<(*const u8, usize)> {
+                buffer
+                    .segments()
+                    .map(|segment| (segment.as_ptr(), segment.len()))
+                    .collect()
+            };
+            if length > 1024 {
+                assert_eq!(pieces(first), pieces(second), "{length}");
+                assert_eq!(pieces(first).len(), if length <= 2049 { 1 } else { 2 });
+            }
+            let sent: Vec<u8> = first.segments().flatten().copied().collect();
+            assert_eq!(received(&sent), message);
+            assert_eq!(received(&sent).payload().unwrap(), &expected[..]);
+            let mut masked = BodyBuffer::new();
+            session::write_message(
+                &mut Encoder::new(Role::Client),
+                &message,
+                Some(KEY),
+                &mut masked,
+            );
+            let wire: Vec<u8> = masked.segments().flatten().copied().collect();
+            let mut server = Decoder::new(Role::Server).with_message_size_limit(usize::MAX);
+            server.input().extend(&wire);
+            assert_eq!(message, server.next_message().unwrap().unwrap());
+            let clone = message.clone();
+            assert_eq!(
+                clone.payload().unwrap().as_ptr(),
+                message.payload().unwrap().as_ptr()
+            );
+            assert_eq!(message.into_payload(), expected[..]);
+        }
+    }
+}

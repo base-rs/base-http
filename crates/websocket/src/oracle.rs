@@ -91,6 +91,23 @@ impl Kept {
             let built = built.into_owned();
             assert_eq!(built, message);
             sent(&built, message);
+            // And adopted, as an application adopts its own buffer.
+            let adopted = match message {
+                Message::Text(_) => Some(OwnedMessage::text(
+                    String::from_utf8(bytes.clone()).expect("checked text"),
+                )),
+                Message::Binary(_) => Some(OwnedMessage::binary(bytes.clone())),
+                _ => None,
+            };
+            if let Some(adopted) = adopted {
+                assert_eq!(adopted, message);
+                sent(&adopted, message);
+                let kind = adopted.kind().expect("a data message");
+                assert_eq!(
+                    adopted.apart(kind).is_some(),
+                    bytes.len() > crate::session::GIVEN_COPIED
+                );
+            }
             let framed = built.shared().1 != 0;
             assert_eq!(
                 framed,
