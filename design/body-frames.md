@@ -694,6 +694,15 @@ Profiled at 16 bytes with callgrind and by experiment, against `r12`'s `take_pay
 
 These are stores and moves to the stack and the cache, and cost no time: `r15` keeps as fast as `r12`. None comes from the interface's safety: the checks are what `share` asks of any slice, and they cost one or two instructions.
 
+### The last three cases against `r12`
+
+Profiled on 2026-12-21, at the user's request, against `r12`: fragmented text of 125 bytes and 1 KiB, 2.5% and 1.7% slower, and borrowed text of 1 KiB, 1.1% slower. Two implementation costs, fixed:
+
+- **The floor asked for every large message.** `fence_floor` told heap storage from pool slots and loans by matching on the storage, whose niche-encoded kind took about 10 instructions for every message of 512 bytes or more, 20 a 1 KiB message in all. base-buffer 0.2's `fence_floor` is now a bound, `max(512, end / 2)`, the same whatever the storage, and `fence` declines storage it does not fence.
+- **The decision to gather in place made before every gather.** It was made up front, from the input's first bytes, on every call; the loop now makes it from the first fragment's header as it reads it, before moving anything, and hands a fragment of at least 512 bytes to a cold instance of itself.
+
+Two costs remain, each of a decided feature: the decision to gather in place, about 10 instructions a fragmented message, which lets a reassembled message be sent to many connections with the header before it; and `Bytes` holding the input beside the slice, 24 bytes against 16, about 8 instructions a text message read through `message()`, which lets `into_owned` share a message wherever it is kept. Measured on hana, aligned, five alternating runs, in [`results/last-cases-20261221`](../benchmarks/websocket/results/last-cases-20261221), this build (`r17`, `r17b`) against `r12`: borrowed text of 1 KiB 97.6 ns against 98.7, fragmented text of 125 bytes 75.3 against 74.9, both overlapping; fragmented text of 1 KiB 160.5 against 153.3, 4.7% slower, apart, 1,548 instructions against 1,515, which `r15` took 1,566 for; fragmented binary of 64 KiB, 3.5% slower apart aligned and overlapping by default, with the same instructions, is layout. Every other case is as `r15` or faster.
+
 ### Not taken: small payloads held in the message
 
 An `OwnedMessage` holding a payload of at most 125 bytes in itself, without an allocation, 136 bytes in all, costs fewer instructions to keep, 337 against 343 for 16 bytes and 432 against 443 for 125, and allocates nothing, but no less time: measured beside the final build (`r16`, in [`results/keep-profile-20261221/r16`](../benchmarks/websocket/results/keep-profile-20261221/r16)), 16 bytes cost 33.7 ns against 33.0, 2.1% more, apart, text 2.7% more, and 1 KiB 3.2% more, overlapping, since every message kept, of any size, is moved as 136 bytes. Holding 56 bytes, in 72, costs 10% more to keep 125 bytes. Kept on the branch `websocket-decoder-inline-held`.
