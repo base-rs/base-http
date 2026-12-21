@@ -95,6 +95,17 @@ enum State {
     Closed,
 }
 
+// Not a failure: what a decoder's `failed` holds while text checking, turned
+// on during a message, waits for the next, so that the fast paths, which
+// only test whether it holds anything, hand each decode to the general path,
+// which turns checking on once nothing found or held is left of a message.
+// No failure has code 0, which is never sent.
+const CHECKING: ProtocolError = ProtocolError::new(CloseCode::new(0), "text checking to start");
+
+fn checking(failed: ProtocolError) -> bool {
+    failed.code().get() == 0
+}
+
 // What a decode found, which the next call to decode, or handing out the
 // input, releases.
 #[derive(Clone, Copy)]
@@ -129,11 +140,12 @@ enum Ready {
 
 /// Decodes the frames one end of a connection receives.
 ///
-/// Its input is a base-buffer [`StreamBuffer`] of its own, the one way it is
-/// fed: a session reads what it receives into [`input`](Self::input), copies
-/// borrowed bytes into it with [`extend`](StreamBuffer::extend), or gives it
-/// an owned vector with [`adopt`](StreamBuffer::adopt), which becomes the
-/// input itself when nothing is unread. Then it decodes what the input
+/// Its input is a base-buffer `StreamBuffer` of its own, the one way it is
+/// fed, handed out append-only as an [`Input`]: a session reads what it
+/// receives into [`input`](Self::input), copies borrowed bytes into it with
+/// [`extend`](Input::extend), or gives it an owned vector with
+/// [`adopt`](Input::adopt), which becomes the input itself when nothing is
+/// unread. Then it decodes what the input
 /// holds, until a call returns `false`, with
 /// [`decode_event`](Self::decode_event), piece by piece, or
 /// [`decode_message`](Self::decode_message), message by message, and reads
@@ -165,6 +177,7 @@ pub struct Decoder {
     validate: bool,
     input: StreamBuffer,
     state: State,
+    // The failure every later call reports again, or `CHECKING`.
     failed: Option<ProtocolError>,
     // The frame being read: its kind, whether it ends its message, its
     // length, its payload not yet arrived and its mask.
@@ -259,9 +272,48 @@ impl Decoder {
     /// application that checks it anyway, as a JSON parser does: it must then
     /// fail the connection with 1007 on text that is not UTF-8, to keep to
     /// RFC 6455's section 8.1. Close reasons are always checked.
+    ///
+    /// Turned off, checking stops at once. Turned on after the decoder has
+    /// decoded anything, it starts at the next message: a message, or piece
+    /// of one, found or in progress then, whose text arrived unchecked, is
+    /// still offered unchecked.
     pub fn with_text_validation(mut self, validate: bool) -> Self {
-        self.validate = validate;
+        if !validate {
+            self.validate = false;
+            if self.failed.is_some_and(checking) {
+                self.failed = None;
+            }
+        } else if !self.validate && self.failed.is_none() {
+            self.failed = Some(CHECKING);
+            self.turn_on();
+        }
         self
+    }
+
+    // Whether `failed` is no failure, but checking waiting to start, and if
+    // so, start it when it can.
+    #[cold]
+    #[inline(never)]
+    fn turned_on(&mut self, failed: ProtocolError) -> bool {
+        if !checking(failed) {
+            return false;
+        }
+        self.turn_on();
+        true
+    }
+
+    // Start checking text, turned on during a message, once nothing found
+    // or held is left of one and a header is next.
+    #[cold]
+    fn turn_on(&mut self) {
+        if matches!(self.ready, Ready::Nothing)
+            && (self.held | self.gap) == 0
+            && self.state == State::Header
+            && self.message.is_none()
+        {
+            self.failed = None;
+            self.validate = true;
+        }
     }
 
     /// The end whose received frames this decodes.
@@ -279,9 +331,10 @@ impl Decoder {
         self.input.read_size()
     }
 
-    /// Whether the decoder checks text as UTF-8.
+    /// Whether the decoder checks text as UTF-8, or will from the next
+    /// message, as [`with_text_validation`](Self::with_text_validation) set.
     pub fn validates_text(&self) -> bool {
-        self.validate
+        self.validate || self.failed.is_some_and(checking)
     }
 
     /// The input, the one way the decoder is fed, handed out append-only:
@@ -310,7 +363,9 @@ impl Decoder {
             + self.held.max(self.input.read_size())
             + super::frame::HEADER_SIZE_LIMIT
             + CONTROL_PAYLOAD_SIZE_LIMIT;
-        self.failed.is_some() || self.state == State::Closed || self.input.len() <= bound
+        self.failed.is_some_and(|error| !checking(error))
+            || self.state == State::Closed
+            || self.input.len() <= bound
     }
 
     // The input itself, as it is, for the session layer to take back the
@@ -341,7 +396,7 @@ impl Decoder {
     /// another read is needed. After the close frame or a failure, input left
     /// unread stays so, and this stays `false`.
     pub fn needs_input(&self) -> bool {
-        self.starved && self.failed.is_none() && self.state != State::Closed
+        self.starved && self.failed.is_none_or(checking) && self.state != State::Closed
     }
 
     /// Whether the decoder has read the peer's close frame.
@@ -633,7 +688,9 @@ impl Decoder {
             return found;
         }
         self.release();
-        if let Some(error) = self.failed {
+        if let Some(error) = self.failed
+            && !self.turned_on(error)
+        {
             return Err(error);
         }
         self.assembling = assembling;
@@ -1376,7 +1433,7 @@ impl fmt::Debug for Decoder {
             .field("message_size_limit", &self.message_size_limit)
             .field("validates_text", &self.validate)
             .field("closed", &self.is_closed())
-            .field("failed", &self.failed)
+            .field("failed", &self.failed.filter(|error| !checking(*error)))
             .finish_non_exhaustive()
     }
 }

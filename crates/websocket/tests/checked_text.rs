@@ -230,3 +230,104 @@ fn what_was_found_stays_to_be_read_as_input_is_added() {
         }
     }
 }
+
+// The bytes of unchecked text.
+fn unchecked(message: Option<Message<'_>>) -> Option<Vec<u8>> {
+    match message? {
+        Message::UncheckedText(bytes) => Some(bytes.to_vec()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn checking_turned_on_during_a_message_starts_at_the_next() {
+    // A message found unchecked stays unchecked, by `decode_message` and by
+    // `decode_messages`, and the next is checked.
+    let wire = [
+        frame(0x81, b"\xff\xfe"),
+        frame(0x81, b"ok"),
+        frame(0x81, b"\xff"),
+    ]
+    .concat();
+    let mut decoder = Decoder::new(Role::Client).with_text_validation(false);
+    decoder.input().extend(&wire);
+    assert!(decoder.decode_message().unwrap());
+    let mut decoder = decoder.with_text_validation(true);
+    assert!(decoder.validates_text());
+    assert_eq!(unchecked(decoder.message()), Some(b"\xff\xfe".to_vec()));
+    let mut seen = Vec::new();
+    let error = decoder
+        .decode_messages(|message| {
+            seen.push(format!("{message:?}"));
+            std::ops::ControlFlow::<()>::Continue(())
+        })
+        .unwrap_err();
+    assert_eq!(seen, ["Text(\"ok\")"]);
+    assert_eq!(error.code(), CloseCode::INVALID_DATA);
+
+    // A fragment held unchecked: the message it begins stays unchecked.
+    let wire = [
+        frame(0x01, b"\xff"),
+        frame(0x80, b"a"),
+        frame(0x81, b"\xfe"),
+    ]
+    .concat();
+    let mut decoder = Decoder::new(Role::Client).with_text_validation(false);
+    decoder.input().extend(&wire[..3]);
+    assert_eq!(decoder.next_message().unwrap(), None);
+    let mut decoder = decoder.with_text_validation(true);
+    decoder.input().extend(&wire[3..]);
+    assert_eq!(
+        unchecked(decoder.next_message().unwrap()),
+        Some(b"\xffa".to_vec())
+    );
+    assert_eq!(
+        decoder.next_message().unwrap_err().code(),
+        CloseCode::INVALID_DATA
+    );
+
+    // A piece found unchecked, and the rest of its message.
+    let wire = [
+        frame(0x01, b"\xff"),
+        frame(0x80, b"\xfe"),
+        frame(0x81, b"ok"),
+    ]
+    .concat();
+    let mut decoder = Decoder::new(Role::Client).with_text_validation(false);
+    decoder.input().extend(&wire);
+    assert!(decoder.decode_event().unwrap());
+    let mut decoder = decoder.with_text_validation(true);
+    let mut payloads = Vec::new();
+    loop {
+        match decoder.event() {
+            Some(Event::Data(data)) => payloads.push(format!("{:?}", data.payload)),
+            other => panic!("{other:?}"),
+        }
+        if payloads.len() == 3 {
+            break;
+        }
+        assert!(decoder.decode_event().unwrap());
+    }
+    assert_eq!(
+        payloads,
+        [
+            format!("{:?}", Payload::UncheckedText(b"\xff")),
+            format!("{:?}", Payload::UncheckedText(b"\xfe")),
+            format!("{:?}", Payload::Text("ok")),
+        ]
+    );
+
+    // Turned off, checking stops at once, and on again on a fresh decoder,
+    // starts at once.
+    let decoder = Decoder::new(Role::Client)
+        .with_text_validation(false)
+        .with_text_validation(true);
+    assert!(decoder.validates_text());
+    let mut decoder = decoder.with_text_validation(false);
+    decoder.input().extend(&frame(0x81, b"\xff"));
+    assert!(!decoder.validates_text());
+    assert_eq!(
+        unchecked(decoder.next_message().unwrap()),
+        Some(b"\xff".to_vec())
+    );
+}
