@@ -11,8 +11,8 @@
 //!   and each connection is given its payload without a copy, after a
 //!   header of its own, with `session::write_message`.
 //! - **assembled**: as **shared**, for a message the server received in
-//!   four fragments with nothing before them in its input, so that its
-//!   payload is given after a header written for each connection.
+//!   four fragments with nothing before them in its input, so that it is
+//!   given after a block of its header and first bytes, kept apart once.
 //! - **direct**: each connection encodes a header and copies the owned
 //!   message's payload, read from it, into its buffer, as an application
 //!   would without `write_message`, which it costs no less than.
