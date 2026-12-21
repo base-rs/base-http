@@ -16,6 +16,8 @@
 //!   in it, up to 2049 bytes.
 //! - **built**: as **shared**, for a message the server made itself, from
 //!   its own bytes, kept with `Message::into_owned`, as a broadcast is.
+//! - **adopted**: as **built**, for one made from a vector the server owns
+//!   with `OwnedMessage::binary`, which adopts it without a copy.
 //! - **direct**: each connection encodes a header and copies the owned
 //!   message's payload, read from it, into its buffer, as an application
 //!   would without `write_message`, which it costs no less than.
@@ -68,7 +70,7 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-const MODES: [&str; 5] = ["shared", "assembled", "built", "direct", "copy"];
+const MODES: [&str; 6] = ["shared", "assembled", "built", "adopted", "direct", "copy"];
 // 2049 and 2050 bytes, either side of where an assembled message stops
 // being sent whole in its block.
 const SIZES: [usize; 7] = [16, 125, 1024, 2049, 2050, 65536, 1048576];

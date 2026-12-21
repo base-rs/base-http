@@ -19,7 +19,10 @@ use base_http_websocket::{
 
 /// Whether this build measures `mode`.
 pub fn supports(mode: &str) -> bool {
-    matches!(mode, "shared" | "assembled" | "built" | "direct" | "copy")
+    matches!(
+        mode,
+        "shared" | "assembled" | "built" | "adopted" | "direct" | "copy"
+    )
 }
 
 /// A server's connections, each with its encoder and its buffer.
@@ -49,6 +52,7 @@ impl Connections {
         if mode != "copy" && self.message.is_none() {
             self.message = Some(match mode {
                 "built" => Message::Binary(payload.into()).into_owned(),
+                "adopted" => OwnedMessage::binary(payload.to_vec()),
                 _ => received(payload, mode == "assembled"),
             });
         }
