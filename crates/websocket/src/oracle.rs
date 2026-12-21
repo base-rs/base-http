@@ -60,8 +60,9 @@ struct Kept(Vec<(OwnedMessage, Option<Vec<u8>>)>);
 
 thread_local! {
     // Messages kept by sharing their payload where it arrived: with no
-    // header before it, with the header written before it, with the header
-    // kept apart, and, never, both.
+    // header before it, short enough to be copied when sent; with the header
+    // written before it; sent after the header and first bytes kept apart;
+    // and, never, both.
     static SHARED: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
 }
 
@@ -82,10 +83,11 @@ impl Kept {
                 .map(<[u8]>::as_ptr)
         };
         if at(owned.payload()).is_some() && at(owned.payload()) == at(message.payload()) {
-            let (_, framed, apart) = owned.shared();
+            let (_, framed) = owned.shared();
+            let apart = owned.kind().and_then(|kind| owned.apart(kind)).is_some();
             SHARED.with(|shared| {
                 let mut counts = shared.get();
-                counts[usize::from(framed != 0) + 2 * usize::from(apart.is_some())] += 1;
+                counts[usize::from(framed != 0) + 2 * usize::from(apart)] += 1;
                 shared.set(counts);
             });
         }
@@ -969,9 +971,14 @@ pub(crate) fn hostile(input: &[u8]) {
             session::try_read(&mut decoder, &mut body).expect("read");
             assert!(decoder.storage().0.data().starts_with(&before));
         }
+        // Checking starts only once nothing of a message is found or held,
+        // so that once it has, before a decode, nothing it offers is text
+        // left unchecked.
+        let checking = decoder.checks_text_now();
         if choice & 0x40 != 0 {
             // Every whole message at once.
             let result = decoder.decode_messages(|message| {
+                assert!(!checking || !matches!(message, Message::UncheckedText(_)));
                 if let Message::Text(text) = &message {
                     utf8(text);
                 }
@@ -990,6 +997,7 @@ pub(crate) fn hostile(input: &[u8]) {
         loop {
             let by_event = choice.rotate_right(turn) & 2 != 0;
             turn += 1;
+            let checking = decoder.checks_text_now();
             let found = if by_event {
                 decoder.decode_event()
             } else {
@@ -1000,12 +1008,14 @@ pub(crate) fn hostile(input: &[u8]) {
                 Ok(false) => break,
                 Err(_) => return,
             }
-            if let Some(Event::Data(data)) = decoder.event()
-                && let Payload::Text(text) = data.payload
-            {
-                utf8(text);
+            if let Some(Event::Data(data)) = decoder.event() {
+                assert!(!checking || !matches!(data.payload, Payload::UncheckedText(_)));
+                if let Payload::Text(text) = data.payload {
+                    utf8(text);
+                }
             }
             if let Some(message) = decoder.message() {
+                assert!(!checking || !matches!(message, Message::UncheckedText(_)));
                 if let Message::Text(text) = &message {
                     utf8(text);
                 }
@@ -1047,12 +1057,12 @@ mod tests {
 
     // Compare whole, at every split, and a byte at a time, in every reading.
     fn agree(role: Role, bytes: &[u8], limit: usize) {
-        agree_by(role, bytes, limit, SPLITS, true);
+        agree_by(role, bytes, limit, SPLITS, 1);
     }
 
-    // As `agree`, splitting at every `splits`th byte, and reading a byte at
-    // a time when `singles`.
-    fn agree_by(role: Role, bytes: &[u8], limit: usize, splits: usize, singles: bool) {
+    // As `agree`, splitting at every `splits`th byte, and reading `chunk`
+    // bytes at a time.
+    fn agree_by(role: Role, bytes: &[u8], limit: usize, splits: usize, chunk: usize) {
         for reading in [
             Reading::Events,
             Reading::Messages,
@@ -1100,10 +1110,8 @@ mod tests {
                     let (head, tail) = bytes.split_at(split);
                     compare(bytes, &[head, tail], role, reading, limit, uses);
                 }
-                if singles {
-                    let singles: Vec<&[u8]> = bytes.chunks(1).collect();
-                    compare(bytes, &singles, role, reading, limit, uses);
-                }
+                let chunks: Vec<&[u8]> = bytes.chunks(chunk).collect();
+                compare(bytes, &chunks, role, reading, limit, uses);
             }
         }
     }
@@ -1122,11 +1130,16 @@ mod tests {
     const SPLITS: usize = 1;
     #[cfg(miri)]
     const SPLITS: usize = 7;
-    // For messages large enough to be shared, a sample of splits.
+    // For messages large enough to be shared, a sample of splits, and
+    // reads of a byte, or, under Miri, of more.
     #[cfg(not(miri))]
     const LARGE_SPLITS: usize = 37;
     #[cfg(miri)]
     const LARGE_SPLITS: usize = 1999;
+    #[cfg(not(miri))]
+    const LARGE_CHUNK: usize = 1;
+    #[cfg(miri)]
+    const LARGE_CHUNK: usize = 97;
 
     #[test]
     fn the_decoders_agree_on_valid_conversations() {
@@ -1188,9 +1201,11 @@ mod tests {
 
     #[test]
     fn the_decoders_agree_on_large_messages_and_share_them() {
-        // The oracle reaches every way of sharing a kept message: without a
-        // header, which a client receiving never writes; with the header
-        // written before it; and with the header kept apart.
+        // The oracle reaches every way of sharing a kept message: without the
+        // header before it, as a message assembled at the input's front is,
+        // and short enough to be copied when sent; with the header written
+        // before it; and sent after a block of the header and first bytes
+        // kept apart, which a message of up to 2049 bytes is whole in.
         SHARED.with(|shared| shared.set([0; 4]));
         // Messages large enough to be fenced, and so shared where they
         // arrived when kept: in one frame, and in fragments with a ping
@@ -1211,7 +1226,19 @@ mod tests {
                     (0x80, &binary[700..]),
                 ],
             );
-            agree_by(role, &bytes, LIMIT, LARGE_SPLITS, !cfg!(miri));
+            agree_by(role, &bytes, LIMIT, LARGE_SPLITS, LARGE_CHUNK);
+            // Assembled at the input's front: 800 bytes, and 1500.
+            for length in [800, 1500] {
+                let bytes = stream(
+                    role,
+                    &[
+                        (0x02, &binary[..300]),
+                        (0x89, b""),
+                        (0x80, &binary[300..length]),
+                    ],
+                );
+                agree_by(role, &bytes, LIMIT, LARGE_SPLITS, LARGE_CHUNK);
+            }
         }
         a_large_message_assembled_at_the_front_is_kept_and_sent();
         let counts = SHARED.with(|shared| shared.get());
@@ -1220,6 +1247,25 @@ mod tests {
             "{counts:?}"
         );
         assert_eq!(counts[3], 0);
+    }
+
+    #[test]
+    fn hostile_seeds_turn_checking_on_and_share_large_messages() {
+        // The hostile target's seeds that turn checking on during a message
+        // and keep messages large enough to be shared, as the fuzzer starts.
+        for seed in [
+            &include_bytes!("../fuzz/seeds/hostile/checking-turned-on-during-a-message")[..],
+            include_bytes!("../fuzz/seeds/hostile/checking-turned-on-after-batches"),
+            include_bytes!("../fuzz/seeds/hostile/large-kept-checking-turned-on"),
+            include_bytes!("../fuzz/seeds/hostile/large-kept"),
+        ] {
+            SHARED.with(|shared| shared.set([0; 4]));
+            hostile(seed);
+            let counts = SHARED.with(|shared| shared.get());
+            if seed.len() > 512 {
+                assert!(counts.iter().sum::<usize>() > 0, "{counts:?}");
+            }
+        }
     }
 
     #[test]
