@@ -144,7 +144,7 @@ impl Encoder {
     ///
     /// As [`data`](Self::data) and [`control`](Self::control) do.
     pub fn message(&mut self, message: &impl Sendable, mask: Option<[u8; 4]>) -> FrameHeader {
-        let message = message.message();
+        let message = message.message(super::message::Token(()));
         match message.frame() {
             (Frame::Data(kind), payload) => self.data(kind, true, payload.len(), mask),
             (Frame::Control(ControlKind::Close), _) => {

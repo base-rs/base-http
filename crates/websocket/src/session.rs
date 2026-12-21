@@ -32,7 +32,7 @@ use base_scheduler::Cancellation;
 
 use crate::wire::{
     ClosePayload, Decoder, Encoder, FrameHeader, Message, OwnedMessage, Sendable, apply_mask,
-    message::HEAD,
+    message::{HEAD, Token},
 };
 
 /// Read once from `body` into `decoder`'s input, waiting until the body adds
@@ -126,13 +126,13 @@ pub fn write_message(
     mask: Option<[u8; 4]>,
     buffer: &mut BodyBuffer,
 ) {
-    let Some((kind, payload)) = message.data() else {
-        return write_control(encoder, message.message(), mask, buffer);
+    let Some((kind, payload)) = message.data(Token(())) else {
+        return write_control(encoder, message.message(Token(())), mask, buffer);
     };
     let header = encoder.data(kind, true, payload.len(), mask);
     if mask.is_none()
         && payload.len() > GIVEN_COPIED
-        && let Some(owned) = message.owned()
+        && let Some(owned) = message.owned(Token(()))
     {
         return give(&header, owned, buffer);
     }

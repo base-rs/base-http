@@ -509,18 +509,25 @@ pub(crate) enum Frame {
 /// [`session::write_message`](crate::session::write_message) send: a
 /// borrowed [`Message`] or an [`OwnedMessage`]. Sealed.
 pub trait Sendable: sealed::Sealed {
+    // Each takes a token only the crate makes, so that no one else calls
+    // them, even through a `Sendable` bound, which reaches them.
     #[doc(hidden)]
-    fn message(&self) -> Message<'_>;
+    fn message(&self, token: Token) -> Message<'_>;
 
     #[doc(hidden)]
-    fn owned(&self) -> Option<&OwnedMessage>;
+    fn owned(&self, token: Token) -> Option<&OwnedMessage>;
 
     // A data message's kind and payload, read from what holds them without
     // building a message, so that sending a small one costs what encoding
     // and copying it directly does; `None` for a control frame.
     #[doc(hidden)]
-    fn data(&self) -> Option<(MessageKind, &[u8])>;
+    fn data(&self, token: Token) -> Option<(MessageKind, &[u8])>;
 }
+
+// What only the crate makes, to call `Sendable`'s methods.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct Token(pub(crate) ());
 
 mod sealed {
     pub trait Sealed {}
@@ -530,17 +537,17 @@ mod sealed {
 
 impl Sendable for Message<'_> {
     #[inline]
-    fn message(&self) -> Message<'_> {
+    fn message(&self, _: Token) -> Message<'_> {
         *self
     }
 
     #[inline]
-    fn owned(&self) -> Option<&OwnedMessage> {
+    fn owned(&self, _: Token) -> Option<&OwnedMessage> {
         None
     }
 
     #[inline]
-    fn data(&self) -> Option<(MessageKind, &[u8])> {
+    fn data(&self, _: Token) -> Option<(MessageKind, &[u8])> {
         match self.frame() {
             (Frame::Data(kind), payload) => Some((kind, payload)),
             (Frame::Control(_), _) => None,
@@ -550,17 +557,17 @@ impl Sendable for Message<'_> {
 
 impl Sendable for OwnedMessage {
     #[inline]
-    fn message(&self) -> Message<'_> {
+    fn message(&self, _: Token) -> Message<'_> {
         self.as_message()
     }
 
     #[inline]
-    fn owned(&self) -> Option<&OwnedMessage> {
+    fn owned(&self, _: Token) -> Option<&OwnedMessage> {
         Some(self)
     }
 
     #[inline]
-    fn data(&self) -> Option<(MessageKind, &[u8])> {
+    fn data(&self, _: Token) -> Option<(MessageKind, &[u8])> {
         let kind = self.data?;
         Some((kind, &self.payload[usize::from(self.framed)..]))
     }
