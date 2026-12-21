@@ -414,3 +414,77 @@ fn frame_ping() -> Vec<u8> {
     frame.push(b'!' ^ KEY[0]);
     frame
 }
+
+#[test]
+fn a_message_without_its_header_before_it_is_given_to_each_connection_without_a_copy() {
+    // Assembled at the input's front, with nothing before it: the header and
+    // first 1025 bytes kept apart once, or all of it, when the rest would be
+    // short enough for a body buffer to copy, and the same pieces given to
+    // every connection.
+    for length in [1025, 1026, 1500, 2049, 2050, 4096] {
+        let large = payload(length);
+        let wire = [
+            frame(Some(MessageKind::Binary), false, &large[..600]),
+            frame(None, true, &large[600..]),
+        ]
+        .concat();
+        let mut decoder = Decoder::new(Role::Server);
+        decoder.input().extend(&wire);
+        let kept = decoder.next_message().unwrap().unwrap().into_owned();
+        let mut buffers = [BodyBuffer::new(), BodyBuffer::new()];
+        for buffer in &mut buffers {
+            session::write_message(&mut Encoder::new(Role::Server), &kept, None, buffer);
+        }
+        let [first, second] = &buffers;
+        let pieces = |buffer: &BodyBuffer| -> Vec<(*const u8, usize)> {
+            buffer
+                .segments()
+                .map(|segment| (segment.as_ptr(), segment.len()))
+                .collect()
+        };
+        assert_eq!(pieces(first), pieces(second), "{length}");
+        assert_eq!(pieces(first).len(), if length <= 2049 { 1 } else { 2 });
+        let sent: Vec<u8> = first.segments().flatten().copied().collect();
+        assert_eq!(received(&sent), kept);
+        assert_eq!(kept.payload().unwrap(), large);
+    }
+}
+
+#[test]
+fn a_kept_message_ending_a_fragmented_one_is_given_after_its_continuation() {
+    // Sent as the last fragment of a message the encoder is continuing, its
+    // header is a continuation's, not the one kept with it, which is left
+    // alone: given after that header, the payload not copied.
+    for (wire, length) in [
+        (
+            [
+                frame(Some(MessageKind::Binary), false, &payload(4096)[..600]),
+                frame(None, true, &payload(4096)[600..]),
+            ]
+            .concat(),
+            4096,
+        ),
+        (masked(MessageKind::Binary, &payload(4096)), 4096),
+    ] {
+        let mut decoder = Decoder::new(Role::Server);
+        decoder.input().extend(&wire);
+        let kept = decoder.next_message().unwrap().unwrap().into_owned();
+        let mut encoder = Encoder::new(Role::Server);
+        let mut buffer = BodyBuffer::new();
+        let first = encoder.data(MessageKind::Binary, false, 3, None);
+        buffer.extend(first.as_ref());
+        buffer.extend(b"abc");
+        session::write_message(&mut encoder, &kept, None, &mut buffer);
+        let sent: Vec<u8> = buffer.segments().flatten().copied().collect();
+        let mut client = Decoder::new(Role::Client);
+        client.input().extend(&sent);
+        let received = client.next_message().unwrap().unwrap();
+        assert_eq!(received.payload().unwrap().len(), 3 + length);
+        assert_eq!(&received.payload().unwrap()[3..], kept.payload().unwrap());
+        assert!(
+            buffer
+                .segments()
+                .any(|segment| segment.as_ptr() == kept.payload().unwrap().as_ptr())
+        );
+    }
+}
