@@ -275,7 +275,15 @@ fn checking_turned_on_during_a_message_starts_at_the_next() {
     let mut decoder = Decoder::new(Role::Client).with_text_validation(false);
     decoder.input().extend(&wire[..3]);
     assert_eq!(decoder.next_message().unwrap(), None);
+    let decoder = decoder.with_text_validation(true);
+    // Waiting to start, checking is no failure, and the decoder still asks
+    // for input; turned off again, it is off, and on, waiting again.
+    assert!(decoder.needs_input());
+    assert!(format!("{decoder:?}").contains("validates_text: true, closed: false, failed: None"));
+    let decoder = decoder.with_text_validation(false);
+    assert!(!decoder.validates_text());
     let mut decoder = decoder.with_text_validation(true);
+    assert!(decoder.validates_text());
     decoder.input().extend(&wire[3..]);
     assert_eq!(
         unchecked(decoder.next_message().unwrap()),
@@ -285,6 +293,9 @@ fn checking_turned_on_during_a_message_starts_at_the_next() {
         decoder.next_message().unwrap_err().code(),
         CloseCode::INVALID_DATA
     );
+    // Failed, it says so, and asks for nothing more.
+    assert!(format!("{decoder:?}").contains("failed: Some("));
+    assert!(!decoder.needs_input());
 
     // A piece found unchecked, and the rest of its message.
     let wire = [

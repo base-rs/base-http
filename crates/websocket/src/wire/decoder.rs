@@ -357,15 +357,20 @@ impl Decoder {
     // longer than the held bytes or the read size, an incomplete header or
     // control frame. The oracle checks
     // it whenever more input is needed.
+    // Whether text is checked now, rather than from the next message.
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn checks_text_now(&self) -> bool {
+        self.validate
+    }
+
     #[cfg(any(test, fuzzing))]
     pub(crate) fn retains_little(&self) -> bool {
         let bound = self.held
             + self.held.max(self.input.read_size())
             + super::frame::HEADER_SIZE_LIMIT
             + CONTROL_PAYLOAD_SIZE_LIMIT;
-        self.failed.is_some_and(|error| !checking(error))
-            || self.state == State::Closed
-            || self.input.len() <= bound
+        // Asked after a decode that did not fail.
+        self.state == State::Closed || self.input.len() <= bound
     }
 
     // The input itself, as it is, for the session layer to take back the
@@ -1431,7 +1436,7 @@ impl fmt::Debug for Decoder {
             .debug_struct("Decoder")
             .field("role", &self.role)
             .field("message_size_limit", &self.message_size_limit)
-            .field("validates_text", &self.validate)
+            .field("validates_text", &self.validates_text())
             .field("closed", &self.is_closed())
             .field("failed", &self.failed.filter(|error| !checking(*error)))
             .finish_non_exhaustive()
