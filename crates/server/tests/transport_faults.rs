@@ -11,7 +11,7 @@ use base_scheduler::{
     BufferLease, BufferPoolOptions, BufferPooling, Cancellation, Cancelled, Clock, HeapBufferPool,
     IoBuf, IoBufSequence, IoBufSequenceMut, OperationError, OperationResult, SocketAccept,
     SocketAddress, SocketClose, SocketLocalAddress, SocketOperation, SocketPeerAddress,
-    SocketRecvFlags, SocketRecvResult, SocketSendFlags, SocketSetOption, SocketStreamReader,
+    SocketReceiveFlags, SocketReceiveResult, SocketSendFlags, SocketSetOption, SocketStreamReader,
     SocketStreamReading, SocketStreamWriter, SocketStreamWriting, TcpNoDelay,
 };
 use futures_lite::future::block_on;
@@ -122,18 +122,18 @@ impl SocketStreamReader for Reader<'_> {
     async fn read_vectored_with_flags(
         &mut self,
         _: &mut [IoSliceMut<'_>],
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         _: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         unreachable!("HTTP/1 uses borrowed reads")
     }
 
     async fn read_owned_vectored<B: IoBufSequenceMut>(
         &mut self,
         _: B,
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         _: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         unreachable!("HTTP/1 uses borrowed reads")
     }
 

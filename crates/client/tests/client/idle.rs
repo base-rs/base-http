@@ -14,7 +14,7 @@ const NEXT: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext";
 fn client(server: &RawServer) -> ClientFixture {
     ClientFixture::new(server.endpoint()).options(Options {
         pool: base_pool::Options {
-            max_resources: 1,
+            resource_count_limit: 1,
             ..Default::default()
         },
         ..Default::default()

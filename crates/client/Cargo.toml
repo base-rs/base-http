@@ -10,12 +10,12 @@ readme = "readme.md"
 
 [dependencies]
 base-http-protocol = { version = "0.4.0", path = "../protocol" }
-base-endpoint = "0.4.4"
+base-endpoint = "0.5.0"
 base-http = { version = "0.4.0", path = "../.." }
 base-http1 = { version = "0.4.0", path = "../http1" }
-base-pool = "0.6.0"
-base-buffer = "0.1"
-base-scheduler = "0.6.8"
+base-pool = "0.7.0"
+base-buffer = "0.2"
+base-scheduler = "0.7.0"
 event-listener = "5.4.2"
 pin-project-lite = "0.2.17"
 crossbeam-utils = "0.8.23"
@@ -26,7 +26,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["std", "ri
 [dev-dependencies]
 base-http-fixtures = { path = "../fixtures" }
 base-http-server = { version = "0.4.0", path = "../server" }
-base-scheduler-native = "0.6.8"
+base-scheduler-native = "0.7.0"
 futures-lite = "2.6.1"
 rcgen = "0.14.7"
 

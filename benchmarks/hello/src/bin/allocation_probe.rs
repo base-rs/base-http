@@ -7,8 +7,9 @@
 use base_http::{Response, Status, body::BufferedBody};
 use base_http1::{LentInput, RequestReader, ResponseWriter};
 use base_scheduler::{
-    BufferLease, Cancellation, IoBufSequence, IoBufSequenceMut, OperationResult, SocketRecvFlags,
-    SocketRecvResult, SocketSendFlags, SocketStreamReader, SocketStreamWriter,
+    BufferLease, Cancellation, IoBufSequence, IoBufSequenceMut, OperationResult,
+    SocketReceiveFlags, SocketReceiveResult, SocketSendFlags, SocketStreamReader,
+    SocketStreamWriter,
 };
 use futures_lite::future::block_on;
 use std::{
@@ -50,17 +51,17 @@ impl SocketStreamReader for Input {
     async fn read_vectored_with_flags(
         &mut self,
         _: &mut [IoSliceMut<'_>],
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         _: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         unsupported()
     }
     async fn read_owned_vectored<B: IoBufSequenceMut>(
         &mut self,
         buffers: B,
-        _: SocketRecvFlags,
+        _: SocketReceiveFlags,
         _: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, B) {
+    ) -> (OperationResult<SocketReceiveResult>, B) {
         (unsupported(), buffers)
     }
     async fn close(&mut self) -> io::Result<()> {

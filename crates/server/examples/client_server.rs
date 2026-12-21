@@ -185,7 +185,7 @@ async fn run(scheduler: &NativeScheduler) -> DemoResult<()> {
 
 fn main() -> DemoResult<()> {
     let scheduler = NativeScheduler::with_options(NativeOptions {
-        workers: 2,
+        worker_count: 2,
         ..Default::default()
     })?;
     let result = block_on(run(&scheduler));

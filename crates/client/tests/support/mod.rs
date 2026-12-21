@@ -75,7 +75,7 @@ pub fn run_endpoint(
         let lifetime = Cancellation::new();
         let options = Options {
             pool: base_pool::Options {
-                max_resources: 1,
+                resource_count_limit: 1,
                 ..Default::default()
             },
             ..options

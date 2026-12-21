@@ -68,7 +68,7 @@ async fn run(scheduler: &NativeScheduler, encrypted: bool) -> Result<()> {
     // This demo accepts one connection, so cap the pool at one resource.
     let options = base_http_client::Options {
         pool: base_pool::Options {
-            max_resources: 1,
+            resource_count_limit: 1,
             ..Default::default()
         },
         ..Default::default()

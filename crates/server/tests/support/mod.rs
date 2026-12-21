@@ -18,7 +18,7 @@ use std::{
 
 pub fn scheduler() -> NativeScheduler {
     NativeScheduler::with_options(NativeOptions {
-        workers: 2,
+        worker_count: 2,
         ..Default::default()
     })
     .unwrap()

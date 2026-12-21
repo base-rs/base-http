@@ -39,7 +39,7 @@ fn a_server_occupying_the_only_worker_fails_its_join() {
         })
         .teardown_timeout(Duration::from_millis(50));
     let options = NativeOptions {
-        workers: 1,
+        worker_count: 1,
         stall_rescue: false,
         ..Default::default()
     };

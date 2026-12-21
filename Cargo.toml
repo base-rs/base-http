@@ -22,17 +22,23 @@ manifest = "bake/Cargo.toml"
 notes-exclude = ["benchmarks", "design"]
 reviewers = ["base-rs/maintainers"]
 
+[workspace.metadata.bake.naming.allow]
+pool_max_idle_per_host = "hyper-util's legacy client builder method, which the client benchmark configures."
+max_message_size = "tungstenite's `WebSocketConfig` method, which the WebSocket oracle and benchmark configure."
+max_frame_size = "tungstenite's `WebSocketConfig` method, which the WebSocket oracle and benchmark configure."
+set_max_message_size = "fastwebsockets' `WebSocket` method, which the WebSocket benchmark configures."
+
 [dependencies]
 arrayvec = "0.7.6"
-base-buffer = "0.1"
-base-scheduler = "0.6.8"
+base-buffer = "0.2"
+base-scheduler = "0.7.0"
 event-listener = "5.4.2"
 smallvec = "1.15.1"
 
 [dev-dependencies]
 # Unpublished test fixtures; a path-only development dependency is omitted from the published manifest.
 base-http-fixtures = { path = "crates/fixtures" }
-base-scheduler-native = "0.6.8"
+base-scheduler-native = "0.7.0"
 futures-channel = "0.3.31"
 futures-lite = "2.6.1"
 futures-util = { version = "0.3.31", default-features = false, features = ["async-await-macro"] }

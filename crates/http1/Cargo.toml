@@ -9,10 +9,10 @@ description = "Native HTTP/1 framing over Base scheduler stream capabilities"
 readme = "readme.md"
 
 [dependencies]
-base-endpoint = "0.4.4"
+base-endpoint = "0.5.0"
 base-http = { version = "0.4.0", path = "../.." }
-base-buffer = "0.1"
-base-scheduler = "0.6.8"
+base-buffer = "0.2"
+base-scheduler = "0.7.0"
 smallvec = "1.15.1"
 
 [dev-dependencies]

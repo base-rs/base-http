@@ -33,9 +33,9 @@ pub(crate) async fn run(scheduler: &NativeScheduler, args: &Args) -> Result<()> 
         .remove(0);
     let options = Options {
         pool: base_pool::Options {
-            max_resources: args.concurrency * 2,
-            max_constructing: args.concurrency,
-            max_waiters: args.concurrency * 4,
+            resource_count_limit: args.concurrency * 2,
+            construction_count_limit: args.concurrency,
+            waiter_count_limit: args.concurrency * 4,
         },
         request_count_limit: args.concurrency * 4,
         ..Default::default()

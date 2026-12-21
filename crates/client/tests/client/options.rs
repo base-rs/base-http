@@ -10,7 +10,7 @@ fn invalid_limits_are_reported_by_the_layer_that_owns_them() {
     assert!(Options::default().validate().is_ok());
     let pool = Options {
         pool: base_pool::Options {
-            max_resources: 0,
+            resource_count_limit: 0,
             ..Default::default()
         },
         ..Default::default()

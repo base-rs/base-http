@@ -76,7 +76,7 @@ jobs:
         if: matrix.benchmark == 'hello'
         run: |
           cargo install --locked base-benchmark --version 0.4.0
-          cargo install --locked base-benchmark-load --version 0.1.0
+          cargo install --locked base-benchmark-load --version 0.2.0
       - name: Smoke the base-benchmark scenarios
         if: matrix.benchmark == 'hello'
         run: base-benchmark smoke --manifest-path Cargo.toml --program "load=$HOME/.cargo/bin/base-benchmark-load"
@@ -97,6 +97,19 @@ jobs:
         run: cargo install cargo-bake --locked
       - name: Check license files and Rust source headers
         run: cargo bake --locked license:check
+
+  naming:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: naming-cargo-bake-v1
+      - name: Install Bake launcher
+        run: cargo install cargo-bake --locked
+      - name: Check numeric bound names
+        run: cargo bake --locked naming:check
 
   releases:
     runs-on: ubuntu-latest
@@ -119,7 +132,7 @@ jobs:
 
   test-result:
     if: always()
-    needs: [test, msrv, benchmarks, license, releases]
+    needs: [test, msrv, benchmarks, license, naming, releases]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

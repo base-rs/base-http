@@ -223,8 +223,12 @@ mod tests {
         };
         assert_eq!(at, wire.len());
         assert_eq!(frame.payload, payload(length));
-        // Emptied, the storage holds no more than twice a step.
-        assert!(input.buffer.capacity() <= 2 * (16 * 1024).max(STEP));
+        // Reserving in steps commits storage in proportion to the frame, and
+        // clearing the buffer gives it back, however long base-buffer keeps
+        // it once emptied.
+        assert!(input.buffer.capacity() <= 2 * wire.len());
+        input.buffer.clear();
+        assert!(input.buffer.capacity() <= 16 * 1024);
     }
 
     #[test]
