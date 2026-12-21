@@ -49,19 +49,28 @@ Copies of each received byte, beyond the transport's into the connection:
 
 ## Fan-out
 
-`fanout` measures sending one message to many connections, as a server broadcasting what one client sent does: one binary message of 16 bytes to 1 MiB to 1, 16 and 256 connections, each with its encoder and body buffer, whose frame is gathered for one vectored write and the buffer cleared, as a body writer sends it. **shared** sends the message as a server received it, decoded from a masked frame and kept with `into_owned`, with `session::write_message`, which gives each connection the payload without a copy, and, for a payload shared where it arrived, the header a server sends it with too, which the decoder wrote before it, as one piece; **copy** encodes a header and copies the payload into each connection's buffer, as an application does with `main`'s encoder, which writes headers only, and [`main.patch`](main.patch) builds this case alone for `main`, from [`src/fanout_via.rs`](src/fanout_via.rs) of its own. With `FANOUT_WRITE=1`, each frame is written to `/dev/null` with `writev`. Each case runs in a process of its own and prints nanoseconds and allocations per message sent to one connection.
+`fanout` measures sending one message to many connections, as a server broadcasting what one client sent does: one binary message of 16 bytes to 1 MiB to 1, 16 and 256 connections, each with its encoder and body buffer, whose frame is gathered for one vectored write and the buffer cleared, as a body writer sends it. **shared** sends the message as a server received it, decoded from a masked frame and kept with `into_owned`, with `session::write_message`, which gives each connection the payload without a copy, and, for a payload shared where it arrived, the header a server sends it with too, which the decoder wrote before it, as one piece; **direct** encodes a header and copies the payload of the same owned message, read from it, as an application would without `write_message`; **copy** encodes a header and copies the payload into each connection's buffer, as an application does with `main`'s encoder, which writes headers only, and [`main.patch`](main.patch) builds this case alone for `main`, from [`src/fanout_via.rs`](src/fanout_via.rs) of its own. With `FANOUT_WRITE=1`, each frame is written to `/dev/null` with `writev`. Each case runs in a process of its own and prints nanoseconds and allocations per message sent to one connection.
 
 ```sh
 taskset -c 3 target/release/fanout 1
 FANOUT_CASE=shared/65536/256 taskset -c 3 target/release/fanout 1
 ```
 
+## Results: keeping after decode_message, profiled, hana, 2026-12-21
+
+The final build of the round below (`r15`, and `r15b` inside `decode_messages`), in [`results/keep-profile-20261221/r15`](results/keep-profile-20261221/r15), and two builds not taken beside it in [`r16`](results/keep-profile-20261221/r16): small payloads held in the owned message (`r16`, `r16b`) and a fenced token (`tok`).
+
+- **Kept after `decode_message`** as `r12`: 16 bytes 31.4 ns against 31.9, 125 bytes 44.9 against 44.9, 1 KiB 125.1 against 125.2, overlapping; by `decode_messages` 17% and 12% less.
+- **Borrowed reading** as `r12` or faster, text of 1 KiB 1.1% slower; fragmented as `r12`, text of 125 bytes and 1 KiB 2.5% and 1.7% slower.
+- **Fan-out**: `write_message` costs no more than encoding and copying the owned message's payload directly (`direct`), and as much as `main`'s copy up to 1 KiB.
+- **Not taken**: payloads held in the message cost 2.1% more to keep 16 bytes; the fenced token 46% more to read 16 bytes borrowed.
+
 ## Results: a Copy message kept as an OwnedMessage, hana, 2026-12-21
 
 After the user's decision that day, `Message` `Copy` again and kept as an `OwnedMessage` (`r14`, and `r14b` inside `decode_messages`), against `r13` and `r13b` below, `r12`, `r5`, the floor and `main`, eight ways; the tables are in [`results/copy-owned-20261221`](results/copy-owned-20261221). The host ran about 8% slower than in earlier rounds throughout.
 
 - **Borrowed reading**: 16 bytes 13.2 ns against `r12`'s 14.0, 7.4 by `decode_messages`; every borrowed data case as fast as `r12` or faster.
-- **Kept**: by `decode_messages` less than `r12` and `main`, 16 bytes 31.5 ns against 33.6 and 37.2; after `decode_message` 5–8.5% more than `r12` for 16 and 125 bytes, less than `main`.
+- **Kept**: by `decode_messages` less than `r12` and `main`, 16 bytes 31.5 ns against 33.6 and 37.2; after `decode_message` 5–8.5% more than `r12` for 16 and 125 bytes, less than `main`, which the final build, above, closes.
 - **Fragmented** up to 1 KiB: 1.5–7.5% more than `r12`, 6–18% by `decode_messages`.
 - **Fan-out**: 64 KiB and 1 MiB at 45–50 ns a connection, no allocation; 125 bytes and 1 KiB as much as encoding and copying or less, 16 bytes 4–10% more.
 
