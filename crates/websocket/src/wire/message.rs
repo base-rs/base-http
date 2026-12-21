@@ -57,16 +57,9 @@ impl<'a> Bytes<'a> {
         // Only a data message's bytes come with the input.
         if self.bytes.len() >= SHARED
             && let Some(kind) = kind
+            && let Some(kept) = keep_large(self.bytes, self.input, kind)
         {
-            if let Some(input) = self.input
-                && self.bytes.len() >= input.fence_floor()
-                && let Some(kept) = keep_shared(self.bytes, input, kind)
-            {
-                return kept;
-            }
-            if self.bytes.len() > GIVEN_COPIED {
-                return copy_framed(self.bytes, kind);
-            }
+            return kept;
         }
         (SharedBytes::copy_from_slice(self.bytes), 0, None)
     }
@@ -87,6 +80,22 @@ const HEAD: usize = GIVEN_COPIED + 1;
 // Bytes shorter than this are never fenced, and so copied when kept without
 // asking the input; the input decides for longer ones.
 const SHARED: usize = 512;
+
+// Keep the bytes of a data message of `kind` of at least `SHARED` bytes, out
+// of line, so that keeping a small message neither calls this nor meets what
+// it returns: shared where they lie when the input fenced them, copied with
+// the header when longer than `GIVEN_COPIED`, and `None` otherwise, for the
+// caller to copy them.
+#[inline(never)]
+fn keep_large(bytes: &[u8], input: Option<&StreamBuffer>, kind: MessageKind) -> Option<Kept> {
+    if let Some(input) = input
+        && bytes.len() >= input.fence_floor()
+        && let Some(kept) = keep_shared(bytes, input, kind)
+    {
+        return Some(kept);
+    }
+    (bytes.len() > GIVEN_COPIED).then(|| copy_framed(bytes, kind))
+}
 
 // Copy the large bytes of a data message of `kind` that the input does not
 // share, as an application's own are, once, with the header a server sends
