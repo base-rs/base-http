@@ -58,6 +58,13 @@ fn close(close: Option<&CloseFrame<'_>>) -> Seen {
 #[derive(Default)]
 struct Kept(Vec<(OwnedMessage, Option<Vec<u8>>)>);
 
+thread_local! {
+    // Messages kept by sharing their payload where it arrived: with no
+    // header before it, with the header written before it, with the header
+    // kept apart, and, never, both.
+    static SHARED: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
 impl Kept {
     // Keep `message`, found with `payload`, checking it kept the same bytes,
     // and that sent, borrowed and kept, it is received as it was.
@@ -67,6 +74,21 @@ impl Kept {
         assert_eq!(owned.payload().map(<[u8]>::to_vec), payload);
         assert_eq!(owned, message);
         sent(&owned, message);
+        // Counted when shared where it arrived, with the header before it
+        // or kept apart, so that tests can tell the oracle reached sharing.
+        let at = |payload: Option<&[u8]>| {
+            payload
+                .filter(|bytes| !bytes.is_empty())
+                .map(<[u8]>::as_ptr)
+        };
+        if at(owned.payload()).is_some() && at(owned.payload()) == at(message.payload()) {
+            let (_, framed, apart) = owned.shared();
+            SHARED.with(|shared| {
+                let mut counts = shared.get();
+                counts[usize::from(framed != 0) + 2 * usize::from(apart.is_some())] += 1;
+                shared.set(counts);
+            });
+        }
         // Once in a while, the oldest goes, as an application drops what it
         // kept, so that the input's storage is reclaimed.
         if self.0.len() >= 8 {
@@ -84,7 +106,10 @@ impl Kept {
                 utf8(&text);
             }
             // A clone shares the same bytes.
-            assert_eq!(message.clone().payload(), message.payload());
+            assert_eq!(
+                message.clone().payload().map(<[u8]>::as_ptr),
+                message.payload().map(<[u8]>::as_ptr)
+            );
         }
     }
 }
@@ -922,10 +947,18 @@ pub(crate) fn hostile(input: &[u8]) {
                 2 => Harm::Advance(usize::from(action >> 4)),
                 3 => Harm::Clear,
                 4 => Harm::Swap,
+                // 5 waits, and 6 and 7 turn checking on and off.
                 _ => Harm::None,
             },
             waits: action & 7 == 5,
         };
+        // Checking turned on, or off, between reads, whatever was found or
+        // is in progress: no text that arrived unchecked is offered checked.
+        match action & 7 {
+            6 => decoder = decoder.with_text_validation(true),
+            7 => decoder = decoder.with_text_validation(false),
+            _ => {}
+        }
         // A read only adds after the input's data, whatever the body does
         // with its buffer, and a leaked read adds nothing.
         let before = decoder.storage().0.data().to_vec();
@@ -1014,6 +1047,12 @@ mod tests {
 
     // Compare whole, at every split, and a byte at a time, in every reading.
     fn agree(role: Role, bytes: &[u8], limit: usize) {
+        agree_by(role, bytes, limit, SPLITS, true);
+    }
+
+    // As `agree`, splitting at every `splits`th byte, and reading a byte at
+    // a time when `singles`.
+    fn agree_by(role: Role, bytes: &[u8], limit: usize, splits: usize, singles: bool) {
         for reading in [
             Reading::Events,
             Reading::Messages,
@@ -1057,12 +1096,14 @@ mod tests {
                 },
             ] {
                 compare(bytes, &[bytes], role, reading, limit, uses);
-                for split in (0..=bytes.len()).step_by(SPLITS) {
+                for split in (0..=bytes.len()).step_by(splits) {
                     let (head, tail) = bytes.split_at(split);
                     compare(bytes, &[head, tail], role, reading, limit, uses);
                 }
-                let singles: Vec<&[u8]> = bytes.chunks(1).collect();
-                compare(bytes, &singles, role, reading, limit, uses);
+                if singles {
+                    let singles: Vec<&[u8]> = bytes.chunks(1).collect();
+                    compare(bytes, &singles, role, reading, limit, uses);
+                }
             }
         }
     }
@@ -1081,6 +1122,11 @@ mod tests {
     const SPLITS: usize = 1;
     #[cfg(miri)]
     const SPLITS: usize = 7;
+    // For messages large enough to be shared, a sample of splits.
+    #[cfg(not(miri))]
+    const LARGE_SPLITS: usize = 37;
+    #[cfg(miri)]
+    const LARGE_SPLITS: usize = 1999;
 
     #[test]
     fn the_decoders_agree_on_valid_conversations() {
@@ -1138,6 +1184,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_decoders_agree_on_large_messages_and_share_them() {
+        // The oracle reaches every way of sharing a kept message: without a
+        // header, which a client receiving never writes; with the header
+        // written before it; and with the header kept apart.
+        SHARED.with(|shared| shared.set([0; 4]));
+        // Messages large enough to be fenced, and so shared where they
+        // arrived when kept: in one frame, and in fragments with a ping
+        // between them and a character split between two.
+        let text = "€ab".repeat(400);
+        let (first, rest) = text.as_bytes().split_at(1001);
+        let binary: Vec<u8> = (0..3000).map(|index| (index % 251) as u8).collect();
+        for role in [Role::Server, Role::Client] {
+            let bytes = stream(
+                role,
+                &[
+                    (0x82, &binary),
+                    (0x01, first),
+                    (0x89, b"between"),
+                    (0x80, rest),
+                    (0x81, b"after"),
+                    (0x02, &binary[..700]),
+                    (0x80, &binary[700..]),
+                ],
+            );
+            agree_by(role, &bytes, LIMIT, LARGE_SPLITS, !cfg!(miri));
+        }
+        a_large_message_assembled_at_the_front_is_kept_and_sent();
+        let counts = SHARED.with(|shared| shared.get());
+        assert!(
+            counts[0] > 0 && counts[1] > 0 && counts[2] > 0,
+            "{counts:?}"
+        );
+        assert_eq!(counts[3], 0);
     }
 
     #[test]
