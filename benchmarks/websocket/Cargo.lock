@@ -10,18 +10,18 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "base-buffer"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7311de0e51922bf7d253249e51ea5a96678af72e0752b492001b9045a51959a"
+checksum = "cc0e004319d9d95dad65ef771198a57020ec4296cce90e4e98582b725af391a5"
 dependencies = [
  "base-scheduler",
 ]
 
 [[package]]
 name = "base-endpoint"
-version = "0.4.4"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5dab860df48ec6e85fb41a11316d937626162f831777beaacda4fffda99f053"
+checksum = "71d3c3702516ec444a52dc48d0db9b173837b0081cdb90d69295d11e9cea8543"
 dependencies = [
  "base-scheduler",
 ]
@@ -42,6 +42,8 @@ name = "base-http-websocket"
 version = "0.0.0"
 dependencies = [
  "base-buffer",
+ "base-http",
+ "base-scheduler",
  "tungstenite",
 ]
 
@@ -75,9 +77,9 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler"
-version = "0.6.8"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff2f3a943ea7c86a439ec39210765c087e232c2cc7ab8b42775feec29dc565b5"
+checksum = "080d248acc48e37aef9b05ab3ba4da9071f1d2246674ed64e72df8bc93a18c89"
 dependencies = [
  "event-listener",
 ]

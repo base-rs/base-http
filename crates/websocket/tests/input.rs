@@ -122,6 +122,9 @@ fn a_large_message_is_kept_without_a_copy() {
         at += n;
     }
     assert_eq!(at, wire.len());
+    // Reserving in steps commits storage in proportion to the frame,
+    // however long base-buffer keeps it once emptied.
+    assert!(decoder.input().capacity() <= 2 * wire.len());
     let Some(Message::Binary(bytes)) = decoder.message() else {
         panic!("a binary message");
     };

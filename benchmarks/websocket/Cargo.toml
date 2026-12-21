@@ -21,10 +21,10 @@ path = "src/fanout.rs"
 
 [dependencies]
 # A session's reading through an upgraded HTTP/1 connection.
-base-endpoint = "0.4.2"
+base-endpoint = "0.5.0"
 base-http = { path = "../.." }
 base-http1 = { path = "../../crates/http1" }
-base-scheduler = "=0.6.8"
+base-scheduler = "=0.7.0"
 base-http-websocket = { path = "../../crates/websocket" }
 # Compared for decoding and unmasking, as servers receiving masked frames.
 fastwebsockets = { version = "=0.10.0", default-features = false }

@@ -9,12 +9,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
-name = "base-buffer"
-version = "0.1.0"
+name = "arrayvec"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7311de0e51922bf7d253249e51ea5a96678af72e0752b492001b9045a51959a"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
+name = "base-buffer"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc0e004319d9d95dad65ef771198a57020ec4296cce90e4e98582b725af391a5"
 dependencies = [
  "base-scheduler",
+]
+
+[[package]]
+name = "base-http"
+version = "0.4.0"
+dependencies = [
+ "arrayvec",
+ "base-buffer",
+ "base-scheduler",
+ "event-listener",
+ "smallvec",
 ]
 
 [[package]]
@@ -22,6 +39,8 @@ name = "base-http-websocket"
 version = "0.0.0"
 dependencies = [
  "base-buffer",
+ "base-http",
+ "base-scheduler",
  "tungstenite",
 ]
 
@@ -35,9 +54,9 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler"
-version = "0.6.8"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff2f3a943ea7c86a439ec39210765c087e232c2cc7ab8b42775feec29dc565b5"
+checksum = "080d248acc48e37aef9b05ab3ba4da9071f1d2246674ed64e72df8bc93a18c89"
 dependencies = [
  "event-listener",
 ]
@@ -204,6 +223,12 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "smallvec"
+version = "1.16.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "syn"
