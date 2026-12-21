@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use std::{fmt, hash, ops::Deref, str};
+use std::{fmt, hash, ops::Deref, str, sync::Arc};
 
 use base_buffer::{SharedBytes, StreamBuffer};
 
@@ -45,7 +45,7 @@ impl<'a> Bytes<'a> {
     // with when the decoder wrote it before them, and copied otherwise; and
     // the length of that header, or 0.
     #[inline]
-    fn keep(self, kind: Option<MessageKind>) -> (SharedBytes, u8) {
+    fn keep(self, kind: Option<MessageKind>) -> Kept {
         // The input is as it was when it fenced them, or not, since they
         // borrow it: bytes shorter than its floor were not.
         // Only a data message's bytes come with the input.
@@ -57,9 +57,20 @@ impl<'a> Bytes<'a> {
         {
             return kept;
         }
-        (SharedBytes::copy_from_slice(self.bytes), 0)
+        (SharedBytes::copy_from_slice(self.bytes), 0, None)
     }
 }
+
+// Bytes kept: shared or copied, the length of the header a server sends them
+// with before them when it lies there, and, when the bytes are shared
+// without it, that header with the first `HEAD` bytes after it, kept apart.
+type Kept = (SharedBytes, u8, Option<Arc<SharedBytes>>);
+
+// The bytes kept after the header when a message is shared without it: more
+// than a body buffer copies of what it is given, so that header and bytes
+// are given to it as they are, and the rest after them, neither copied, nor
+// anything before them frozen into storage of its own.
+pub(crate) const HEAD: usize = crate::session::GIVEN_COPIED + 1;
 
 // Bytes shorter than this are never fenced, and so copied when kept without
 // asking the input; the input decides for longer ones.
@@ -71,17 +82,28 @@ const SHARED: usize = 512;
 // sharing that many bytes before the message too, when the input fenced
 // them, and comparing. `None` when the input did not fence them, which
 // bytes at least its floor always are as the decoder fences them, for the
-// caller to copy them.
+// caller to copy them. Shared without the header, as a message assembled
+// at the input's front is, with nothing consumed before it, the header and
+// the first `HEAD` bytes are copied into a block of their own, once, here,
+// so that sending them to many connections gives each that block and the
+// rest of the bytes without a copy or an allocation.
 #[inline(never)]
-fn keep_shared(bytes: &[u8], input: &StreamBuffer, kind: MessageKind) -> Option<(SharedBytes, u8)> {
+fn keep_shared(bytes: &[u8], input: &StreamBuffer, kind: MessageKind) -> Option<Kept> {
     let header = FrameHeader::new(true, opcode(kind), bytes.len(), None);
     let header = header.as_ref();
     if let Some(frame) = input.share(bytes, header.len())
         && frame[..header.len()] == *header
     {
-        return Some((frame, header.len() as u8));
+        return Some((frame, header.len() as u8, None));
     }
-    input.share(bytes, 0).map(|shared| (shared, 0))
+    input.share(bytes, 0).map(|shared| {
+        let head = (bytes.len() >= HEAD).then(|| {
+            Arc::new(SharedBytes::copy_from_slice(
+                &[header, &bytes[..HEAD]].concat(),
+            ))
+        });
+        (shared, 0, head)
+    })
 }
 
 impl Deref for Bytes<'_> {
@@ -316,12 +338,13 @@ impl<'a> Message<'a> {
                 None,
             ),
         };
-        let (payload, framed) = payload.keep(data);
+        let (payload, framed, header) = payload.keep(data);
         OwnedMessage {
             kind,
             data,
             payload,
             framed,
+            header,
             code,
         }
     }
@@ -386,6 +409,10 @@ pub struct OwnedMessage {
     // is that header's length, or a close frame's reason.
     payload: SharedBytes,
     framed: u8,
+    // The header a server sends a large data message with, and the first
+    // `HEAD` bytes of the payload, when the payload is shared without it
+    // before it.
+    header: Option<Arc<SharedBytes>>,
     // A close frame's code, when it carried one.
     code: Option<CloseCode>,
 }
@@ -442,8 +469,12 @@ impl OwnedMessage {
     // The payload as it is held, and the length of the header a server
     // sends it with before it there, or 0.
     #[inline]
-    pub(crate) fn shared(&self) -> (&SharedBytes, usize) {
-        (&self.payload, usize::from(self.framed))
+    pub(crate) fn shared(&self) -> (&SharedBytes, usize, Option<&SharedBytes>) {
+        (
+            &self.payload,
+            usize::from(self.framed),
+            self.header.as_deref(),
+        )
     }
 }
 

@@ -679,10 +679,10 @@ impl Decoder {
     // a server sends it with written right before it, so that kept, it is
     // sent as it lies, header and payload in one piece: over the end of the
     // header a message in one frame arrived with, which is never shorter, or,
-    // for a message assembled from fragments at the input's front, over the
-    // first fragment's header and whatever was consumed before it, when the
-    // input still has those bytes and nothing shares them; `Bytes::keep`
-    // finds the header again, and a message not fenced is copied when kept.
+    // for a message assembled from fragments, over whatever was consumed
+    // before it, when the input still has those bytes and nothing shares
+    // them; `Bytes::keep` finds the header again, and keeps it apart when it
+    // is not there, and a message not fenced is copied when kept.
     #[inline(never)]
     fn fence_frame(&mut self, kind: MessageKind, start: usize, length: usize) {
         let header = FrameHeader::new(true, opcode(kind), length, None);
@@ -1017,28 +1017,6 @@ impl Decoder {
     // frame not yet whole or breaking a rule, is left to the general path,
     // which checks it. Whether the message ended, found.
     fn continuations(&mut self) -> Result<bool, ProtocolError> {
-        self.gather::<false, true>()
-    }
-
-    // Gather a message whose first fragment, at the input's front, announced
-    // at least `SHARED` bytes, so that later ones may make it long enough to
-    // be fenced: after that fragment where it arrived.
-    #[cold]
-    #[inline(never)]
-    fn gather_fenced(&mut self) -> Result<bool, ProtocolError> {
-        self.gather::<true, false>()
-    }
-
-    // Gather whole continuation frames, as `continuations` does: in place,
-    // a message's first fragment at the input's front stays where it is;
-    // deciding, a first fragment at the input's front announcing at least
-    // `SHARED` bytes, which may be fenced, is left to `gather_fenced`,
-    // before anything is moved, so that the common way pays a comparison
-    // for each fragment.
-    #[inline(always)]
-    fn gather<const IN_PLACE: bool, const DECIDING: bool>(
-        &mut self,
-    ) -> Result<bool, ProtocolError> {
         let masked = self.role == Role::Server;
         // The first fragment of a message starts it.
         let mut started = None;
@@ -1050,13 +1028,6 @@ impl Decoder {
         let mut fin = false;
         let mut checked = self.checked;
         let mut plain = self.plain;
-        // A message's first fragment at the input's front stays where it
-        // arrived, its header consumed rather than moved over, so that the
-        // input keeps the header's bytes before the message, where the
-        // header a server sends it with goes when it is fenced: the held
-        // bytes start this far into the data until the input advances past
-        // it, once they are gathered.
-        let mut skip = 0;
         let data = self.input.data_mut();
         while !fin {
             let [first, second, ..] = data[offset..] else {
@@ -1104,17 +1075,10 @@ impl Decoder {
             } else {
                 [0; 4]
             };
-            if DECIDING && offset == 0 && started.is_some() && length >= SHARED as u64 {
-                return self.gather_fenced();
-            }
             let length = length as usize;
             let start = offset + size;
-            if IN_PLACE && offset == 0 {
-                skip = size;
-            }
-            let to = skip + held;
-            data.copy_within(start..start + length, to);
-            let piece = &mut data[to..to + length];
+            data.copy_within(start..start + length, held);
+            let piece = &mut data[held..held + length];
             if checking {
                 let fuse = masked && plain == 0;
                 let ascii = unmask(piece, masked.then_some(key), 0, fuse);
@@ -1126,7 +1090,7 @@ impl Decoder {
                 if ascii && checked == held {
                     checked += length;
                 } else {
-                    let Some((text, _)) = utf8::split(&data[skip + checked..to + length]) else {
+                    let Some((text, _)) = utf8::split(&data[checked..held + length]) else {
                         return Err(ProtocolError::invalid_text());
                     };
                     checked += text.len();
@@ -1146,10 +1110,7 @@ impl Decoder {
             self.message = Some(kind);
             self.kind = kind;
         }
-        if IN_PLACE && skip != 0 {
-            self.input.advance(skip);
-        }
-        self.gap = offset - skip - held;
+        self.gap = offset - held;
         self.held = held;
         self.checked = if checking { checked } else { held };
         self.plain = plain;

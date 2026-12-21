@@ -1112,6 +1112,35 @@ mod tests {
     }
 
     #[test]
+    fn a_large_message_assembled_at_the_front_is_kept_and_sent() {
+        // In fragments with nothing before them, so that kept, its payload is
+        // shared without a header before it, and sent with its header and
+        // first bytes kept apart; then again after a message, which leaves
+        // room for the header before it.
+        let payload: Vec<u8> = (0..2048).map(|index| (index % 251) as u8).collect();
+        let pieces: Vec<&[u8]> = payload.chunks(512).collect();
+        let fragments = [
+            (0x02, pieces[0]),
+            (0x00, pieces[1]),
+            (0x00, pieces[2]),
+            (0x80, pieces[3]),
+        ];
+        let after = [&[(0x81u8, &b"first"[..])][..], &fragments].concat();
+        for frames in [&fragments[..], &after] {
+            let bytes = stream(Role::Client, frames);
+            // Kept after `decode_message` and inside `decode_messages`'
+            // closure, read as one chunk and split.
+            for choice in [0x43u8, 0x47, 0x4b, 0x4f] {
+                for seed in [255u8, 7] {
+                    let mut input = vec![choice, 0, seed, 0];
+                    input.extend(&bytes);
+                    fuzz(&input);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_decoders_agree_on_violations() {
         let role = Role::Client;
         for frames in [

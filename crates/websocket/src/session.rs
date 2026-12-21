@@ -32,6 +32,7 @@ use base_scheduler::Cancellation;
 
 use crate::wire::{
     ClosePayload, Decoder, Encoder, FrameHeader, Message, OwnedMessage, Sendable, apply_mask,
+    message::HEAD,
 };
 
 /// Read once from `body` into `decoder`'s input, waiting until the body adds
@@ -89,7 +90,9 @@ pub fn try_read<B: ReadableBody>(
 /// [`Message::into_owned`] and sent to many connections costs each a count,
 /// and a body writer sends header and payload together, in one vectored
 /// write: kept as a server received it, it is given with the header a
-/// server sends it with, which the decoder wrote before it, as one piece.
+/// server sends it with, which the decoder wrote before it, as one piece,
+/// or, reassembled with no room before it, after the header and first bytes
+/// `into_owned` kept apart, as two, neither copied.
 /// Anything else is copied after the header, as [`BodyBuffer::give`] copies
 /// a small piece, costing what encoding the header and copying the payload
 /// does. A client masks the payload with `mask`, a new key for each frame,
@@ -152,14 +155,23 @@ fn copy(payload: &[u8], mask: Option<[u8; 4]>, buffer: &mut BodyBuffer) {
 }
 
 // Give an owned message's payload after `header`: as it lies, in one piece,
-// when it was kept with that header before it.
+// when it was kept with that header before it, and after the header it was
+// kept with apart when that is the one, so that neither is copied.
 fn give(header: &FrameHeader, owned: &OwnedMessage, buffer: &mut BodyBuffer) {
-    let (shared, framed) = owned.shared();
+    let (shared, framed, kept) = owned.shared();
     if framed != 0 && shared[..framed] == *header.as_ref() {
         buffer.give(shared.clone());
         return;
     }
-    buffer.extend(header.as_ref());
+    let header = header.as_ref();
+    if let Some(kept) = kept
+        && kept.starts_with(header)
+    {
+        buffer.give(kept.clone());
+        buffer.give(shared.range(HEAD..shared.len()));
+        return;
+    }
+    buffer.extend(header);
     buffer.give(match framed {
         0 => shared.clone(),
         _ => shared.range(framed..shared.len()),
@@ -188,7 +200,7 @@ fn write_control(
 
 // Payloads of at most this many bytes are copied after the header rather
 // than given, as `BodyBuffer::give` copies them.
-const GIVEN_COPIED: usize = 1024;
+pub(crate) const GIVEN_COPIED: usize = 1024;
 
 // The session's state between reads, which the decoder keeps for it: the
 // body buffer each read fills, reused, and whether the last body gave its

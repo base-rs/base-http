@@ -119,17 +119,21 @@ fn a_large_message_kept_inside_decode_messages_is_shared_where_it_arrived() {
 
 #[test]
 fn a_shared_message_is_sent_in_one_piece_with_the_header_written_before_it() {
-    // Assembled from fragments, the header goes over the first fragment's,
-    // which is as long here.
+    // Assembled from fragments after a message consumed before it, the
+    // header goes over the bytes that message took.
     let large = payload(60 * 1024);
     let assembled = [
+        masked(MessageKind::Text, b"first"),
         frame(Some(MessageKind::Binary), false, &large[..1000]),
         frame(None, true, &large[1000..]),
     ]
     .concat();
-    for wire in [masked(MessageKind::Binary, &large), assembled] {
+    for (wire, before) in [(masked(MessageKind::Binary, &large), 0), (assembled, 1)] {
         let mut decoder = Decoder::new(Role::Server);
         decoder.input().extend(&wire);
+        for _ in 0..before {
+            assert!(decoder.next_message().unwrap().is_some());
+        }
         let message = decoder.next_message().unwrap().unwrap();
         // Borrowed, it is copied after its header.
         let borrowed = written(&message);
@@ -176,8 +180,10 @@ fn a_shared_message_is_sent_in_one_piece_with_the_header_written_before_it() {
 
 #[test]
 fn an_assembled_message_without_room_before_it_for_a_header_is_given_after_one() {
-    // 64 KiB takes a header of 10 bytes, longer than the first fragment's 8,
-    // and nothing was consumed before it.
+    // Gathered at the input's front, with nothing consumed before it, its
+    // payload is shared, and its header kept with the payload's first bytes
+    // in a block of their own, which is given before the rest of the
+    // payload, neither copied for each connection.
     let large = payload(64 * 1024);
     let wire = [
         frame(Some(MessageKind::Binary), false, &large[..1000]),
@@ -192,7 +198,34 @@ fn an_assembled_message_without_room_before_it_for_a_header_is_given_after_one()
     assert_eq!(kept.payload().unwrap().as_ptr(), address);
     let segments = written(&kept);
     assert_eq!(segments.len(), 2);
-    assert_eq!(segments[1], large);
+    let header = [0x82, 127, 0, 0, 0, 0, 0, 1, 0, 0];
+    assert_eq!(segments[0].len(), header.len() + 1025);
+    assert!(segments[0].starts_with(&header));
+    assert!(segments.concat()[header.len()..] == large[..]);
+    // The same block for every connection.
+    let mut first = BodyBuffer::new();
+    let mut second = BodyBuffer::new();
+    session::write_message(&mut Encoder::new(Role::Server), &kept, None, &mut first);
+    session::write_message(&mut Encoder::new(Role::Server), &kept, None, &mut second);
+    assert_eq!(
+        first.segments().next().unwrap().as_ptr(),
+        second.segments().next().unwrap().as_ptr()
+    );
+    // The rest of the payload is given where it arrived.
+    assert_eq!(
+        first.segments().nth(1).unwrap().as_ptr(),
+        address.wrapping_add(1025)
+    );
+    // A client, masking, copies it after a header of its own.
+    let mut buffer = BodyBuffer::new();
+    session::write_message(
+        &mut Encoder::new(Role::Client),
+        &kept,
+        Some(KEY),
+        &mut buffer,
+    );
+    let wire: Vec<u8> = buffer.segments().flatten().copied().collect();
+    assert!(wire == masked(MessageKind::Binary, &large));
     // With a message consumed before it, there is room.
     let mut decoder = Decoder::new(Role::Server);
     decoder
