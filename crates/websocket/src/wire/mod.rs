@@ -8,15 +8,16 @@
 //! and uses no scheduler, so a session over Base HTTP bodies, a blocking
 //! thread or any other I/O model can drive it.
 //!
-//! - A [`Decoder`] reads from an input of its own, a [`StreamBuffer`] that a
-//!   session reads what it receives into, and finds pieces of messages as
-//!   [`Event`]s, or whole [`Message`]s, assembled in place when they span
-//!   frames, borrowed from the input, or kept with [`Message::into_owned`]
-//!   as an [`OwnedMessage`], shared where they arrived when large, as
-//!   base-buffer's [`SharedBytes`], and copied when small. It unmasks payload in place, checks text as
-//!   UTF-8 as it arrives, unless told not to, and enforces RFC 6455's rules
-//!   and a message limit, failing with the close code each violation calls
-//!   for.
+//! - A [`Decoder`] reads from an input of its own, a base-buffer
+//!   [`StreamBuffer`](base_buffer::StreamBuffer), handed out as an [`Input`],
+//!   that a session reads what it receives into, and finds pieces of messages
+//!   as [`Event`]s, or whole [`Message`]s, assembled in place when they span
+//!   frames, borrowed from the input, or kept with [`Message::into_owned`] as
+//!   an [`OwnedMessage`], shared where they arrived when large, as
+//!   base-buffer's [`SharedBytes`], and copied when small. It unmasks payload
+//!   in place, checks text as UTF-8 as it arrives, unless told not to, and
+//!   enforces RFC 6455's rules and a message limit, failing with the close code
+//!   each violation calls for.
 //! - An [`Encoder`] writes frame headers, as [`FrameHeader`] values that are
 //!   body data without allocating, for any [`Message`] or
 //!   [`OwnedMessage`].
@@ -45,9 +46,8 @@ pub use input::Input;
 pub use mask::{apply_mask, mask_into};
 pub use message::{Bytes, CloseFrame, Message, OwnedMessage, Sendable, Text};
 
-/// The decoder's input, and the bytes of a message kept beyond the next read,
-/// from base-buffer.
-pub use base_buffer::{SharedBytes, StreamBuffer};
+/// The bytes of a message kept beyond the next read, from base-buffer.
+pub use base_buffer::SharedBytes;
 
 /// Which end of a connection this is. It decides masking: a client masks every
 /// frame it sends and a server none, and each rejects frames masked the other
