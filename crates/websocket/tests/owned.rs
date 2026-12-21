@@ -250,11 +250,11 @@ fn an_owned_message_without_a_header_before_it_is_given_after_one() {
     let kept = message.into_owned();
     assert_eq!(kept.payload().unwrap().as_ptr(), address);
     assert_eq!(written(&kept).concat(), wire);
-    // Copied from anywhere, it is given after the header too.
+    // Copied from anywhere, it is copied with the header before it, and
+    // given as one piece.
     let kept = Message::Binary(Bytes::from(&large[..])).into_owned();
     let segments = written(&kept);
-    assert_eq!(segments.len(), 2);
-    assert_eq!(segments[1], large);
+    assert_eq!(segments, std::slice::from_ref(&wire));
     assert_eq!(received(&segments.concat()), kept);
     // Small, it is copied after the header.
     let text = Message::Text("hi".into());
@@ -486,5 +486,41 @@ fn a_kept_message_ending_a_fragmented_one_is_given_after_its_continuation() {
                 .segments()
                 .any(|segment| segment.as_ptr() == kept.payload().unwrap().as_ptr())
         );
+    }
+}
+
+#[test]
+fn a_message_an_application_builds_is_given_to_each_connection_as_one_piece() {
+    // Kept from the application's own bytes, a large message is copied once
+    // with the header a server sends it with, and every connection is given
+    // that one piece; a small one is copied after its header.
+    let text = "é".repeat(4096);
+    for length in [513, 1024, 1025, 2050, 65536, 1 << 20] {
+        let large = payload(length);
+        for message in [
+            Message::Binary(Bytes::from(&large[..])),
+            Message::Text(Text::from(&text[..length / 2 * 2 % 8192])),
+        ] {
+            let kept = message.into_owned();
+            assert_eq!(kept, message);
+            let mut buffers = [BodyBuffer::new(), BodyBuffer::new()];
+            for buffer in &mut buffers {
+                session::write_message(&mut Encoder::new(Role::Server), &kept, None, buffer);
+            }
+            let [first, second] = &buffers;
+            let pieces = |buffer: &BodyBuffer| -> Vec<(*const u8, usize)> {
+                buffer
+                    .segments()
+                    .map(|segment| (segment.as_ptr(), segment.len()))
+                    .collect()
+            };
+            if kept.payload().unwrap().len() > 1024 {
+                assert_eq!(pieces(first), pieces(second), "{length}");
+                assert_eq!(pieces(first).len(), 1);
+            }
+            let sent: Vec<u8> = first.segments().flatten().copied().collect();
+            assert_eq!(received(&sent), kept);
+            assert_eq!(kept.clone().into_payload(), *kept.payload().unwrap());
+        }
     }
 }

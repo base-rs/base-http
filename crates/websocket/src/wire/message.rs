@@ -56,12 +56,17 @@ impl<'a> Bytes<'a> {
         // borrow it: bytes shorter than its floor were not.
         // Only a data message's bytes come with the input.
         if self.bytes.len() >= SHARED
-            && let Some(input) = self.input
             && let Some(kind) = kind
-            && self.bytes.len() >= input.fence_floor()
-            && let Some(kept) = keep_shared(self.bytes, input, kind)
         {
-            return kept;
+            if let Some(input) = self.input
+                && self.bytes.len() >= input.fence_floor()
+                && let Some(kept) = keep_shared(self.bytes, input, kind)
+            {
+                return kept;
+            }
+            if self.bytes.len() > GIVEN_COPIED {
+                return copy_framed(self.bytes, kind);
+            }
         }
         (SharedBytes::copy_from_slice(self.bytes), 0, None)
     }
@@ -82,6 +87,22 @@ const HEAD: usize = GIVEN_COPIED + 1;
 // Bytes shorter than this are never fenced, and so copied when kept without
 // asking the input; the input decides for longer ones.
 const SHARED: usize = 512;
+
+// Copy the large bytes of a data message of `kind` that the input does not
+// share, as an application's own are, once, with the header a server sends
+// them with before them, so that sent to many connections they are given to
+// each as one piece, as a message the input shares with its header is,
+// rather than after a header each connection's buffer copies and freezes,
+// an allocation for each connection.
+#[inline(never)]
+fn copy_framed(bytes: &[u8], kind: MessageKind) -> Kept {
+    let header = FrameHeader::new(true, opcode(kind), bytes.len(), None);
+    let header = header.as_ref();
+    let mut framed = Vec::with_capacity(header.len() + bytes.len());
+    framed.extend_from_slice(header);
+    framed.extend_from_slice(bytes);
+    (SharedBytes::from(framed), header.len() as u8, None)
+}
 
 // Keep large bytes of the input, as `Bytes::keep` does: the header the
 // decoder writes before a large data message it fences is the one a server
@@ -320,7 +341,11 @@ impl<'a> Message<'a> {
     /// The message kept beyond the borrow it came with: a data message's
     /// payload shared where it arrived, without a copy, when it is large, at
     /// least 512 bytes and half of the input's storage, and copied into a
-    /// block of its own otherwise; a control frame's copied.
+    /// block of its own otherwise, as the bytes of a message an application
+    /// builds are; a control frame's copied. A data message of more than
+    /// 1 KiB is copied with the header a server sends it with before it, so
+    /// that [`session::write_message`](crate::session::write_message) gives
+    /// it to many connections as one piece, which none of them copies.
     #[inline]
     pub fn into_owned(self) -> OwnedMessage {
         let (kind, payload, code, data) = match self {

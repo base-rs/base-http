@@ -90,10 +90,13 @@ pub fn try_read<B: ReadableBody>(
 /// [`Message::into_owned`] and sent to many connections costs each a count,
 /// and a body writer sends header and payload together, in one vectored
 /// write: kept as a server received it, it is given with the header a
-/// server sends it with, which the decoder wrote before it, as one piece,
-/// or, reassembled with no room before it, after a block of the header and
-/// its first bytes, or all of them, built the first time it is sent so and
-/// kept with it, neither copied for each connection.
+/// server sends it with, which the decoder wrote before it, as one piece;
+/// built by the application from its own bytes, or copied when kept, it was
+/// copied once with that header before it, and is given as one piece too;
+/// reassembled with no room before it, it is given after a block of the
+/// header and its first bytes, or all of them, built the first time it is
+/// sent so and kept with it; none of it is copied, nor anything allocated,
+/// for each connection.
 /// Anything else is copied after the header, as [`BodyBuffer::give`] copies
 /// a small piece, costing what encoding the header and copying the payload
 /// does. A client masks the payload with `mask`, a new key for each frame,

@@ -32,8 +32,8 @@ use tungstenite::protocol::{Role as TheirRole, WebSocket, WebSocketConfig};
 use crate::{
     session,
     wire::{
-        CloseFrame, DEFAULT_MESSAGE_SIZE_LIMIT, Decoder, Encoder, Event, Message, MessageKind,
-        OwnedMessage, Payload, Role, Sendable,
+        Bytes, CloseFrame, DEFAULT_MESSAGE_SIZE_LIMIT, Decoder, Encoder, Event, Message,
+        MessageKind, OwnedMessage, Payload, Role, Sendable, Text,
     },
 };
 
@@ -75,6 +75,28 @@ impl Kept {
         assert_eq!(owned.payload().map(<[u8]>::to_vec), payload);
         assert_eq!(owned, message);
         sent(&owned, message);
+        // Built again from its own bytes, as an application builds what it
+        // broadcasts: equal, received as it was, and, large, held with the
+        // header a server sends it with, so that it is sent as one piece.
+        if let Some(bytes) = &payload {
+            let built = match message {
+                Message::Text(_) => Message::Text(Text::from(utf8(
+                    str::from_utf8(bytes).expect("checked text"),
+                ))),
+                Message::UncheckedText(_) => Message::UncheckedText(Bytes::from(&bytes[..])),
+                Message::Binary(_) => Message::Binary(Bytes::from(&bytes[..])),
+                // Control frames, copied when kept however they were made.
+                other => other,
+            };
+            let built = built.into_owned();
+            assert_eq!(built, message);
+            sent(&built, message);
+            let framed = built.shared().1 != 0;
+            assert_eq!(
+                framed,
+                built.kind().is_some() && bytes.len() > crate::session::GIVEN_COPIED
+            );
+        }
         // Counted when shared where it arrived, with the header before it
         // or kept apart, so that tests can tell the oracle reached sharing.
         let at = |payload: Option<&[u8]>| {
