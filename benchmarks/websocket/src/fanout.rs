@@ -11,9 +11,9 @@
 //!   and each connection is given its payload without a copy, after a
 //!   header of its own, with `session::write_message`.
 //! - **assembled**: as **shared**, for a message the server received in
-//!   four fragments, the first of at most 100 bytes, with nothing before
-//!   them in its input, so that it is given after a block of its header and
-//!   first bytes, kept apart once, or in it, up to 2049 bytes.
+//!   four fragments with nothing before them in its input, so that it is
+//!   given after a block of its header and first bytes, kept apart once, or
+//!   in it, up to 2049 bytes.
 //! - **built**: as **shared**, for a message the server made itself, from
 //!   its own bytes, kept with `Message::into_owned`, as a broadcast is.
 //! - **direct**: each connection encodes a header and copies the owned
