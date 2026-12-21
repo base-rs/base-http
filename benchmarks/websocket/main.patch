@@ -154,10 +154,10 @@ index d19cb6e1..7f534157 100644
  fastwebsockets = { version = "=0.10.0", default-features = false }
 diff --git a/src/fanout.rs b/src/fanout.rs
 new file mode 100644
-index 00000000..f0309924
+index 00000000..1785e035
 --- /dev/null
 +++ b/src/fanout.rs
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,146 @@
 +// Released under the MIT License.
 +// Copyright, 2026, by Samuel Williams.
 +
@@ -171,8 +171,9 @@ index 00000000..f0309924
 +//!   and each connection is given its payload without a copy, after a
 +//!   header of its own, with `session::write_message`.
 +//! - **assembled**: as **shared**, for a message the server received in
-+//!   four fragments with nothing before them in its input, so that it is
-+//!   given after a block of its header and first bytes, kept apart once.
++//!   four fragments, the first of at most 100 bytes, with nothing before
++//!   them in its input, so that it is given after a block of its header and
++//!   first bytes, kept apart once, or in it, up to 2049 bytes.
 +//! - **built**: as **shared**, for a message the server made itself, from
 +//!   its own bytes, kept with `Message::into_owned`, as a broadcast is.
 +//! - **direct**: each connection encodes a header and copies the owned
@@ -228,7 +229,9 @@ index 00000000..f0309924
 +static ALLOCATOR: Counting = Counting;
 +
 +const MODES: [&str; 5] = ["shared", "assembled", "built", "direct", "copy"];
-+const SIZES: [usize; 5] = [16, 125, 1024, 65536, 1048576];
++// 2049 and 2050 bytes, either side of where an assembled message stops
++// being sent whole in its block.
++const SIZES: [usize; 7] = [16, 125, 1024, 2049, 2050, 65536, 1048576];
 +const RECIPIENTS: [usize; 3] = [1, 16, 256];
 +
 +fn main() {

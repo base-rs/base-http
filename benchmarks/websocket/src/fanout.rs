@@ -11,8 +11,9 @@
 //!   and each connection is given its payload without a copy, after a
 //!   header of its own, with `session::write_message`.
 //! - **assembled**: as **shared**, for a message the server received in
-//!   four fragments with nothing before them in its input, so that it is
-//!   given after a block of its header and first bytes, kept apart once.
+//!   four fragments, the first of at most 100 bytes, with nothing before
+//!   them in its input, so that it is given after a block of its header and
+//!   first bytes, kept apart once, or in it, up to 2049 bytes.
 //! - **built**: as **shared**, for a message the server made itself, from
 //!   its own bytes, kept with `Message::into_owned`, as a broadcast is.
 //! - **direct**: each connection encodes a header and copies the owned
@@ -68,7 +69,9 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 const MODES: [&str; 5] = ["shared", "assembled", "built", "direct", "copy"];
-const SIZES: [usize; 5] = [16, 125, 1024, 65536, 1048576];
+// 2049 and 2050 bytes, either side of where an assembled message stops
+// being sent whole in its block.
+const SIZES: [usize; 7] = [16, 125, 1024, 2049, 2050, 65536, 1048576];
 const RECIPIENTS: [usize; 3] = [1, 16, 256];
 
 fn main() {

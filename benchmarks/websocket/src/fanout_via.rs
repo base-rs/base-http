@@ -79,8 +79,15 @@ impl Connections {
 fn received(payload: &[u8], assembled: bool) -> OwnedMessage {
     const KEY: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
     let mut encoder = Encoder::new(Role::Client);
+    // Assembled, a first fragment of at most 100 bytes, whose header is 2
+    // bytes, leaves no room before the message for the header a server sends
+    // it with, so that one of more than 1 KiB is sent after the block kept
+    // apart; the rest follows in three fragments.
     let pieces: Vec<&[u8]> = if assembled {
-        payload.chunks(payload.len().div_ceil(4).max(1)).collect()
+        let (first, rest) = payload.split_at(payload.len().min(100));
+        std::iter::once(first)
+            .chain(rest.chunks(rest.len().div_ceil(3).max(1)))
+            .collect()
     } else {
         vec![payload]
     };
