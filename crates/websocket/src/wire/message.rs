@@ -501,15 +501,14 @@ impl OwnedMessage {
 
     // For a data message of more than `GIVEN_COPIED` bytes, shared where it
     // arrived without the header a server sends it with before it: that
-    // header and the
-    // payload's first `HEAD` bytes, or all of them when the rest would be no
-    // more than `GIVEN_COPIED`, copied once, the first time it is sent so,
-    // and kept with the message, so that sending it to many connections gives
-    // each this block and the rest of the payload, neither copied for each
-    // connection, and shared by its clones. Built on first use, so keeping
-    // such a message costs only an empty cell for it, and a client, which
-    // masks, never fills it. `None` for anything else. `kind` is the
-    // message's own.
+    // header and the payload's first `HEAD` bytes, or all of them when the
+    // rest would be no more than `GIVEN_COPIED`, copied once, the first time
+    // it is sent so, and kept with the message, so that sending it to many
+    // connections gives each this block and the rest of the payload, neither
+    // copied for each connection, and shared by its clones. Built on first
+    // use, so keeping such a message costs only an empty cell for it, and a
+    // client, which masks, never fills it. `None` for anything else. `kind`
+    // is the message's own.
     pub(crate) fn apart(&self, kind: MessageKind) -> Option<&SharedBytes> {
         let payload = &self.payload;
         Some(self.apart.as_ref()?.get_or_init(|| {

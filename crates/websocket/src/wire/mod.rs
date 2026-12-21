@@ -30,7 +30,7 @@
 
 mod close;
 mod decoder;
-mod encoder;
+pub(crate) mod encoder;
 mod error;
 mod frame;
 mod input;

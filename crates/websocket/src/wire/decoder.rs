@@ -352,24 +352,23 @@ impl Decoder {
         Input::new(self.buffer().0)
     }
 
-    // Whether the input keeps little beyond the message bytes it holds: the
-    // held bytes, the consumed bytes after them, which `settle` keeps no
-    // longer than the held bytes or the read size, an incomplete header or
-    // control frame. The oracle checks
-    // it whenever more input is needed.
     // Whether text is checked now, rather than from the next message.
     #[cfg(any(test, fuzzing))]
     pub(crate) fn checks_text_now(&self) -> bool {
         self.validate
     }
 
+    // Whether the input keeps little beyond the message bytes it holds: the
+    // held bytes, the consumed bytes after them, which `settle` keeps no
+    // longer than the held bytes or the read size, an incomplete header or
+    // control frame. The oracle checks it whenever more input is needed,
+    // after a decode that did not fail.
     #[cfg(any(test, fuzzing))]
     pub(crate) fn retains_little(&self) -> bool {
         let bound = self.held
             + self.held.max(self.input.read_size())
             + super::frame::HEADER_SIZE_LIMIT
             + CONTROL_PAYLOAD_SIZE_LIMIT;
-        // Asked after a decode that did not fail.
         self.state == State::Closed || self.input.len() <= bound
     }
 

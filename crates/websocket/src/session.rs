@@ -32,7 +32,7 @@ use base_scheduler::Cancellation;
 
 use crate::wire::{
     ClosePayload, Decoder, Encoder, FrameHeader, Message, MessageKind, OwnedMessage, Sendable,
-    apply_mask, message::Token,
+    apply_mask, encoder::opcode, message::Token,
 };
 
 /// Read once from `body` into `decoder`'s input, waiting until the body adds
@@ -169,7 +169,11 @@ fn give(header: &FrameHeader, kind: MessageKind, owned: &OwnedMessage, buffer: &
         return;
     }
     let header = header.as_ref();
+    // The block holds the header a server sends the whole message with,
+    // which a continuation's is not: asked only then, it is never built for
+    // a send it cannot serve.
     if framed == 0
+        && header[0] == 0x80 | opcode(kind)
         && let Some(apart) = owned.apart(kind)
         && apart.starts_with(header)
     {

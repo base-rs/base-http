@@ -944,9 +944,18 @@ fn leak(decoder: &mut Decoder, body: &mut Fed) {
 /// them, and then changes a byte of the buffer it is handed, consumes some of
 /// it, clears it or swaps its storage for other bytes, or waits, and is
 /// leaked, never returning the storage it was lent.
-pub(crate) fn hostile(input: &[u8]) {
+// What a hostile run saw: the code it failed with, if it did, and the text
+// messages it decoded with checking in effect.
+#[derive(Debug, Default)]
+pub(crate) struct Hostile {
+    pub failed: Option<crate::wire::CloseCode>,
+    pub checked: usize,
+}
+
+pub(crate) fn hostile(input: &[u8]) -> Hostile {
+    let mut run = Hostile::default();
     let [choice, rest @ ..] = input else {
-        return;
+        return run;
     };
     let mut rest: &[u8] = rest;
     let role = if choice & 1 == 0 {
@@ -1003,6 +1012,7 @@ pub(crate) fn hostile(input: &[u8]) {
                 assert!(!checking || !matches!(message, Message::UncheckedText(_)));
                 if let Message::Text(text) = &message {
                     utf8(text);
+                    run.checked += usize::from(checking);
                 }
                 if keeps {
                     let payload = payload_of(&message);
@@ -1010,8 +1020,9 @@ pub(crate) fn hostile(input: &[u8]) {
                 }
                 ControlFlow::<()>::Continue(())
             });
-            if result.is_err() {
-                return;
+            if let Err(error) = result {
+                run.failed = Some(error.code());
+                return run;
             }
             kept.check();
             continue;
@@ -1028,7 +1039,10 @@ pub(crate) fn hostile(input: &[u8]) {
             match found {
                 Ok(true) => {}
                 Ok(false) => break,
-                Err(_) => return,
+                Err(error) => {
+                    run.failed = Some(error.code());
+                    return run;
+                }
             }
             if let Some(Event::Data(data)) = decoder.event() {
                 assert!(!checking || !matches!(data.payload, Payload::UncheckedText(_)));
@@ -1040,6 +1054,7 @@ pub(crate) fn hostile(input: &[u8]) {
                 assert!(!checking || !matches!(message, Message::UncheckedText(_)));
                 if let Message::Text(text) = &message {
                     utf8(text);
+                    run.checked += usize::from(checking);
                 }
                 if keeps {
                     let payload = payload_of(&message);
@@ -1049,6 +1064,7 @@ pub(crate) fn hostile(input: &[u8]) {
         }
         kept.check();
     }
+    run
 }
 
 #[cfg(test)]
@@ -1274,18 +1290,51 @@ mod tests {
     #[test]
     fn hostile_seeds_turn_checking_on_and_share_large_messages() {
         // The hostile target's seeds that turn checking on during a message
-        // and keep messages large enough to be shared, as the fuzzer starts.
-        for seed in [
-            &include_bytes!("../fuzz/seeds/hostile/checking-turned-on-during-a-message")[..],
-            include_bytes!("../fuzz/seeds/hostile/checking-turned-on-after-batches"),
-            include_bytes!("../fuzz/seeds/hostile/large-kept-checking-turned-on"),
-            include_bytes!("../fuzz/seeds/hostile/large-kept"),
-        ] {
-            SHARED.with(|shared| shared.set([0; 4]));
-            hostile(seed);
-            let counts = SHARED.with(|shared| shared.get());
-            if seed.len() > 512 {
-                assert!(counts.iter().sum::<usize>() > 0, "{counts:?}");
+        // and keep messages large enough to be shared, as the fuzzer starts:
+        // what arrived unchecked stays so, what follows is checked, failing
+        // on text that is not UTF-8, and large messages kept are shared with
+        // the header before them, or after the block kept apart.
+        use crate::wire::CloseCode;
+        let seeds: [(&[u8], Option<CloseCode>, bool, usize); 5] = [
+            (
+                include_bytes!("../fuzz/seeds/hostile/checking-turned-on-during-a-message"),
+                Some(CloseCode::INVALID_DATA),
+                false,
+                4,
+            ),
+            (
+                include_bytes!("../fuzz/seeds/hostile/checking-turned-on-after-batches"),
+                Some(CloseCode::INVALID_DATA),
+                false,
+                4,
+            ),
+            (
+                include_bytes!("../fuzz/seeds/hostile/large-kept-checking-turned-on"),
+                None,
+                true,
+                1,
+            ),
+            (
+                include_bytes!("../fuzz/seeds/hostile/large-kept"),
+                None,
+                true,
+                1,
+            ),
+            (
+                include_bytes!("../fuzz/seeds/hostile/large-kept-at-the-front"),
+                None,
+                false,
+                2,
+            ),
+        ];
+        for (seed, failed, checked, shared) in seeds {
+            SHARED.with(|counts| counts.set([0; 4]));
+            let run = hostile(seed);
+            let counts = SHARED.with(|counts| counts.get());
+            assert_eq!(run.failed, failed, "{run:?}");
+            assert_eq!(run.checked > 0, checked, "{run:?}");
+            if shared < 4 {
+                assert!(counts[shared] > 0, "{counts:?}");
             }
         }
     }
