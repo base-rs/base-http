@@ -437,9 +437,9 @@ where
     }
     let options = Options {
         pool: base_pool::Options {
-            max_resources: args.concurrency * 2,
-            max_constructing: args.concurrency,
-            max_waiters: args.concurrency * 4,
+            resource_count_limit: args.concurrency * 2,
+            construction_count_limit: args.concurrency,
+            waiter_count_limit: args.concurrency * 4,
         },
         request_count_limit: args.concurrency * 4,
         ..Default::default()
@@ -615,9 +615,9 @@ fn main() -> Result<()> {
             .block_on(server(&args)),
         "proxy" => {
             let scheduler = Arc::new(NativeScheduler::with_options(NativeOptions {
-                workers: 1,
-                threads: 1,
-                capacity: 1024,
+                worker_count: 1,
+                blocking_operation_thread_count: 1,
+                blocking_operation_queue_length_limit: 1023,
                 timer_capacity: 1024,
                 stall_rescue: true,
             })?);
@@ -652,11 +652,11 @@ fn main() -> Result<()> {
                 .contains(&args.implementation.as_str()) =>
         {
             let scheduler = Arc::new(NativeScheduler::with_options(NativeOptions {
-                workers: 1,
-                threads: 1,
-                capacity: 1024,
+                worker_count: 1,
+                blocking_operation_thread_count: 1,
+                blocking_operation_queue_length_limit: 1023,
                 timer_capacity: 1024,
-                // Keep stall rescue on, the 0.5 default, so the benchmark measures what users get. base-scheduler suggests turning it off for benchmarks, but on the hello benchmark its monitor thread used no CPU ticks over about 1.1 million requests.
+                // Keep stall rescue on, the default, so the benchmark measures what users get. base-scheduler suggests turning it off for benchmarks, but on the hello benchmark its monitor thread used no CPU ticks over about 1.1 million requests.
                 stall_rescue: true,
             })?);
             let result = if args.spawned && args.implementation != "base-connection" {

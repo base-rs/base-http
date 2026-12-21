@@ -51,7 +51,7 @@ impl<S> Scheduler for S where
 /// Run `work` with a fresh two-worker Native scheduler, then shut it down, also when `work` panics, before propagating the panic.
 pub fn native<T>(work: impl FnOnce(&NativeScheduler) -> T) -> T {
     let scheduler = NativeScheduler::with_options(NativeOptions {
-        workers: 2,
+        worker_count: 2,
         ..Default::default()
     })
     .expect("construct a Native scheduler");

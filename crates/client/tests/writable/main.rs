@@ -955,7 +955,7 @@ fn native_echo(tls: Option<bool>) {
                     endpoint,
                     Options {
                         pool: base_pool::Options {
-                            max_resources: 1,
+                            resource_count_limit: 1,
                             ..Default::default()
                         },
                         ..Default::default()
@@ -1363,7 +1363,7 @@ fn established_http1_runs_without_polling_client_driver() {
                     Endpoint::new(address),
                     Options {
                         pool: base_pool::Options {
-                            max_resources: 1,
+                            resource_count_limit: 1,
                             ..Default::default()
                         },
                         ..Default::default()

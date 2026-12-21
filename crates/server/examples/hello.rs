@@ -75,7 +75,7 @@ where
 // `--spawned` runs each connection as its own task, on both workers; otherwise connections interleave on whichever worker polls the server.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scheduler = NativeScheduler::with_options(NativeOptions {
-        workers: 2,
+        worker_count: 2,
         ..Default::default()
     })?;
     let once = std::env::args().any(|arg| arg == "--once");

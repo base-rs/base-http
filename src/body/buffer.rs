@@ -184,8 +184,8 @@ impl BodyBuffer {
 
     /// All the data as one contiguous slice, mutable: the own data in place,
     /// after copying any given data into the own storage before it. The own
-    /// storage keeps its pool, and grows as reads would, so it returns to its
-    /// read size once emptied.
+    /// storage keeps its pool and grows as reads would; base-buffer returns
+    /// grown storage to the read size once it is no longer needed.
     pub fn data_mut(&mut self) -> &mut [u8] {
         if !self.given.is_empty() {
             // Own data follows given data only when read after it was given,

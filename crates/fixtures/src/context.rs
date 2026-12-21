@@ -353,7 +353,7 @@ impl<H: for<'h> Handler<'h, ServerContext> + Send + Sync + 'static> ServerFixtur
         test: impl AsyncFnOnce(&Context<'_, NativeScheduler, H>) -> T,
     ) -> T {
         let options = NativeOptions {
-            workers: 2,
+            worker_count: 2,
             ..Default::default()
         };
         shared_native(options, |scheduler| self.run_spawned_on(scheduler, test))

@@ -38,9 +38,9 @@ pub(super) async fn run(args: &Args) -> Result<serde_json::Value> {
         _ => return Err("pool role expects pool or pool-observed".into()),
     };
     let pool = MultiplexPool::new(base_pool::Options {
-        max_resources: args.concurrency,
-        max_constructing: args.concurrency,
-        max_waiters: args.concurrency,
+        resource_count_limit: args.concurrency,
+        construction_count_limit: args.concurrency,
+        waiter_count_limit: args.concurrency,
     })?;
     let cancel = Cancellation::never();
     let mut active = Vec::with_capacity(args.concurrency);

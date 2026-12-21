@@ -12,7 +12,7 @@ use base_scheduler::{
     BufferPool, BufferPoolOptions, BufferPooling, Cancellation, Cancelled, Clock, IoBuf,
     IoBufSequence, IoBufSequenceMut, OperationError, OperationResult, SocketAddress, SocketClose,
     SocketConnect, SocketDomain, SocketGetOption, SocketOpen, SocketOperation, SocketProtocol,
-    SocketRecvFlags, SocketRecvResult, SocketSendFlags, SocketSetOption, SocketStreamReader,
+    SocketReceiveFlags, SocketReceiveResult, SocketSendFlags, SocketSetOption, SocketStreamReader,
     SocketStreamReading, SocketStreamWriter, SocketStreamWriting, SocketType, TcpNoDelay,
 };
 use base_scheduler_native::{NativeScheduler, NativeSocket};
@@ -88,7 +88,7 @@ where
 {
     let options = Options {
         pool: base_pool::Options {
-            max_resources: 1,
+            resource_count_limit: 1,
             ..Default::default()
         },
         ..Default::default()
@@ -373,18 +373,18 @@ impl<R: SocketStreamReader> SocketStreamReader for FaultReader<R> {
     fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> impl Future<Output = OperationResult<SocketRecvResult>> + Send {
+    ) -> impl Future<Output = OperationResult<SocketReceiveResult>> + Send {
         self.inner
             .read_vectored_with_flags(buffers, flags, cancellation)
     }
     fn read_owned_vectored<Buffers: IoBufSequenceMut>(
         &mut self,
         buffers: Buffers,
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> impl Future<Output = (OperationResult<SocketRecvResult>, Buffers)> + Send {
+    ) -> impl Future<Output = (OperationResult<SocketReceiveResult>, Buffers)> + Send {
         self.inner.read_owned_vectored(buffers, flags, cancellation)
     }
     async fn close(&mut self) -> io::Result<()> {
@@ -621,7 +621,7 @@ fn driver_shutdown_during_establishment_closes_the_late_connection() {
         // Setting TCP_NODELAY would add a wait between connecting and constructing the codecs.
         let options = Options {
             pool: base_pool::Options {
-                max_resources: 1,
+                resource_count_limit: 1,
                 ..Default::default()
             },
             tcp_nodelay: false,

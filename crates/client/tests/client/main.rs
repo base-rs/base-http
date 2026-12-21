@@ -422,7 +422,7 @@ fn cancelled_pool_waiter_does_not_cancel_occupied_connection() {
     });
     let scheduler = NativeScheduler::new().unwrap();
     let mut options = Options::default();
-    options.pool.max_resources = 1;
+    options.pool.resource_count_limit = 1;
     run(&scheduler, address, options, async |client| {
         let mut response = client
             .call(
@@ -723,7 +723,7 @@ fn known_empty_responses_are_ready_and_reusable_without_body_reads() {
     });
     let scheduler = NativeScheduler::new().unwrap();
     let mut options = Options::default();
-    options.pool.max_resources = 1;
+    options.pool.resource_count_limit = 1;
     run(&scheduler, address, options, async |client| {
         for _ in 0..2 {
             let response = client
@@ -745,7 +745,7 @@ fn known_empty_responses_are_ready_and_reusable_without_body_reads() {
 fn failed_construction_releases_capacity_and_preserves_client_admission() {
     let scheduler = NativeScheduler::new().unwrap();
     let mut options = Options::default();
-    options.pool.max_resources = 1;
+    options.pool.resource_count_limit = 1;
     // TCP destination port zero cannot designate a listening endpoint.
     run(
         &scheduler,

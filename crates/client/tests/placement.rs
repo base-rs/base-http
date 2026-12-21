@@ -32,9 +32,9 @@ fn scheduler() -> NativeScheduler {
     scheduler_with(2)
 }
 
-fn scheduler_with(workers: usize) -> NativeScheduler {
+fn scheduler_with(worker_count: usize) -> NativeScheduler {
     NativeScheduler::with_options(NativeOptions {
-        workers,
+        worker_count,
         ..Default::default()
     })
     .unwrap()
@@ -134,7 +134,7 @@ fn spawned_connections_progress_in_parallel() -> (usize, usize) {
     // Every call builds its own connection at once, rather than waiting for another's.
     let client_options = base_http_client::Options {
         pool: base_pool::Options {
-            max_constructing: CONNECTIONS,
+            construction_count_limit: CONNECTIONS,
             ..Default::default()
         },
         ..Default::default()

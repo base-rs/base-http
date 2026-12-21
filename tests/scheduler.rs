@@ -81,9 +81,9 @@ fn file_body_uses_a_bound_reader_with_separate_async_cleanup() {
     let path = directory.path().join("body");
     std::fs::write(&path, b"abcdefgh").unwrap();
     let scheduler = NativeScheduler::with_options(NativeOptions {
-        workers: 2,
-        threads: 1,
-        capacity: 2,
+        worker_count: 2,
+        blocking_operation_thread_count: 1,
+        blocking_operation_queue_length_limit: 1,
         ..Default::default()
     })
     .unwrap();

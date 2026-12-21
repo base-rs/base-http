@@ -1,6 +1,6 @@
 # Base HTTP Client
 
-An endpoint-scoped HTTP client, inspired by Socketry's `Async::HTTP::Client`. It uses the `base-pool 0.5` multiplex pool with capacity one for HTTP/1 connections. The API is experimental.
+An endpoint-scoped HTTP client, inspired by Socketry's `Async::HTTP::Client`. It uses the `base-pool 0.7` multiplex pool with capacity one for HTTP/1 connections. The API is experimental.
 
 `Client::new(&scheduler, Endpoint::new(address), options)` returns a request handle and an explicit `Driver`. `driver.run(&scheduler, &lifetime)` polls the client's connections within that future; pass a scope of the scheduler's scoped spawn instead of the scheduler to run each connection's driver as its own task. Poll the driver concurrently with calls and application body consumers. The connection retains transport directions, framing state and reusable codec buffers. The driver supervises dialing, uploads that outlive their call, TLS progress and retirement. The client provides `call`, which takes a request with a body to pull from, and direct writable `open`; both run in the calling task, and clones share one endpoint pool. The client also implements `base-http`'s shared request interface, `Handler`, for a `ClientContext`, so middleware written for any context wraps it.
 

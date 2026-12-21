@@ -121,7 +121,7 @@ fn forwarding(response_bytes: usize) {
                 let mut byte = [0]; assert_eq!(stream.read(&mut byte).unwrap(), 0);
             });
             let (client, driver) = Client::new(&scheduler, Endpoint::new(upstream_address), Options {
-                pool: base_pool::Options { max_resources: 1, ..Default::default() }, ..Default::default()
+                pool: base_pool::Options { resource_count_limit: 1, ..Default::default() }, ..Default::default()
             }).unwrap();
             let proxy = async {
                 let (socket, _) = scheduler.socket_accept(&listener, &lifetime).await.unwrap();

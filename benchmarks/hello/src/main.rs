@@ -27,7 +27,7 @@ mod raw;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const BODY: &[u8] = b"Hello, world!";
 const CONNECTION_COUNT_LIMIT: usize = 1024;
-// Keep Native's stall rescue on, the 0.5 default, so the benchmark measures what users get. base-scheduler suggests turning it off for benchmarks, but on this benchmark its monitor thread used no CPU ticks over about 1.1 million requests.
+// Keep Native's stall rescue on, the default, so the benchmark measures what users get. base-scheduler suggests turning it off for benchmarks, but on this benchmark its monitor thread used no CPU ticks over about 1.1 million requests.
 const STALL_RESCUE: bool = true;
 
 struct Hello;
@@ -156,13 +156,17 @@ fn main() -> Result<()> {
             let scheduler = Arc::new(if backend == "base-native-background" {
                 NativeScheduler::with_selector(
                     base_scheduler_native::ReadinessSelector::with_options(
-                        base_scheduler_selector::SelectorOptions { threads: 1, capacity: CONNECTION_COUNT_LIMIT },
+                        base_scheduler_selector::SelectorOptions {
+                            blocking_operation_thread_count: 1,
+                            blocking_operation_queue_length_limit: CONNECTION_COUNT_LIMIT - 1,
+                        },
                     )?,
-                    base_scheduler_native::NativeExecutorOptions { workers: 1, stall_rescue: STALL_RESCUE, ..Default::default() },
+                    base_scheduler_native::NativeExecutorOptions { worker_count: 1, stall_rescue: STALL_RESCUE, ..Default::default() },
                 )?
             } else {
                 NativeScheduler::with_options(NativeOptions {
-                    workers: 1, threads: 1, capacity: CONNECTION_COUNT_LIMIT, stall_rescue: STALL_RESCUE,
+                    worker_count: 1, blocking_operation_thread_count: 1,
+                    blocking_operation_queue_length_limit: CONNECTION_COUNT_LIMIT - 1, stall_rescue: STALL_RESCUE,
                     ..Default::default()
                 })?
             });
@@ -183,8 +187,9 @@ fn main() -> Result<()> {
         }
         Some(backend @ ("base-native-spawned" | "base-native-spawned-2")) => {
             let scheduler = NativeScheduler::with_options(NativeOptions {
-                workers: if backend == "base-native-spawned-2" { 2 } else { 1 },
-                threads: 1, capacity: CONNECTION_COUNT_LIMIT, stall_rescue: STALL_RESCUE,
+                worker_count: if backend == "base-native-spawned-2" { 2 } else { 1 },
+                blocking_operation_thread_count: 1,
+                blocking_operation_queue_length_limit: CONNECTION_COUNT_LIMIT - 1, stall_rescue: STALL_RESCUE,
                 ..Default::default()
             })?;
             // Spawned connections borrow the options, so they outlive the scope.
@@ -205,12 +210,15 @@ fn main() -> Result<()> {
         Some(backend @ ("base-iouring" | "base-iouring-raw" | "base-iouring-owned-raw" | "base-iouring-owned-connections-raw" | "base-iouring-connections-raw")) => {
             use base_scheduler_iouring::{IoUringOptions, IoUringSelector};
             let (selector, drivers) = IoUringSelector::with_workers(IoUringOptions {
-                capacity: CONNECTION_COUNT_LIMIT,
-                fallback: base_scheduler_selector::SelectorOptions { threads: 1, capacity: CONNECTION_COUNT_LIMIT },
+                request_count_limit: CONNECTION_COUNT_LIMIT,
+                fallback: base_scheduler_selector::SelectorOptions {
+                    blocking_operation_thread_count: 1,
+                    blocking_operation_queue_length_limit: CONNECTION_COUNT_LIMIT - 1,
+                },
                 ..Default::default()
             }, 1)?;
             let scheduler = Arc::new(NativeScheduler::with_drivers(selector, drivers,
-                base_scheduler_native::NativeExecutorOptions { workers: 1, stall_rescue: STALL_RESCUE, ..Default::default() })?);
+                base_scheduler_native::NativeExecutorOptions { worker_count: 1, stall_rescue: STALL_RESCUE, ..Default::default() })?);
             let shared = scheduler.clone();
             let raw = backend.ends_with("-raw");
             let owned_receive = backend.starts_with("base-iouring-owned-");
