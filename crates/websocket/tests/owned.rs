@@ -494,12 +494,14 @@ fn a_message_an_application_builds_is_given_to_each_connection_as_one_piece() {
     // Kept from the application's own bytes, a large message is copied once
     // with the header a server sends it with, and every connection is given
     // that one piece; a small one is copied after its header.
-    let text = "é".repeat(4096);
-    for length in [513, 1024, 1025, 2050, 65536, 1 << 20] {
+    // Text as long as the binary, both sides of the header's 4 and 10 bytes.
+    for length in [513, 1024, 1025, 2050, 65535, 65536, 1 << 20] {
         let large = payload(length);
+        let text = "é".repeat(length / 2) + if length % 2 == 1 { "a" } else { "" };
+        assert_eq!(text.len(), length);
         for message in [
             Message::Binary(Bytes::from(&large[..])),
-            Message::Text(Text::from(&text[..length / 2 * 2 % 8192])),
+            Message::Text(Text::from(&text[..])),
         ] {
             let kept = message.into_owned();
             assert_eq!(kept, message);

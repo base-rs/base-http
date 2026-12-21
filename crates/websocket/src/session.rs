@@ -96,7 +96,9 @@ pub fn try_read<B: ReadableBody>(
 /// reassembled with no room before it, it is given after a block of the
 /// header and its first bytes, or all of them, built the first time it is
 /// sent so and kept with it; none of it is copied, nor anything allocated,
-/// for each connection.
+/// for each connection, unless it is sent as the last fragment of a message
+/// `encoder` is continuing, whose header is a continuation's, written for
+/// each connection.
 /// Anything else is copied after the header, as [`BodyBuffer::give`] copies
 /// a small piece, costing what encoding the header and copying the payload
 /// does. A client masks the payload with `mask`, a new key for each frame,

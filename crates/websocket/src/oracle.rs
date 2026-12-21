@@ -933,6 +933,14 @@ fn leak(decoder: &mut Decoder, body: &mut Fed) {
     unsafe { std::alloc::dealloc(memory, layout) };
 }
 
+// What a hostile run saw: the code it failed with, if it did, and the text
+// messages it decoded with checking in effect.
+#[derive(Debug, Default)]
+pub(crate) struct Hostile {
+    pub failed: Option<crate::wire::CloseCode>,
+    pub checked: usize,
+}
+
 /// Feed a decoder through the session layer from bodies that misbehave as the
 /// fuzzer chooses, checking that whatever they do, the decoder fails with a
 /// protocol error at most, never panics, and offers only UTF-8 as text. The
@@ -944,14 +952,6 @@ fn leak(decoder: &mut Decoder, body: &mut Fed) {
 /// them, and then changes a byte of the buffer it is handed, consumes some of
 /// it, clears it or swaps its storage for other bytes, or waits, and is
 /// leaked, never returning the storage it was lent.
-// What a hostile run saw: the code it failed with, if it did, and the text
-// messages it decoded with checking in effect.
-#[derive(Debug, Default)]
-pub(crate) struct Hostile {
-    pub failed: Option<crate::wire::CloseCode>,
-    pub checked: usize,
-}
-
 pub(crate) fn hostile(input: &[u8]) -> Hostile {
     let mut run = Hostile::default();
     let [choice, rest @ ..] = input else {
