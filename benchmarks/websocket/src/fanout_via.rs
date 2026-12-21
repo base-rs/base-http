@@ -19,7 +19,7 @@ use base_http_websocket::{
 
 /// Whether this build measures `mode`.
 pub fn supports(mode: &str) -> bool {
-    matches!(mode, "shared" | "direct" | "copy")
+    matches!(mode, "shared" | "assembled" | "direct" | "copy")
 }
 
 /// A server's connections, each with its encoder and its buffer.
@@ -47,7 +47,7 @@ impl Connections {
     pub fn send(&mut self, mode: &str, payload: &[u8]) -> usize {
         let direct = mode == "direct";
         if mode != "copy" && self.message.is_none() {
-            self.message = Some(received(payload));
+            self.message = Some(received(payload, mode == "assembled"));
         }
         let message = self.message.as_ref();
         let mut sent = 0;
@@ -73,14 +73,23 @@ impl Connections {
 
 // `payload` as a server receives it from a client and keeps it, to send on:
 // a masked frame decoded, and the message kept with `into_owned`.
-fn received(payload: &[u8]) -> OwnedMessage {
+fn received(payload: &[u8], assembled: bool) -> OwnedMessage {
     const KEY: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
-    let header =
-        Encoder::new(Role::Client).data(MessageKind::Binary, true, payload.len(), Some(KEY));
-    let mut frame = header.as_ref().to_vec();
-    let start = frame.len();
-    frame.extend(payload);
-    apply_mask(&mut frame[start..], KEY, 0);
+    let mut encoder = Encoder::new(Role::Client);
+    let pieces: Vec<&[u8]> = if assembled {
+        payload.chunks(payload.len().div_ceil(4).max(1)).collect()
+    } else {
+        vec![payload]
+    };
+    let mut frame = Vec::new();
+    for (index, piece) in pieces.iter().enumerate() {
+        let fin = index + 1 == pieces.len();
+        let header = encoder.data(MessageKind::Binary, fin, piece.len(), Some(KEY));
+        frame.extend(header.as_ref());
+        let start = frame.len();
+        frame.extend(*piece);
+        apply_mask(&mut frame[start..], KEY, 0);
+    }
     let mut decoder = Decoder::new(Role::Server).with_message_size_limit(usize::MAX);
     decoder.input().adopt(frame);
     let message = decoder
