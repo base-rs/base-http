@@ -30,7 +30,8 @@ nothing (`f7d57475`).
 | 1dd35a14 | text-kept/65536 | 25,006.7 | 29,104.9 | 12.81 |
 | one call (f7d57475) | text-kept/65536 | 25,029.3 | 29,330.8 | 13.26 |
 
-Counted by callgrind over the measured loop alone, the one call costs keeps of
-512 bytes or more 22–24 instructions more than `1dd35a14`; the whole-process
-counts above also include each build's setup, which differs between these
-builds' harnesses.
+The one call costs a keep of 512 bytes to 1 KiB about 24 instructions over
+`1dd35a14`, as the binary-kept/1024 rows show. Over 1 KiB, a message the input
+does not share, as the 16 KiB ones here are not, takes the framed copy, a
+vector and the `Arc` that keeps it, two allocations where `1dd35a14` made one,
+which accounts for the 220 more instructions at 16 KiB.
