@@ -14,12 +14,12 @@ use std::{hint::black_box, io::IoSlice, os::fd::AsRawFd};
 use base_http::body::BodyBuffer;
 use base_http_websocket::{
     session,
-    wire::{Decoder, Encoder, MessageKind, OwnedMessage, Role, apply_mask},
+    wire::{Decoder, Encoder, Message, MessageKind, OwnedMessage, Role, apply_mask},
 };
 
 /// Whether this build measures `mode`.
 pub fn supports(mode: &str) -> bool {
-    matches!(mode, "shared" | "assembled" | "direct" | "copy")
+    matches!(mode, "shared" | "assembled" | "built" | "direct" | "copy")
 }
 
 /// A server's connections, each with its encoder and its buffer.
@@ -47,7 +47,10 @@ impl Connections {
     pub fn send(&mut self, mode: &str, payload: &[u8]) -> usize {
         let direct = mode == "direct";
         if mode != "copy" && self.message.is_none() {
-            self.message = Some(received(payload, mode == "assembled"));
+            self.message = Some(match mode {
+                "built" => Message::Binary(payload.into()).into_owned(),
+                _ => received(payload, mode == "assembled"),
+            });
         }
         let message = self.message.as_ref();
         let mut sent = 0;

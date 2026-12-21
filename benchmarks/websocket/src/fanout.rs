@@ -13,6 +13,8 @@
 //! - **assembled**: as **shared**, for a message the server received in
 //!   four fragments with nothing before them in its input, so that it is
 //!   given after a block of its header and first bytes, kept apart once.
+//! - **built**: as **shared**, for a message the server made itself, from
+//!   its own bytes, kept with `Message::into_owned`, as a broadcast is.
 //! - **direct**: each connection encodes a header and copies the owned
 //!   message's payload, read from it, into its buffer, as an application
 //!   would without `write_message`, which it costs no less than.
@@ -65,7 +67,7 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-const MODES: [&str; 4] = ["shared", "assembled", "direct", "copy"];
+const MODES: [&str; 5] = ["shared", "assembled", "built", "direct", "copy"];
 const SIZES: [usize; 5] = [16, 125, 1024, 65536, 1048576];
 const RECIPIENTS: [usize; 3] = [1, 16, 256];
 

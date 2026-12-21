@@ -713,6 +713,27 @@ Decided by the user on 2026-12-21, on fragmented text of 1 KiB, 34 instructions 
 
 **Measured** on hana, aligned builds, five alternating runs, in [`results/lazy-20261221`](../benchmarks/websocket/results/lazy-20261221), this build (`r18`, `r18b` by `decode_messages`) against `r12`, `r17`, `r5`, the floor and `main`; results below.
 
+### Messages an application builds, sent as one piece
+
+Asked by the user on 2026-12-21: a server broadcasting a message it built itself is the commonest fan-out, and the goal is fan-out without a copy or an allocation for each connection. An `OwnedMessage` is made only by `Message::into_owned`; an application builds one from a borrowed `Message` over its own bytes, which `into_owned` copies, since the crate has no constructor that adopts a `Vec<u8>`, `String` or `SharedBytes`. Such a copy had nothing before it, so `session::write_message` wrote the header into each connection's body buffer and gave the payload after it, and the buffer, given a piece after its own data, froze the header into storage of its own: one allocation for each connection, 42 ns a connection against 28 ns for a message kept with its header.
+
+Now `into_owned` copies a data message of more than 1 KiB that the input does not share, an application's as well as a large decoded one below the input's sharing floor, once, with the header a server sends it with before it, as the decoder writes it before a message it fences, so that it is given to every connection as one piece. Small keeps are not touched: the copy is taken only past the test for 512 bytes keeping already made.
+
+Every way a message reaches `write_message`, as a server sends it, and what each connection pays:
+
+| How the message was made | Sent as | Each connection |
+| --- | --- | --- |
+| Decoded and kept, large, shared with the header the decoder wrote before it | one piece | a count, no allocation |
+| Decoded and kept, reassembled at the input's front, shared without room for the header | the block of header and first 1025 bytes, filled on the first send, then the rest, or the block alone up to 2049 bytes | two counts, no allocation |
+| Kept from the application's own bytes, or decoded and copied when kept, of more than 1 KiB | one piece, copied once with the header | a count, no allocation |
+| Any owned message of 1 KiB or less | header and payload copied into the buffer, which copies pieces this small | a copy of at most 1 KiB, no allocation |
+| A borrowed `Message`, sent without `into_owned` | header and payload copied into the buffer | a copy of the payload |
+| Sent by a client, masked | header and masked payload copied | a copy of the payload |
+
+**Measured** locally, on an unaligned build, fan-out of an application's message to 1, 16 and 256 connections (`built`, added to the [fan-out benchmark](../benchmarks/websocket/src/fanout.rs)): 28.0, 28.2 and 27.6 ns a connection and no allocation at 64 KiB, and 30.7, 35.0 and 30.3 ns at 1 MiB, against 42 ns and one allocation before; a decoded message kept with its header, `shared`, takes 30–32 ns. Keeping, measured by callgrind over the session benchmark's loop: 2 instructions fewer for messages of 16 and 125 bytes, 6 more, 0.3%, at 1 KiB, and unchanged at 16 and 64 KiB, which are shared. Building the message costs, once, what copying it into a vector and keeping that vector behind an `Arc` does: 29 ns for 2 KiB, 75 ns for 16 KiB and 723 ns for 64 KiB, against 16, 61 and 665 ns for the plain copy, which every connection's saved allocation, about 14 ns, repays from the first. A copy of the header and the bytes into one block of base-buffer's, measured with a function base-buffer does not have, would save 9 ns of that, at 2 and 16 KiB; it is left for a later base-buffer release.
+
+The oracle builds every message it keeps again from its own bytes and checks that it is equal, is received as it was when sent, and, larger than 1 KiB, is held with its header. A constructor that adopts the application's vector, without the copy, would need the header room before the bytes, which a vector does not have, or the block kept apart that reassembled messages are sent after; it is not added, as it would add to the interface.
+
 ### Not taken: small payloads held in the message
 
 An `OwnedMessage` holding a payload of at most 125 bytes in itself, without an allocation, 136 bytes in all, costs fewer instructions to keep, 337 against 343 for 16 bytes and 432 against 443 for 125, and allocates nothing, but no less time: measured beside the final build (`r16`, in [`results/keep-profile-20261221/r16`](../benchmarks/websocket/results/keep-profile-20261221/r16)), 16 bytes cost 33.7 ns against 33.0, 2.1% more, apart, text 2.7% more, and 1 KiB 3.2% more, overlapping, since every message kept, of any size, is moved as 136 bytes. Holding 56 bytes, in 72, costs 10% more to keep 125 bytes. Kept on the branch `websocket-decoder-inline-held`.
