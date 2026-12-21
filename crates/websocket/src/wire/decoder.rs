@@ -1017,29 +1017,28 @@ impl Decoder {
     // frame not yet whole or breaking a rule, is left to the general path,
     // which checks it. Whether the message ended, found.
     fn continuations(&mut self) -> Result<bool, ProtocolError> {
-        // A message whose first fragment, at the input's front, is long
-        // enough to be fenced, and so the message, is gathered after that
-        // fragment where it arrived; any other the common way, which costs
-        // less for the bookkeeping it does not need.
-        if self.held + self.gap == 0
-            && self.message.is_none()
-            && first_fragment_shared(self.input.data())
-        {
-            return self.gather_in_place();
-        }
-        self.gather::<false>()
+        self.gather::<false, true>()
     }
 
+    // Gather a message whose first fragment, at the input's front, announced
+    // at least `SHARED` bytes, so that later ones may make it long enough to
+    // be fenced: after that fragment where it arrived.
     #[cold]
     #[inline(never)]
-    fn gather_in_place(&mut self) -> Result<bool, ProtocolError> {
-        self.gather::<true>()
+    fn gather_fenced(&mut self) -> Result<bool, ProtocolError> {
+        self.gather::<true, false>()
     }
 
     // Gather whole continuation frames, as `continuations` does: in place,
-    // a message's first fragment at the input's front stays where it is.
+    // a message's first fragment at the input's front stays where it is;
+    // deciding, a first fragment at the input's front announcing at least
+    // `SHARED` bytes, which may be fenced, is left to `gather_fenced`,
+    // before anything is moved, so that the common way pays a comparison
+    // for each fragment.
     #[inline(always)]
-    fn gather<const IN_PLACE: bool>(&mut self) -> Result<bool, ProtocolError> {
+    fn gather<const IN_PLACE: bool, const DECIDING: bool>(
+        &mut self,
+    ) -> Result<bool, ProtocolError> {
         let masked = self.role == Role::Server;
         // The first fragment of a message starts it.
         let mut started = None;
@@ -1105,6 +1104,9 @@ impl Decoder {
             } else {
                 [0; 4]
             };
+            if DECIDING && offset == 0 && started.is_some() && length >= SHARED as u64 {
+                return self.gather_fenced();
+            }
             let length = length as usize;
             let start = offset + size;
             if IN_PLACE && offset == 0 {
@@ -1415,17 +1417,5 @@ impl fmt::Debug for Decoder {
             .field("closed", &self.is_closed())
             .field("failed", &self.failed)
             .finish_non_exhaustive()
-    }
-}
-
-// Whether the frame `data` starts with announces at least `SHARED` bytes,
-// as far as its header has arrived.
-fn first_fragment_shared(data: &[u8]) -> bool {
-    match *data {
-        [_, second, ..] if second & 0x7f == 127 => true,
-        [_, second, high, low, ..] if second & 0x7f == 126 => {
-            usize::from(u16::from_be_bytes([high, low])) >= SHARED
-        }
-        _ => false,
     }
 }

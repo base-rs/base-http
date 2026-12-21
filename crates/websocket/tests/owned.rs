@@ -348,3 +348,36 @@ fn the_encoder_writes_the_header_of_any_message() {
         [0x81, 2]
     );
 }
+
+#[test]
+fn a_message_in_one_frame_after_a_control_frame_is_shared_when_it_reaches_the_floor() {
+    // Found by the general path, at least the input's floor, it is shared
+    // with the header written before it, and sent in one piece; shorter, it
+    // is copied.
+    for (length, shared) in [(48 * 1024, true), (1000, false)] {
+        let large = payload(length);
+        let wire = [frame_ping(), masked(MessageKind::Binary, &large)].concat();
+        // Read into storage of 64 KiB, whose floor is 32 KiB.
+        let mut decoder = Decoder::new(Role::Server).with_read_size(64 * 1024);
+        let mut input = decoder.input();
+        let spare = input.spare_up_to(usize::MAX);
+        assert_eq!(spare.len(), 64 * 1024);
+        spare[..wire.len()].copy_from_slice(&wire);
+        input.filled(wire.len());
+        assert_eq!(decoder.next_message().unwrap(), Some(Message::Ping(b"!")));
+        let message = decoder.next_message().unwrap().unwrap();
+        let address = message.payload().unwrap().as_ptr();
+        let kept = message.into_owned();
+        assert_eq!(kept.payload().unwrap().as_ptr() == address, shared);
+        assert_eq!(kept, Message::Binary(Bytes::from(&large[..])));
+        assert_eq!(written(&kept).len(), 1);
+    }
+}
+
+// A client's masked ping of one byte.
+fn frame_ping() -> Vec<u8> {
+    let mut frame = vec![0x89, 0x81];
+    frame.extend(KEY);
+    frame.push(b'!' ^ KEY[0]);
+    frame
+}
