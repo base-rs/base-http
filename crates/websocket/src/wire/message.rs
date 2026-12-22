@@ -619,8 +619,7 @@ pub(crate) fn text(bytes: &[u8]) -> &str {
     //   whole, preserving its bytes. A read leaked commits nothing. A
     //   borrowed `&str` borrows the decoder.
     // - Inside, unmasking and moving fragments back touch only bytes after
-    //   the checked ones, releasing a gap moves the held bytes whole, and
-    //   the header a server sends a large message with is written only
-    //   before the message, never over it.
+    //   the checked ones, and releasing a gap moves the held bytes whole;
+    //   fencing a message writes nothing.
     unsafe { str::from_utf8_unchecked(bytes) }
 }

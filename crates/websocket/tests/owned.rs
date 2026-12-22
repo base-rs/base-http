@@ -431,8 +431,8 @@ fn an_assembled_message_is_given_to_each_connection_without_a_copy() {
 #[test]
 fn a_kept_message_ending_a_fragmented_one_is_given_after_its_continuation() {
     // Sent as the last fragment of a message the encoder is continuing, its
-    // header is a continuation's, not the one kept with it, which is left
-    // alone: given after that header, the payload not copied.
+    // header is a continuation's: given after that header, the payload not
+    // copied.
     for (wire, length) in [
         (
             [

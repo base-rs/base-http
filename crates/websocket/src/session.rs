@@ -90,8 +90,11 @@ pub fn try_read<B: ReadableBody>(
 /// [`OwnedMessage::text`], is given without a copy, as base-buffer's
 /// `SharedBytes`, after its header, which is written into the buffer's own
 /// storage and stays in front of the payload, so that one message sent to
-/// many connections costs each a count and no allocation, and a body writer
-/// sends header and payload together, in one vectored write.
+/// many connections costs each a count and, into a buffer holding nothing
+/// given, no allocation, and a body writer sends header and payload
+/// together, in one vectored write. Written after a payload already given,
+/// the own data between them moves into the buffer's given list, as
+/// [`BodyBuffer::give`] says.
 /// Anything else is copied after the header, as [`BodyBuffer::give`] copies
 /// a small piece, costing what encoding the header and copying the payload
 /// does. A client masks the payload with `mask`, a new key for each frame,

@@ -46,7 +46,7 @@ fn a_reused_buffer_reads_several_bodies_in_turn() {
 }
 
 #[test]
-fn given_data_precedes_own_data() {
+fn given_and_own_data_keep_their_order() {
     let mut buffer = BodyBuffer::new();
     assert!(buffer.is_empty());
     assert_eq!(buffer.data(), b"");
@@ -138,16 +138,39 @@ fn own_data_written_before_given_data_stays_in_front_of_it() {
         assert_eq!(segments(&buffer), [gathered]);
     }
     // Reached through the own storage, the front moves into the list first,
-    // so that what is added there follows the given data.
+    // so that the own storage holds only what follows the given data, and
+    // what is added there follows it.
     let mut buffer = BodyBuffer::new();
     buffer.extend(b"head");
     buffer.give(SharedBytes::from_static(&GIVEN));
+    assert!(buffer.own_mut().is_empty());
     buffer.own_mut().extend(b"read");
+    assert_eq!(buffer.own_mut().data(), b"read");
     assert_eq!(
         segments(&buffer),
         [b"head".to_vec(), GIVEN.to_vec(), b"read".to_vec()]
     );
     assert_eq!(buffer.data(), b"head");
+    // Swapped out and back, as base-http1's writer swaps its head in to read
+    // a small body after it.
+    let mut buffer = BodyBuffer::new();
+    buffer.extend(b"head");
+    buffer.give(SharedBytes::from_static(&GIVEN));
+    let mut other = StreamBuffer::new();
+    other.extend(b"other");
+    std::mem::swap(buffer.own_mut(), &mut other);
+    assert_eq!(other.data(), b"");
+    buffer.give(SharedBytes::from_static(&MORE));
+    std::mem::swap(buffer.own_mut(), &mut other);
+    assert_eq!(
+        segments(&buffer),
+        [
+            b"head".to_vec(),
+            GIVEN.to_vec(),
+            b"other".to_vec(),
+            MORE.to_vec()
+        ]
+    );
     buffer.clear();
     assert!(buffer.is_empty());
     buffer.extend(b"again");

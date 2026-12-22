@@ -158,6 +158,17 @@ fn sent(message: &impl Sendable, borrowed: Message<'_>) {
     ] {
         let mut buffer = BodyBuffer::new();
         session::write_message(&mut Encoder::new(from), message, mask, &mut buffer);
+        // A server gives a large owned payload where the message holds it,
+        // after the header, without a copy.
+        if let Some(owned) = message.owned(crate::wire::message::Token(()))
+            && mask.is_none()
+            && owned.kind().is_some()
+            && owned.shared().len() > crate::session::GIVEN_COPIED
+        {
+            let at = owned.shared().as_ptr();
+            assert_eq!(buffer.segments().count(), 2);
+            assert_eq!(buffer.segments().nth(1).map(<[u8]>::as_ptr), Some(at));
+        }
         let wire: Vec<u8> = buffer.segments().flatten().copied().collect();
         let mut decoder = Decoder::new(to)
             .with_message_size_limit(usize::MAX)
