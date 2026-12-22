@@ -7,6 +7,8 @@ license = "MIT"
 repository = "https://github.com/base-rs/base-http"
 description = "Runtime-independent HTTP semantics and bodies for Base"
 readme = "readme.md"
+keywords = ["http", "request", "response", "body", "web"]
+categories = ["web-programming", "network-programming"]
 include = ["src/**", "tests/**", "design/**", "/Cargo.toml", "/readme.md", "/license.md"]
 
 [workspace]

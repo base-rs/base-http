@@ -5,8 +5,10 @@ edition = "2024"
 rust-version = "1.92"
 license = "MIT"
 repository = "https://github.com/base-rs/base-http"
-description = "HTTP protocol selection and client/server codec construction"
+description = "HTTP engine selection and application-protocol negotiation for Base clients and servers"
 readme = "readme.md"
+keywords = ["http", "alpn", "protocol", "negotiation"]
+categories = ["web-programming", "network-programming"]
 
 [dependencies]
 base-http1 = { version = "0.4.0", path = "../http1" }
