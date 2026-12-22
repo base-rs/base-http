@@ -1,6 +1,6 @@
 [package]
 name = "base-http-server"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -11,10 +11,10 @@ keywords = ["http", "server", "web", "tls"]
 categories = ["web-programming::http-server", "network-programming"]
 
 [dependencies]
-base-http-protocol = { version = "0.4.0", path = "../protocol" }
+base-http-protocol = { version = "0.5.0", path = "../protocol" }
 base-endpoint = "0.5.0"
-base-http = { version = "0.4.0", path = "../.." }
-base-http1 = { version = "0.4.0", path = "../http1" }
+base-http = { version = "0.5.0", path = "../.." }
+base-http1 = { version = "0.5.0", path = "../http1" }
 base-buffer = "0.2"
 base-scheduler = "0.7.0"
 futures-util = { version = "0.3.31", default-features = false, features = ["alloc", "async-await"] }
