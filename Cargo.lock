@@ -331,7 +331,6 @@ dependencies = [
 name = "base-http-content"
 version = "0.4.0"
 dependencies = [
- "base-buffer",
  "base-http",
  "base-http-fixtures",
  "base-http-server",
