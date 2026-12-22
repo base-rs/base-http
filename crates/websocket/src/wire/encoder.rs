@@ -20,7 +20,7 @@ pub struct FrameHeader {
 
 impl FrameHeader {
     // Encode a header, with the payload's length in its shortest form.
-    pub(crate) fn new(fin: bool, opcode: u8, length: usize, mask: Option<[u8; 4]>) -> Self {
+    fn new(fin: bool, opcode: u8, length: usize, mask: Option<[u8; 4]>) -> Self {
         let mut bytes = [0; HEADER_SIZE_LIMIT];
         bytes[0] = (u8::from(fin) << 7) | opcode;
         let masked = if mask.is_some() { 0x80 } else { 0 };
@@ -44,14 +44,6 @@ impl FrameHeader {
             bytes,
             length: size as u8,
         }
-    }
-}
-
-// A data frame's opcode for a message of `kind`, when it begins the message.
-pub(crate) fn opcode(kind: MessageKind) -> u8 {
-    match kind {
-        MessageKind::Text => TEXT,
-        MessageKind::Binary => BINARY,
     }
 }
 

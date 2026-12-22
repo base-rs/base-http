@@ -59,6 +59,36 @@ fn received(wire: &[u8]) -> OwnedMessage {
     decoder.next_message().unwrap().unwrap().into_owned()
 }
 
+// Where each piece `buffer` holds lies, and its length.
+fn pieces(buffer: &BodyBuffer) -> Vec<(*const u8, usize)> {
+    buffer
+        .segments()
+        .map(|segment| (segment.as_ptr(), segment.len()))
+        .collect()
+}
+
+// Send `message`, more than 1 KiB, as a server to two connections, checking
+// that each is given its header, written into its own buffer, and then the
+// payload where the message holds it, the same for both, without a copy;
+// returns what the first was sent.
+fn given_to_two(message: &OwnedMessage) -> Vec<u8> {
+    let payload = message.payload().unwrap();
+    let mut buffers = [BodyBuffer::new(), BodyBuffer::new()];
+    for buffer in &mut buffers {
+        session::write_message(&mut Encoder::new(Role::Server), message, None, buffer);
+    }
+    let [first, second] = &buffers;
+    let header = Encoder::new(Role::Server).message(message, None);
+    for buffer in [first, second] {
+        let pieces = pieces(buffer);
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(buffer.segments().next().unwrap(), header.as_ref());
+        assert_eq!(pieces[1], (payload.as_ptr(), payload.len()));
+    }
+    assert_ne!(pieces(first)[0].0, pieces(second)[0].0);
+    first.segments().flatten().copied().collect()
+}
+
 #[test]
 fn messages_are_copy_and_owned_ones_send_and_cloned_by_sharing() {
     fn copy<T: Copy>(_: T) {}
@@ -118,9 +148,9 @@ fn a_large_message_kept_inside_decode_messages_is_shared_where_it_arrived() {
 }
 
 #[test]
-fn a_shared_message_is_sent_in_one_piece_with_the_header_written_before_it() {
-    // Assembled from fragments after a message consumed before it, the
-    // header goes over the bytes that message took.
+fn a_shared_message_is_given_after_its_header() {
+    // In one frame, and assembled from fragments after a message consumed
+    // before it.
     let large = payload(60 * 1024);
     let assembled = [
         masked(MessageKind::Text, b"first"),
@@ -135,25 +165,17 @@ fn a_shared_message_is_sent_in_one_piece_with_the_header_written_before_it() {
             assert!(decoder.next_message().unwrap().is_some());
         }
         let message = decoder.next_message().unwrap().unwrap();
+        let address = message.payload().unwrap().as_ptr();
         // Borrowed, it is copied after its header.
         let borrowed = written(&message);
         assert_eq!(borrowed.len(), 1);
         let kept = message.into_owned();
-        // Kept, it is given as it lies, header and payload, in one piece.
-        let segments = written(&kept);
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments, borrowed);
-        assert_eq!(received(&segments[0]), kept);
-        // The same piece for every connection, without a copy.
-        let mut first = BodyBuffer::new();
-        let mut second = BodyBuffer::new();
-        session::write_message(&mut Encoder::new(Role::Server), &kept, None, &mut first);
-        session::write_message(&mut Encoder::new(Role::Server), &kept, None, &mut second);
-        assert_eq!(
-            first.segments().next().unwrap().as_ptr(),
-            second.segments().next().unwrap().as_ptr()
-        );
-        // Its payload alone leaves the header out.
+        assert_eq!(kept.payload().unwrap().as_ptr(), address);
+        // Kept, its header and then the payload where it arrived, the same
+        // for every connection, without a copy.
+        let sent = given_to_two(&kept);
+        assert_eq!(sent, borrowed[0]);
+        assert_eq!(received(&sent), kept);
         assert_eq!(kept.clone().into_payload(), large[..]);
         // A client masks it, copying it after the header.
         let mut buffer = BodyBuffer::new();
@@ -179,11 +201,9 @@ fn a_shared_message_is_sent_in_one_piece_with_the_header_written_before_it() {
 }
 
 #[test]
-fn an_assembled_message_without_room_before_it_for_a_header_is_given_after_one() {
+fn an_assembled_message_at_the_inputs_front_is_shared_and_given_after_its_header() {
     // Gathered at the input's front, with nothing consumed before it, its
-    // payload is shared, and its header kept with the payload's first bytes
-    // in a block of their own, which is given before the rest of the
-    // payload, neither copied for each connection.
+    // payload is shared where it was gathered, and given after its header.
     let large = payload(64 * 1024);
     let wire = [
         frame(Some(MessageKind::Binary), false, &large[..1000]),
@@ -196,26 +216,9 @@ fn an_assembled_message_without_room_before_it_for_a_header_is_given_after_one()
     let address = message.payload().unwrap().as_ptr();
     let kept = message.into_owned();
     assert_eq!(kept.payload().unwrap().as_ptr(), address);
-    let segments = written(&kept);
-    assert_eq!(segments.len(), 2);
-    let header = [0x82, 127, 0, 0, 0, 0, 0, 1, 0, 0];
-    assert_eq!(segments[0].len(), header.len() + 1025);
-    assert!(segments[0].starts_with(&header));
-    assert!(segments.concat()[header.len()..] == large[..]);
-    // The same block for every connection.
-    let mut first = BodyBuffer::new();
-    let mut second = BodyBuffer::new();
-    session::write_message(&mut Encoder::new(Role::Server), &kept, None, &mut first);
-    session::write_message(&mut Encoder::new(Role::Server), &kept, None, &mut second);
-    assert_eq!(
-        first.segments().next().unwrap().as_ptr(),
-        second.segments().next().unwrap().as_ptr()
-    );
-    // The rest of the payload is given where it arrived.
-    assert_eq!(
-        first.segments().nth(1).unwrap().as_ptr(),
-        address.wrapping_add(1025)
-    );
+    let sent = given_to_two(&kept);
+    assert_eq!(sent[..10], [0x82, 127, 0, 0, 0, 0, 0, 1, 0, 0]);
+    assert!(sent[10..] == large[..]);
     // A client, masking, copies it after a header of its own.
     let mut buffer = BodyBuffer::new();
     session::write_message(
@@ -226,20 +229,12 @@ fn an_assembled_message_without_room_before_it_for_a_header_is_given_after_one()
     );
     let wire: Vec<u8> = buffer.segments().flatten().copied().collect();
     assert!(wire == masked(MessageKind::Binary, &large));
-    // With a message consumed before it, there is room.
-    let mut decoder = Decoder::new(Role::Server);
-    decoder
-        .input()
-        .extend(&[masked(MessageKind::Text, b"first"), wire].concat());
-    assert!(decoder.next_message().unwrap().is_some());
-    let kept = decoder.next_message().unwrap().unwrap().into_owned();
-    assert_eq!(written(&kept).len(), 1);
 }
 
 #[test]
-fn an_owned_message_without_a_header_before_it_is_given_after_one() {
-    // Text whose input had no room before it for a header: fenced, shared,
-    // and given after the header.
+fn an_owned_message_is_given_after_its_header() {
+    // Shared where it arrived, and copied from anywhere: given after the
+    // header either way.
     let large = payload(4096);
     let mut decoder = Decoder::new(Role::Client);
     let mut input = decoder.input();
@@ -249,13 +244,11 @@ fn an_owned_message_without_a_header_before_it_is_given_after_one() {
     let address = message.payload().unwrap().as_ptr();
     let kept = message.into_owned();
     assert_eq!(kept.payload().unwrap().as_ptr(), address);
-    assert_eq!(written(&kept).concat(), wire);
-    // Copied from anywhere, it is copied with the header before it, and
-    // given as one piece.
+    assert_eq!(written(&kept), [wire[..4].to_vec(), wire[4..].to_vec()]);
     let kept = Message::Binary(Bytes::from(&large[..])).into_owned();
-    let segments = written(&kept);
-    assert_eq!(segments, std::slice::from_ref(&wire));
-    assert_eq!(received(&segments.concat()), kept);
+    assert_ne!(kept.payload().unwrap().as_ptr(), large.as_ptr());
+    assert_eq!(given_to_two(&kept), wire);
+    assert_eq!(received(&wire), kept);
     // Small, it is copied after the header.
     let text = Message::Text("hi".into());
     assert_eq!(written(&text), [vec![0x81, 2, b'h', b'i']]);
@@ -384,9 +377,9 @@ fn the_encoder_writes_the_header_of_any_message() {
 
 #[test]
 fn a_message_in_one_frame_after_a_control_frame_is_shared_when_it_reaches_the_floor() {
-    // Found by the general path, at least the input's floor, it is shared
-    // with the header written before it, and sent in one piece; shorter, it
-    // is copied.
+    // Found by the general path, at least the input's floor, it is shared,
+    // and given after its header; shorter, it is copied, and copied after
+    // its header when sent.
     for (length, shared) in [(48 * 1024, true), (1000, false)] {
         let large = payload(length);
         let wire = [frame_ping(), masked(MessageKind::Binary, &large)].concat();
@@ -403,7 +396,7 @@ fn a_message_in_one_frame_after_a_control_frame_is_shared_when_it_reaches_the_fl
         let kept = message.into_owned();
         assert_eq!(kept.payload().unwrap().as_ptr() == address, shared);
         assert_eq!(kept, Message::Binary(Bytes::from(&large[..])));
-        assert_eq!(written(&kept).len(), 1);
+        assert_eq!(written(&kept).len(), if shared { 2 } else { 1 });
     }
 }
 
@@ -416,12 +409,10 @@ fn frame_ping() -> Vec<u8> {
 }
 
 #[test]
-fn a_message_without_its_header_before_it_is_given_to_each_connection_without_a_copy() {
-    // Assembled at the input's front, with nothing before it: the header and
-    // first 1025 bytes kept apart once, or all of it, when the rest would be
-    // short enough for a body buffer to copy, and the same pieces given to
-    // every connection.
-    for length in [1025, 1026, 1500, 2049, 2050, 4096] {
+fn an_assembled_message_is_given_to_each_connection_without_a_copy() {
+    // Assembled at the input's front, with nothing before it, at every
+    // length over 1 KiB, either side of where the header grows.
+    for length in [1025, 1026, 1500, 2049, 2050, 4096, 65535, 65536] {
         let large = payload(length);
         let wire = [
             frame(Some(MessageKind::Binary), false, &large[..600]),
@@ -431,20 +422,7 @@ fn a_message_without_its_header_before_it_is_given_to_each_connection_without_a_
         let mut decoder = Decoder::new(Role::Server);
         decoder.input().extend(&wire);
         let kept = decoder.next_message().unwrap().unwrap().into_owned();
-        let mut buffers = [BodyBuffer::new(), BodyBuffer::new()];
-        for buffer in &mut buffers {
-            session::write_message(&mut Encoder::new(Role::Server), &kept, None, buffer);
-        }
-        let [first, second] = &buffers;
-        let pieces = |buffer: &BodyBuffer| -> Vec<(*const u8, usize)> {
-            buffer
-                .segments()
-                .map(|segment| (segment.as_ptr(), segment.len()))
-                .collect()
-        };
-        assert_eq!(pieces(first), pieces(second), "{length}");
-        assert_eq!(pieces(first).len(), if length <= 2049 { 1 } else { 2 });
-        let sent: Vec<u8> = first.segments().flatten().copied().collect();
+        let sent = given_to_two(&kept);
         assert_eq!(received(&sent), kept);
         assert_eq!(kept.payload().unwrap(), large);
     }
@@ -490,11 +468,11 @@ fn a_kept_message_ending_a_fragmented_one_is_given_after_its_continuation() {
 }
 
 #[test]
-fn a_message_an_application_builds_is_given_to_each_connection_as_one_piece() {
-    // Kept from the application's own bytes, a large message is copied once
-    // with the header a server sends it with, and every connection is given
-    // that one piece; a small one is copied after its header.
-    // Text as long as the binary, both sides of the header's 4 and 10 bytes.
+fn a_message_an_application_builds_is_copied_once_and_given_to_each_connection() {
+    // Kept from the application's own bytes, a large message is copied once,
+    // and every connection is given its header and that copy; a small one is
+    // copied after its header. Text as long as the binary, both sides of the
+    // header's 4 and 10 bytes.
     for length in [513, 1024, 1025, 2050, 65535, 65536, 1 << 20] {
         let large = payload(length);
         let text = "é".repeat(length / 2) + if length % 2 == 1 { "a" } else { "" };
@@ -505,22 +483,13 @@ fn a_message_an_application_builds_is_given_to_each_connection_as_one_piece() {
         ] {
             let kept = message.into_owned();
             assert_eq!(kept, message);
-            let mut buffers = [BodyBuffer::new(), BodyBuffer::new()];
-            for buffer in &mut buffers {
-                session::write_message(&mut Encoder::new(Role::Server), &kept, None, buffer);
-            }
-            let [first, second] = &buffers;
-            let pieces = |buffer: &BodyBuffer| -> Vec<(*const u8, usize)> {
-                buffer
-                    .segments()
-                    .map(|segment| (segment.as_ptr(), segment.len()))
-                    .collect()
+            let sent = if length > 1024 {
+                given_to_two(&kept)
+            } else {
+                let sent = written(&kept);
+                assert_eq!(sent.len(), 1);
+                sent.concat()
             };
-            if kept.payload().unwrap().len() > 1024 {
-                assert_eq!(pieces(first), pieces(second), "{length}");
-                assert_eq!(pieces(first).len(), 1);
-            }
-            let sent: Vec<u8> = first.segments().flatten().copied().collect();
             assert_eq!(received(&sent), kept);
             assert_eq!(kept.clone().into_payload(), *kept.payload().unwrap());
         }
@@ -530,9 +499,8 @@ fn a_message_an_application_builds_is_given_to_each_connection_as_one_piece() {
 #[test]
 fn a_message_made_from_an_applications_buffer_is_adopted_and_given_without_a_copy() {
     // Adopted from 512 bytes, without a copy, and copied below; over 1 KiB,
-    // given to every connection as the same pieces, the block of its header
-    // and first bytes, whole up to 2049 bytes, and the rest; received as it
-    // was sent, by a server and masked by a client.
+    // given to every connection after its header without a copy; received
+    // as it was sent, by a server and masked by a client.
     for length in [16, 511, 512, 1024, 1025, 2049, 2050, 65535, 65536, 1 << 20] {
         let bytes = payload(length);
         let text = "é".repeat(length / 2) + if length % 2 == 1 { "a" } else { "" };
@@ -558,22 +526,11 @@ fn a_message_made_from_an_applications_buffer_is_adopted_and_given_without_a_cop
                     "{length}"
                 );
             }
-            let mut buffers = [BodyBuffer::new(), BodyBuffer::new()];
-            for buffer in &mut buffers {
-                session::write_message(&mut Encoder::new(Role::Server), &message, None, buffer);
-            }
-            let [first, second] = &buffers;
-            let pieces = |buffer: &BodyBuffer| -> Vec<(*const u8, usize)> {
-                buffer
-                    .segments()
-                    .map(|segment| (segment.as_ptr(), segment.len()))
-                    .collect()
+            let sent = if length > 1024 {
+                given_to_two(&message)
+            } else {
+                written(&message).concat()
             };
-            if length > 1024 {
-                assert_eq!(pieces(first), pieces(second), "{length}");
-                assert_eq!(pieces(first).len(), if length <= 2049 { 1 } else { 2 });
-            }
-            let sent: Vec<u8> = first.segments().flatten().copied().collect();
             assert_eq!(received(&sent), message);
             assert_eq!(received(&sent).payload().unwrap(), &expected[..]);
             let mut masked = BodyBuffer::new();
@@ -601,7 +558,8 @@ fn a_message_made_from_an_applications_buffer_is_adopted_and_given_without_a_cop
 fn adopted_buffers_of_every_owner_are_sent_as_they_are() {
     use base_buffer::SharedBytes;
     // Empty, static, boxed, and a range of a larger block, each received as
-    // sent; large, the piece after the block is the adopted bytes themselves.
+    // sent; large, the piece after the header is the adopted bytes
+    // themselves.
     assert_eq!(
         received(&written(&OwnedMessage::binary(Vec::new())).concat()),
         Message::Binary((&[][..]).into())
@@ -624,18 +582,16 @@ fn adopted_buffers_of_every_owner_are_sent_as_they_are() {
         session::write_message(&mut Encoder::new(Role::Server), &message, None, &mut buffer);
         let pieces: Vec<&[u8]> = buffer.segments().collect();
         assert_eq!(pieces.len(), 2);
-        assert_eq!(pieces[1].as_ptr(), at.wrapping_add(1025));
+        assert_eq!(pieces[1].as_ptr(), at);
         let sent: Vec<u8> = pieces.concat();
         assert_eq!(received(&sent), message);
     }
     drop(block);
     // Sent as the last fragment of a message the encoder is continuing, then
-    // whole, by the same encoder, and the other way about: the whole send
-    // uses the block, in one piece up to 2049 bytes and before the rest
-    // above, and the continuation never does, whether or not it is built.
+    // whole, by the same encoder, and the other way about: either way the
+    // payload is given after the header the send writes.
     for length in [1025, 2049, 2050, 70_000] {
         let text = "é".repeat(length / 2) + if length % 2 == 1 { "a" } else { "" };
-        let whole = if length <= 2049 { 1 } else { 2 };
         for continuation_first in [true, false] {
             let message = OwnedMessage::text(text.clone());
             let mut encoder = Encoder::new(Role::Server);
@@ -651,7 +607,7 @@ fn adopted_buffers_of_every_owner_are_sent_as_they_are() {
             }
             let before = buffer.segments().count();
             session::write_message(&mut encoder, &message, None, &mut buffer);
-            assert_eq!(buffer.segments().count() - before, whole);
+            assert_eq!(buffer.segments().count() - before, 2);
             if !continuation_first {
                 continue_with(&mut encoder, &mut buffer);
             }

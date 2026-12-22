@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_buffer::{SharedBytes, SharedBytesList, StreamBuffer};
+use base_buffer::{SharedBytes, SharedBytesList, SharedBytesListIter, StreamBuffer};
 use base_scheduler::HeapBufferPool;
 use std::ops::Range;
 
@@ -11,14 +11,17 @@ use std::ops::Range;
 const COPIED_GIVEN: usize = 1024;
 
 /// The buffer a body is read into and written from: data given without a
-/// copy, as [`SharedBytes`], followed by data read from a source into the
-/// buffer's own storage. The order is always the given data, then the own
-/// data: giving moves any own data into the given list first, shared or
-/// copied as [`StreamBuffer::take_front`] decides, and reading from a source
-/// fills the own storage after them. Given data of at most 1 KiB, or of the
-/// read size when that is smaller, is copied after the own data instead,
-/// since a segment of its own costs more to keep and to write than the copy,
-/// and small pieces given one after another then gather in one region.
+/// copy, as [`SharedBytes`], and data read from a source into the buffer's
+/// own storage. Own data written before anything is given, such as a
+/// frame's header, stays where it is, in front of the given data, and is
+/// written as a slice of its own, without a copy or a handle; reading from a
+/// source fills the own storage after the given data. Giving more after own
+/// data that follows given data moves the own data into the given list
+/// first, shared or copied as [`StreamBuffer::take_front`] decides, to keep
+/// the order. Given data of at most 1 KiB, or of the read size when that is
+/// smaller, is copied after the own data instead, since a segment of its own
+/// costs more to keep and to write than the copy, and small pieces given one
+/// after another then gather in one region.
 ///
 /// A consumer takes the data a segment at a time, with [`data`](Self::data)
 /// and [`advance`](Self::advance), sends every segment at once from
@@ -39,11 +42,23 @@ const COPIED_GIVEN: usize = 1024;
 /// // A small piece is copied after the own data.
 /// buffer.give(SharedBytes::from_static(b" more"));
 /// assert_eq!(buffer.data(), b"read more");
+///
+/// // Own data written first stays in front of what is given after it.
+/// let mut framed = BodyBuffer::new();
+/// framed.extend(b"head");
+/// framed.give(SharedBytes::from_static(&[2; 4096]));
+/// assert_eq!(framed.segments().map(<[u8]>::len).collect::<Vec<_>>(), [4, 4096]);
+/// assert_eq!(framed.data(), b"head");
 /// ```
 #[derive(Debug, Default)]
 pub struct BodyBuffer {
     given: SharedBytesList,
     own: StreamBuffer,
+    // How many bytes at the front of the own data come before the given
+    // data: the order is those bytes, the given data, then the rest of the
+    // own data. Never more than the own data, and 0 whenever nothing is
+    // given.
+    front: usize,
 }
 
 impl BodyBuffer {
@@ -54,6 +69,7 @@ impl BodyBuffer {
         Self {
             given: SharedBytesList::new(),
             own: StreamBuffer::new(),
+            front: 0,
         }
     }
 
@@ -67,6 +83,7 @@ impl BodyBuffer {
         Self {
             given: SharedBytesList::new(),
             own: StreamBuffer::with_read_size(read_size),
+            front: 0,
         }
     }
 
@@ -78,7 +95,8 @@ impl BodyBuffer {
     }
 
     /// Add data the producer holds after the data, without a copy. Own data
-    /// before it moves into the given list first, to keep the order. Data of
+    /// before it stays in front of it when nothing was given before, and
+    /// otherwise moves into the given list first, to keep the order. Data of
     /// at most 1 KiB, or of the read size when that is smaller, is copied
     /// after the own data instead, which keeps the order too.
     #[inline]
@@ -111,19 +129,42 @@ impl BodyBuffer {
         length <= COPIED_GIVEN.min(self.own.read_size())
     }
 
-    // Add `data` to the given list, after any own data, which moves first.
+    // Add `data` to the given list, after any own data: own data before
+    // anything given stays where it is, in front, and own data after given
+    // data moves into the list first.
     #[inline]
     fn push_given(&mut self, data: SharedBytes) {
-        if !self.own.is_empty() {
-            self.move_own();
+        if self.own.len() != self.front {
+            if self.given.is_empty() {
+                self.front = self.own.len();
+            } else {
+                self.move_own();
+            }
         }
         self.given.push(data);
     }
 
-    // Move the own data into the given list, before data given after it.
+    // Move the own data into the given list, before data given after it:
+    // the front, before the given data, and the rest, after it.
     #[cold]
     fn move_own(&mut self) {
+        self.move_front();
         self.given.push(self.own.take_front(usize::MAX));
+    }
+
+    // Move the own data in front of the given data into the given list,
+    // before the given data, so that all the own data follows it.
+    #[cold]
+    fn move_front(&mut self) {
+        if self.front == 0 {
+            return;
+        }
+        let given = std::mem::take(&mut self.given);
+        self.given.push(self.own.take_front(self.front));
+        for segment in given.iter() {
+            self.given.push(segment.clone());
+        }
+        self.front = 0;
     }
 
     /// Copy `bytes` after the data, into the own storage.
@@ -151,12 +192,16 @@ impl BodyBuffer {
     }
 
     /// The own storage, for reads that lend its room or read through a
-    /// closure; its data follows the given data. Only add data through it:
-    /// its `advance`, `take_front`, `data_mut` or `clear` would consume or
-    /// change data from the middle of the buffer while given data precedes
-    /// it, so consume through the buffer's own methods.
+    /// closure; its data follows the given data, any own data in front of
+    /// the given data moving into the given list first. Only add data
+    /// through it: its `advance`, `take_front`, `data_mut` or `clear` would
+    /// consume or change data from the middle of the buffer while given data
+    /// precedes it, so consume through the buffer's own methods.
     #[inline]
     pub fn own_mut(&mut self) -> &mut StreamBuffer {
+        if self.front != 0 {
+            self.move_front();
+        }
         &mut self.own
     }
 
@@ -172,10 +217,13 @@ impl BodyBuffer {
         self.given.is_empty() && self.own.is_empty()
     }
 
-    /// The front segment of the data: the first given segment, or the own
-    /// data.
+    /// The front segment of the data: the own data in front of the given
+    /// data, the first given segment, or the own data.
     #[inline]
     pub fn data(&self) -> &[u8] {
+        if self.front != 0 {
+            return &self.own.data()[..self.front];
+        }
         match self.given.front() {
             Some(front) => front,
             None => self.own.data(),
@@ -189,25 +237,41 @@ impl BodyBuffer {
     pub fn data_mut(&mut self) -> &mut [u8] {
         if !self.given.is_empty() {
             // Own data follows given data only when read after it was given,
-            // so it is usually empty, and otherwise copied aside.
-            let rest = self.own.data().to_vec();
-            self.own.advance(rest.len());
+            // so it is usually empty, and otherwise copied aside; own data in
+            // front of it stays in place when nothing follows it.
+            let front = self.front;
+            let rest = self.own.data()[front..].to_vec();
+            if !rest.is_empty() {
+                let before = self.own.data()[..front].to_vec();
+                self.own.advance(self.own.len());
+                self.own.extend(&before);
+            }
             for segment in self.given.iter() {
                 self.own.extend(segment);
             }
             self.own.extend(&rest);
             self.given.clear();
+            self.front = 0;
         }
         self.own.data_mut()
     }
 
-    /// The data, a segment at a time, in order: the given segments, then the
-    /// own data; none is empty. A writer sends them in one vectored write,
-    /// then advances past what was accepted.
+    /// The data, a segment at a time, in order: the own data in front of the
+    /// given segments, the given segments, then the rest of the own data;
+    /// none is empty. A writer sends them in one vectored write, then
+    /// advances past what was accepted.
     #[inline]
     pub fn segments(&self) -> impl Iterator<Item = &[u8]> {
-        let own = (!self.own.is_empty()).then(|| self.own.data());
-        self.given.iter().map(|segment| &segment[..]).chain(own)
+        let own = self.own.data();
+        let (front, rest) = match self.front {
+            0 => (None, own),
+            front => (Some(&own[..front]), &own[front..]),
+        };
+        Segments {
+            front,
+            given: (!self.given.is_empty()).then(|| self.given.iter()),
+            rest: (!rest.is_empty()).then_some(rest),
+        }
     }
 
     /// Drop `n` bytes from the front of the data, across segments.
@@ -216,12 +280,18 @@ impl BodyBuffer {
     ///
     /// When `n` is longer than the data.
     #[inline]
-    pub fn advance(&mut self, n: usize) {
+    pub fn advance(&mut self, mut n: usize) {
         if self.given.is_empty() {
             self.own.advance(n);
             return;
         }
         assert!(n <= self.len(), "advancing past the data");
+        if self.front != 0 {
+            let from_front = n.min(self.front);
+            self.own.advance(from_front);
+            self.front -= from_front;
+            n -= from_front;
+        }
         let from_given = n.min(self.given.len());
         self.given.advance(from_given);
         if n > from_given {
@@ -239,6 +309,11 @@ impl BodyBuffer {
         if limit == 0 {
             return None;
         }
+        if self.front != 0 {
+            let piece = self.own.take_front(limit.min(self.front));
+            self.front -= piece.len();
+            return Some(piece);
+        }
         if let Some(piece) = self.given.take_front(limit) {
             return Some(piece);
         }
@@ -252,7 +327,36 @@ impl BodyBuffer {
         if !self.given.is_empty() {
             self.given.clear();
         }
+        self.front = 0;
         self.own.clear();
+    }
+}
+
+// A buffer's segments, in order: the own data in front of the given data,
+// the given segments, then the rest of the own data; each part `None` once
+// taken, so that a buffer of own data alone, as small messages leave it,
+// never walks the given list.
+struct Segments<'a> {
+    front: Option<&'a [u8]>,
+    given: Option<SharedBytesListIter<'a>>,
+    rest: Option<&'a [u8]>,
+}
+
+impl<'a> Iterator for Segments<'a> {
+    type Item = &'a [u8];
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if let Some(front) = self.front.take() {
+            return Some(front);
+        }
+        if let Some(given) = &mut self.given {
+            if let Some(segment) = given.next() {
+                return Some(&segment[..]);
+            }
+            self.given = None;
+        }
+        self.rest.take()
     }
 }
 
@@ -266,6 +370,7 @@ impl From<SharedBytes> for BodyBuffer {
         Self {
             given,
             own: StreamBuffer::new(),
+            front: 0,
         }
     }
 }

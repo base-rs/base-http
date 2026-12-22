@@ -55,7 +55,7 @@ fn given_data_precedes_own_data() {
     // A small piece is copied after the own data.
     buffer.give(SharedBytes::from_static(b"copied "));
     assert_eq!(segments(&buffer), [b"own copied ".to_vec()]);
-    // Giving a larger one moves the own data before it, to keep the order.
+    // Giving a larger one keeps the own data where it is, in front of it.
     static GIVEN: [u8; 2048] = [b'g'; 2048];
     buffer.give(SharedBytes::from_static(&GIVEN));
     buffer.extend(b"read");
@@ -77,6 +77,153 @@ fn given_data_precedes_own_data() {
     buffer.give(SharedBytes::from_static(b"four"));
     buffer.give(SharedBytes::from_static(b"given"));
     assert_eq!(segments(&buffer), [b"four".to_vec(), b"given".to_vec()]);
+}
+
+#[test]
+fn own_data_written_before_given_data_stays_in_front_of_it() {
+    static GIVEN: [u8; 2048] = [b'g'; 2048];
+    static MORE: [u8; 2048] = [b'm'; 2048];
+    let mut buffer = BodyBuffer::new();
+    buffer.extend(b"head");
+    let address = buffer.data().as_ptr();
+    buffer.give(SharedBytes::from_static(&GIVEN));
+    // In place, a slice of its own, before the given data.
+    assert_eq!(segments(&buffer), [b"head".to_vec(), GIVEN.to_vec()]);
+    assert_eq!(buffer.data(), b"head");
+    assert_eq!(buffer.data().as_ptr(), address);
+    // Own data after given data follows it, and giving more after that
+    // moves both into the list, in order.
+    buffer.extend(b"tail");
+    assert_eq!(
+        segments(&buffer),
+        [b"head".to_vec(), GIVEN.to_vec(), b"tail".to_vec()]
+    );
+    buffer.give(SharedBytes::from_static(&MORE));
+    assert_eq!(
+        segments(&buffer),
+        [
+            b"head".to_vec(),
+            GIVEN.to_vec(),
+            b"tail".to_vec(),
+            MORE.to_vec()
+        ]
+    );
+    assert_eq!(buffer.len(), 4 + 2048 + 4 + 2048);
+    // Advanced and taken across the front.
+    let mut buffer = BodyBuffer::new();
+    buffer.extend(b"head");
+    buffer.give(SharedBytes::from_static(&GIVEN));
+    buffer.advance(1);
+    assert_eq!(buffer.data(), b"ead");
+    assert_eq!(buffer.take_front(2).unwrap(), b"ea"[..]);
+    assert_eq!(buffer.take_front(100).unwrap(), b"d"[..]);
+    assert_eq!(buffer.data(), GIVEN);
+    buffer.extend(b"x");
+    buffer.advance(2049);
+    assert!(buffer.is_empty());
+    // Through the front into the given data at once.
+    buffer.extend(b"head");
+    buffer.give(SharedBytes::from_static(&GIVEN));
+    buffer.advance(6);
+    assert_eq!(segments(&buffer), [GIVEN[2..].to_vec()]);
+    buffer.clear();
+    // Gathered with what follows into one slice, in order.
+    for rest in [&b""[..], b"tail"] {
+        let mut buffer = BodyBuffer::new();
+        buffer.extend(b"head");
+        buffer.give(SharedBytes::from_static(&GIVEN));
+        buffer.extend(rest);
+        let gathered = [&b"head"[..], &GIVEN, rest].concat();
+        assert_eq!(buffer.data_mut(), &gathered[..]);
+        assert_eq!(segments(&buffer), [gathered]);
+    }
+    // Reached through the own storage, the front moves into the list first,
+    // so that what is added there follows the given data.
+    let mut buffer = BodyBuffer::new();
+    buffer.extend(b"head");
+    buffer.give(SharedBytes::from_static(&GIVEN));
+    buffer.own_mut().extend(b"read");
+    assert_eq!(
+        segments(&buffer),
+        [b"head".to_vec(), GIVEN.to_vec(), b"read".to_vec()]
+    );
+    assert_eq!(buffer.data(), b"head");
+    buffer.clear();
+    assert!(buffer.is_empty());
+    buffer.extend(b"again");
+    assert_eq!(segments(&buffer), [b"again".to_vec()]);
+}
+
+#[test]
+fn every_way_of_adding_and_consuming_keeps_the_order() {
+    // Random operations, checked against the bytes they should leave.
+    let block = SharedBytes::from((0..8192).map(|index| index as u8).collect::<Vec<u8>>());
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    for _ in 0..200 {
+        let mut buffer = BodyBuffer::new();
+        let mut model: Vec<u8> = Vec::new();
+        for _ in 0..40 {
+            match next(8) {
+                0 | 1 => {
+                    let bytes: Vec<u8> = (0..1 + next(12)).map(|_| next(256) as u8).collect();
+                    buffer.extend(&bytes);
+                    model.extend(&bytes);
+                }
+                2 | 3 => {
+                    // Small pieces, copied, and large ones, given.
+                    let length = if next(2) == 0 {
+                        1 + next(1024)
+                    } else {
+                        1025 + next(3000)
+                    };
+                    let start = next(8192 - length);
+                    let piece = block.range(start..start + length);
+                    model.extend(&piece[..]);
+                    buffer.give(piece);
+                }
+                4 => {
+                    let n = next(model.len() + 1);
+                    buffer.advance(n);
+                    model.drain(..n);
+                }
+                5 => {
+                    let limit = next(model.len() + 2);
+                    match buffer.take_front(limit) {
+                        Some(piece) => {
+                            assert!(!piece.is_empty() && piece.len() <= limit);
+                            assert_eq!(piece[..], model[..piece.len()]);
+                            model.drain(..piece.len());
+                        }
+                        None => assert!(limit == 0 || model.is_empty()),
+                    }
+                }
+                6 => {
+                    let bytes = [next(256) as u8; 3];
+                    buffer.own_mut().extend(&bytes);
+                    model.extend(bytes);
+                }
+                _ => {
+                    if next(4) == 0 {
+                        assert_eq!(buffer.data_mut(), &model[..]);
+                    } else {
+                        buffer.clear();
+                        model.clear();
+                    }
+                }
+            }
+            assert_eq!(buffer.len(), model.len());
+            assert_eq!(buffer.is_empty(), model.is_empty());
+            assert!(buffer.segments().all(|segment| !segment.is_empty()));
+            assert_eq!(buffer.segments().next().unwrap_or(&[]), buffer.data());
+            assert_eq!(segments(&buffer).concat(), model);
+        }
+    }
 }
 
 #[test]

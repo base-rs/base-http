@@ -11,9 +11,8 @@
 //!   and each connection is given its payload without a copy, after a
 //!   header of its own, with `session::write_message`.
 //! - **assembled**: as **shared**, for a message the server received in
-//!   four fragments with nothing before them in its input, so that it is
-//!   given after a block of its header and first bytes, kept apart once, or
-//!   in it, up to 2049 bytes.
+//!   four fragments with nothing before them in its input, which the
+//!   decoder gathers at its front.
 //! - **built**: as **shared**, for a message the server made itself, from
 //!   its own bytes, kept with `Message::into_owned`, as a broadcast is.
 //! - **adopted**: as **built**, for one made from a vector the server owns
@@ -29,9 +28,13 @@
 //! `FANOUT_CASE=mode/size/recipients` names one case; without it, every case
 //! runs, each in a process of its own. With `FANOUT_WRITE=1`, each
 //! connection's frame is written to `/dev/null` with `writev`, so that the
-//! kernel's part is measured too. It prints nanoseconds and allocations per
-//! message sent to one connection.
+//! kernel's part is measured too. With `FANOUT_VIA=http1` or
+//! `http1-chunked`, each connection's frame is sent through base-http1's
+//! body writer instead, with fixed or chunked framing, and the writes'
+//! slices are counted. It prints nanoseconds and allocations per message
+//! sent to one connection.
 
+mod fanout_http1;
 mod fanout_via;
 
 use std::{
@@ -71,9 +74,9 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 const MODES: [&str; 6] = ["shared", "assembled", "built", "adopted", "direct", "copy"];
-// 2049 and 2050 bytes, either side of where an assembled message stops
-// being sent whole in its block.
-const SIZES: [usize; 7] = [16, 125, 1024, 2049, 2050, 65536, 1048576];
+// 2049 and 2050 bytes, either side of where #130 stopped sending an
+// assembled message whole in a block of its own.
+const SIZES: [usize; 8] = [16, 125, 1024, 2049, 2050, 16384, 65536, 1048576];
 const RECIPIENTS: [usize; 3] = [1, 16, 256];
 
 fn main() {
@@ -139,10 +142,21 @@ fn measure(case: &str, budget: Duration) {
         sent += (rounds * recipients) as u64;
     }
     let seconds = elapsed.as_secs_f64();
+    let via = fanout_http1::via();
+    let writes = fanout_http1::WRITES.load(Ordering::Relaxed);
+    // A build whose connections ignore `FANOUT_VIA`, as `main.patch`'s does,
+    // would be measured as gathered under another name.
+    assert!(
+        via == "gathered" || writes > 0,
+        "this build does not send through {via}"
+    );
     println!(
-        "{{\"case\":\"{mode}\",\"size\":{size},\"recipients\":{recipients},\"write\":{write},\"sent\":{sent},\"ns_per_send\":{:.2},\"gib_per_second\":{:.3},\"allocations_per_send\":{:.4}}}",
+        "{{\"case\":\"{mode}\",\"size\":{size},\"recipients\":{recipients},\"write\":{write},\"via\":\"{via}\",\"sent\":{sent},\"ns_per_send\":{:.2},\"gib_per_second\":{:.3},\"allocations_per_send\":{:.4},\"slices_per_write\":{:.3},\"most_slices\":{},\"spills_per_write\":{:.4}}}",
         seconds * 1e9 / sent as f64,
         bytes as f64 / seconds / (1u64 << 30) as f64,
         allocations as f64 / sent as f64,
+        fanout_http1::SLICES.load(Ordering::Relaxed) as f64 / writes.max(1) as f64,
+        fanout_http1::MOST_SLICES.load(Ordering::Relaxed),
+        fanout_http1::SPILLS.load(Ordering::Relaxed) as f64 / writes.max(1) as f64,
     );
 }

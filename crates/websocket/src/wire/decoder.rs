@@ -9,7 +9,6 @@ use super::{
     CONTROL_PAYLOAD_SIZE_LIMIT, ControlKind, DEFAULT_MESSAGE_SIZE_LIMIT, Input, MessageKind,
     ProtocolError, Role,
     close::{CloseCode, parse_close},
-    encoder::{FrameHeader, opcode},
     error::fail,
     frame::{BINARY, CLOSE, CONTINUATION, Header, PING, PONG, TEXT},
     mask::{apply_mask, unmask_ascii, unmask_from},
@@ -732,38 +731,30 @@ impl Decoder {
     // shared.
     #[inline]
     fn fence(&mut self) {
-        let (kind, start, length) = match self.ready {
+        let (start, length) = match self.ready {
             Ready::Frame {
-                kind,
                 start,
                 length,
                 message: true,
-            } => (kind, start, length),
+                ..
+            } => (start, length),
             Ready::Data {
-                kind,
                 length,
                 message: true,
                 ..
-            } => (kind, 0, length),
+            } => (0, length),
             _ => return,
         };
         if length >= SHARED && length >= self.input.fence_floor() {
-            self.fence_frame(kind, start, length);
+            self.fence_frame(start, length);
         }
     }
 
-    // Fence a large message found at `start` in the input, with the header
-    // a server sends it with written right before it, so that kept, it is
-    // sent as it lies, header and payload in one piece: over the end of the
-    // header a message in one frame arrived with, which is never shorter, or,
-    // for a message assembled from fragments, over whatever was consumed
-    // before it, when the input still has those bytes and nothing shares
-    // them; `Bytes::keep` finds the header again, and keeps it apart when it
-    // is not there, and a message not fenced is copied when kept.
+    // Fence a large message found at `start` in the input, so that kept, it
+    // is shared where it lies; a message not fenced is copied when kept.
     #[inline(never)]
-    fn fence_frame(&mut self, kind: MessageKind, start: usize, length: usize) {
-        let header = FrameHeader::new(true, opcode(kind), length, None);
-        self.input.fence(start..start + length, header.as_ref());
+    fn fence_frame(&mut self, start: usize, length: usize) {
+        self.input.fence(start..start + length, &[]);
     }
 
     // Decode the common case without the general path's bookkeeping: with
@@ -803,7 +794,7 @@ impl Decoder {
             Err(error) => return Some(Err(fail(&mut self.failed, error))),
         };
         if assembling && length >= SHARED && length >= self.input.fence_floor() {
-            self.fence_frame(kind, start, length);
+            self.fence_frame(start, length);
         }
         self.ready = Ready::Frame {
             kind,

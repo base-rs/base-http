@@ -1,20 +1,11 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use std::{
-    fmt, hash,
-    ops::Deref,
-    str,
-    sync::{Arc, OnceLock},
-};
+use std::{fmt, hash, ops::Deref, str};
 
 use base_buffer::{SharedBytes, StreamBuffer};
 
-use super::{
-    CloseCode, ControlKind, MessageKind,
-    encoder::{FrameHeader, opcode},
-};
-use crate::session::GIVEN_COPIED;
+use super::{CloseCode, ControlKind, MessageKind};
 
 /// A data message's bytes, borrowed: read as a `&[u8]`, through [`Deref`] or
 /// [`as_bytes`](Self::as_bytes). `Copy`, with no destructor, so reading
@@ -46,95 +37,38 @@ impl<'a> Bytes<'a> {
         self.bytes
     }
 
-    // The bytes of a data message of `kind` kept: shared where they lie in
-    // the input when it fenced them, with the header a server sends them
-    // with when the decoder wrote it before them, and copied otherwise; and
-    // the length of that header, or 0.
+    // The bytes kept: shared where they lie in the input when it fenced
+    // them, and copied otherwise.
     #[inline]
-    fn keep(self, kind: Option<MessageKind>) -> Kept {
+    fn keep(self) -> SharedBytes {
         // The input is as it was when it fenced them, or not, since they
-        // borrow it: bytes shorter than its floor were not.
-        // Only a data message's bytes come with the input.
+        // borrow it: bytes shorter than its floor were not. Only a data
+        // message's bytes come with the input.
         if self.bytes.len() >= SHARED
-            && let Some(kind) = kind
-            && let Some(kept) = keep_large(self.bytes, self.input, kind)
+            && let Some(input) = self.input
+            && let Some(shared) = keep_large(self.bytes, input)
         {
-            return kept;
+            return shared;
         }
-        (SharedBytes::copy_from_slice(self.bytes), 0, None)
+        SharedBytes::copy_from_slice(self.bytes)
     }
 }
-
-// Bytes kept: shared or copied, the length of the header a server sends them
-// with before them when it lies there, and, when they are shared without it,
-// a cell for the block they are sent after, which their first send fills.
-type Kept = (SharedBytes, u8, Option<Arc<OnceLock<SharedBytes>>>);
-
-// The bytes kept apart after the header when a message is sent without it
-// before it: more than a body buffer copies of what it is given, so that
-// header and bytes are given to it as they are, and the rest after them,
-// neither copied, nor anything before them frozen into storage of its own;
-// or all of them, when the rest would be short enough to be copied.
-const HEAD: usize = GIVEN_COPIED + 1;
 
 // Bytes shorter than this are never fenced, and so copied when kept without
 // asking the input; the input decides for longer ones.
 const SHARED: usize = 512;
 
-// Keep the bytes of a data message of `kind` of at least `SHARED` bytes, out
-// of line, so that keeping a small message neither calls this nor meets what
-// it returns: shared where they lie when the input fenced them, copied with
-// the header when longer than `GIVEN_COPIED`, and `None` otherwise, for the
-// caller to copy them.
+// Keep the bytes of a data message of at least `SHARED` bytes from the
+// input, out of line, so that keeping a small message neither calls this
+// nor meets what it returns: shared where they lie when the input fenced
+// them, which bytes at least its floor always are as the decoder fences
+// them, and `None` otherwise, for the caller to copy them.
 #[inline(never)]
-fn keep_large(bytes: &[u8], input: Option<&StreamBuffer>, kind: MessageKind) -> Option<Kept> {
-    if let Some(input) = input
-        && bytes.len() >= input.fence_floor()
-        && let Some(kept) = keep_shared(bytes, input, kind)
-    {
-        return Some(kept);
+fn keep_large(bytes: &[u8], input: &StreamBuffer) -> Option<SharedBytes> {
+    if bytes.len() < input.fence_floor() {
+        return None;
     }
-    (bytes.len() > GIVEN_COPIED).then(|| copy_framed(bytes, kind))
-}
-
-// Copy the large bytes of a data message of `kind` that the input does not
-// share, as an application's own are, once, with the header a server sends
-// them with before them, so that sent to many connections they are given to
-// each as one piece, as a message the input shares with its header is,
-// rather than after a header each connection's buffer copies and freezes,
-// an allocation for each connection.
-#[inline(never)]
-fn copy_framed(bytes: &[u8], kind: MessageKind) -> Kept {
-    let header = FrameHeader::new(true, opcode(kind), bytes.len(), None);
-    let header = header.as_ref();
-    let mut framed = Vec::with_capacity(header.len() + bytes.len());
-    framed.extend_from_slice(header);
-    framed.extend_from_slice(bytes);
-    (SharedBytes::from(framed), header.len() as u8, None)
-}
-
-// Keep large bytes of the input, as `Bytes::keep` does: the header the
-// decoder writes before a large data message it fences is the one a server
-// sends it with, which its kind and length decide, so it is found by
-// sharing that many bytes before the message too, when the input fenced
-// them, and comparing. `None` when the input did not fence them, which
-// bytes at least its floor always are as the decoder fences them, for the
-// caller to copy them. Shared without the header, as a message assembled
-// at the input's front is, with nothing consumed before it, they are sent
-// after a block `OwnedMessage::apart` keeps, built the first time it is.
-#[inline(never)]
-fn keep_shared(bytes: &[u8], input: &StreamBuffer, kind: MessageKind) -> Option<Kept> {
-    let header = FrameHeader::new(true, opcode(kind), bytes.len(), None);
-    let header = header.as_ref();
-    if let Some(frame) = input.share(bytes, header.len())
-        && frame[..header.len()] == *header
-    {
-        return Some((frame, header.len() as u8, None));
-    }
-    input.share(bytes, 0).map(|shared| {
-        let apart = (bytes.len() > GIVEN_COPIED).then(|| Arc::new(OnceLock::new()));
-        (shared, 0, apart)
-    })
+    input.share(bytes, 0)
 }
 
 impl Deref for Bytes<'_> {
@@ -351,10 +285,11 @@ impl<'a> Message<'a> {
     /// payload shared where it arrived, without a copy, when it is large, at
     /// least 512 bytes and half of the input's storage, and copied into a
     /// block of its own otherwise, as the bytes of a message an application
-    /// builds are; a control frame's copied. A data message of more than
-    /// 1 KiB is copied with the header a server sends it with before it, so
-    /// that [`session::write_message`](crate::session::write_message) gives
-    /// it to many connections as one piece, which none of them copies.
+    /// builds are; a control frame's copied. Kept, a data message of more
+    /// than 1 KiB, shared or copied, is given by
+    /// [`session::write_message`](crate::session::write_message) after its
+    /// header without a copy, so that sending it to many connections copies
+    /// none of it for any of them.
     #[inline]
     pub fn into_owned(self) -> OwnedMessage {
         let (kind, payload, code, data) = match self {
@@ -373,13 +308,10 @@ impl<'a> Message<'a> {
                 None,
             ),
         };
-        let (payload, framed, apart) = payload.keep(data);
         OwnedMessage {
             kind,
             data,
-            payload,
-            framed,
-            apart,
+            payload: payload.keep(),
             code,
         }
     }
@@ -441,14 +373,8 @@ pub struct OwnedMessage {
     kind: Kind,
     // The kind a data message is sent as, read without matching on `kind`.
     data: Option<MessageKind>,
-    // The payload, after the header a server sends it with when `framed`
-    // is that header's length, or a close frame's reason.
+    // The payload, or a close frame's reason.
     payload: SharedBytes,
-    framed: u8,
-    // For a large data message held without the header a server sends it
-    // with before it, that header and the payload's first bytes, built when
-    // it is first sent: see `apart`.
-    apart: Option<Arc<OnceLock<SharedBytes>>>,
     // A close frame's code, when it carried one.
     code: Option<CloseCode>,
 }
@@ -474,11 +400,8 @@ impl OwnedMessage {
     /// vector its capacity, so slice or shrink a buffer before adopting it.
     /// Sent unmasked with
     /// [`session::write_message`](crate::session::write_message), one of
-    /// more than 1 KiB is given after a block of the header a server sends it
-    /// with and its first 1025 bytes, or in that block alone up to 2049
-    /// bytes, built on its first such send and kept with the message, so
-    /// that sending it to many connections costs each a count for each piece
-    /// and no allocation.
+    /// more than 1 KiB is given after its header without a copy, so that
+    /// sending it to many connections costs each a count and no allocation.
     /// Control frames, whose payloads are at most 125 bytes and always
     /// copied, are made with [`Message::into_owned`].
     ///
@@ -507,13 +430,11 @@ impl OwnedMessage {
     }
 
     // Keep `payload` as a data message of `kind`: adopted when at least
-    // `SHARED` bytes, with a cell for the block it is sent after when more
-    // than `GIVEN_COPIED`, whatever its owner keeps alive, as `binary`
-    // says, and copied when shorter, so that a payload of less than 512
-    // bytes, a piece of a larger buffer or not, keeps nothing else alive.
+    // `SHARED` bytes, whatever its owner keeps alive, as `binary` says, and
+    // copied when shorter, so that a payload of less than 512 bytes, a piece
+    // of a larger buffer or not, keeps nothing else alive.
     fn adopt(kind: Kind, data: MessageKind, payload: SharedBytes) -> Self {
-        let length = payload.len();
-        let payload = if length < SHARED {
+        let payload = if payload.len() < SHARED {
             SharedBytes::copy_from_slice(&payload)
         } else {
             payload
@@ -522,8 +443,6 @@ impl OwnedMessage {
             kind,
             data: Some(data),
             payload,
-            framed: 0,
-            apart: (length > GIVEN_COPIED).then(|| Arc::new(OnceLock::new())),
             code: None,
         }
     }
@@ -531,7 +450,7 @@ impl OwnedMessage {
     /// The message, borrowed, read as any message is.
     #[inline]
     pub fn as_message(&self) -> Message<'_> {
-        let bytes = &self.payload[usize::from(self.framed)..];
+        let bytes = &self.payload[..];
         match self.kind {
             Kind::Text => Message::Text(Text(Bytes::from(bytes))),
             Kind::Binary => Message::Binary(Bytes::from(bytes)),
@@ -560,40 +479,13 @@ impl OwnedMessage {
     /// The payload, or a close frame's reason, as base-buffer's
     /// [`SharedBytes`], without a copy.
     pub fn into_payload(self) -> SharedBytes {
-        match self.framed {
-            0 => self.payload,
-            framed => self.payload.range(usize::from(framed)..self.payload.len()),
-        }
+        self.payload
     }
 
-    // The payload as it is held, and the length of the header a server
-    // sends it with before it there, or 0.
+    // The payload as it is held, to give without a copy.
     #[inline]
-    pub(crate) fn shared(&self) -> (&SharedBytes, usize) {
-        (&self.payload, usize::from(self.framed))
-    }
-
-    // For a data message of more than `GIVEN_COPIED` bytes, shared where it
-    // arrived without the header a server sends it with before it: that
-    // header and the payload's first `HEAD` bytes, or all of them when the
-    // rest would be no more than `GIVEN_COPIED`, copied once, the first time
-    // it is sent so, and kept with the message, so that sending it to many
-    // connections gives each this block and the rest of the payload, neither
-    // copied for each connection, and shared by its clones. Built on first
-    // use, so keeping such a message costs only an empty cell for it, and a
-    // client, which masks, never fills it. `None` for anything else. `kind`
-    // is the message's own.
-    pub(crate) fn apart(&self, kind: MessageKind) -> Option<&SharedBytes> {
-        let payload = &self.payload;
-        Some(self.apart.as_ref()?.get_or_init(|| {
-            let header = FrameHeader::new(true, opcode(kind), payload.len(), None);
-            let end = if payload.len() - HEAD <= GIVEN_COPIED {
-                payload.len()
-            } else {
-                HEAD
-            };
-            SharedBytes::copy_from_slice(&[header.as_ref(), &payload[..end]].concat())
-        }))
+    pub(crate) fn shared(&self) -> &SharedBytes {
+        &self.payload
     }
 }
 
@@ -688,7 +580,7 @@ impl Sendable for OwnedMessage {
     #[inline]
     fn data(&self, _: Token) -> Option<(MessageKind, &[u8])> {
         let kind = self.data?;
-        Some((kind, &self.payload[usize::from(self.framed)..]))
+        Some((kind, &self.payload[..]))
     }
 }
 

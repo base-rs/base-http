@@ -31,8 +31,8 @@ use base_http::body::{BodyBuffer, Read, ReadableBody};
 use base_scheduler::Cancellation;
 
 use crate::wire::{
-    ClosePayload, Decoder, Encoder, FrameHeader, Message, MessageKind, OwnedMessage, Sendable,
-    apply_mask, encoder::opcode, message::Token,
+    ClosePayload, Decoder, Encoder, FrameHeader, Message, OwnedMessage, Sendable, apply_mask,
+    message::Token,
 };
 
 /// Read once from `body` into `decoder`'s input, waiting until the body adds
@@ -85,21 +85,13 @@ pub fn try_read<B: ReadableBody>(
 /// Write `message`, a borrowed [`Message`] or an
 /// [`OwnedMessage`], as one frame after what
 /// `buffer` holds, for a body to send: its header, from `encoder`, then its
-/// payload. An owned message's payload of more than 1 KiB is given without a
-/// copy, as base-buffer's `SharedBytes`, so that one message kept with
-/// [`Message::into_owned`] and sent to many connections costs each a count,
-/// and a body writer sends header and payload together, in one vectored
-/// write: kept as a server received it, it is given with the header a
-/// server sends it with, which the decoder wrote before it, as one piece;
-/// built by the application from its own bytes, or copied when kept, it was
-/// copied once with that header before it, and is given as one piece too;
-/// made with [`OwnedMessage::binary`] or [`OwnedMessage::text`] from the
-/// application's own buffer, or reassembled with no room before it, it is
-/// given after a block of the header and its first bytes, or all of them,
-/// built the first time it is sent so and kept with it; none of it is copied, nor anything allocated,
-/// for each connection, unless it is sent as the last fragment of a message
-/// `encoder` is continuing, whose header is a continuation's, written for
-/// each connection.
+/// payload. An owned message's payload of more than 1 KiB, kept with
+/// [`Message::into_owned`] or made with [`OwnedMessage::binary`] or
+/// [`OwnedMessage::text`], is given without a copy, as base-buffer's
+/// `SharedBytes`, after its header, which is written into the buffer's own
+/// storage and stays in front of the payload, so that one message sent to
+/// many connections costs each a count and no allocation, and a body writer
+/// sends header and payload together, in one vectored write.
 /// Anything else is copied after the header, as [`BodyBuffer::give`] copies
 /// a small piece, costing what encoding the header and copying the payload
 /// does. A client masks the payload with `mask`, a new key for each frame,
@@ -141,7 +133,7 @@ pub fn write_message(
         && payload.len() > GIVEN_COPIED
         && let Some(owned) = message.owned(Token(()))
     {
-        return give(&header, kind, owned, buffer);
+        return give(&header, owned, buffer);
     }
     buffer.extend(header.as_ref());
     copy(payload, mask, buffer);
@@ -161,37 +153,13 @@ fn copy(payload: &[u8], mask: Option<[u8; 4]>, buffer: &mut BodyBuffer) {
     }
 }
 
-// Give an owned message's payload after `header`: as it lies, in one piece,
-// when it was kept with that header before it, and otherwise after the
-// block of that header and its first bytes the message keeps apart, when
-// that is the header, so that none of it is copied for each connection.
-fn give(header: &FrameHeader, kind: MessageKind, owned: &OwnedMessage, buffer: &mut BodyBuffer) {
-    let (shared, framed) = owned.shared();
-    if framed != 0 && shared[..framed] == *header.as_ref() {
-        buffer.give(shared.clone());
-        return;
-    }
-    let header = header.as_ref();
-    // The block holds the header a server sends the whole message with,
-    // which a continuation's is not: asked only then, it is never built for
-    // a send it cannot serve.
-    if framed == 0
-        && header[0] == 0x80 | opcode(kind)
-        && let Some(apart) = owned.apart(kind)
-        && apart.starts_with(header)
-    {
-        buffer.give(apart.clone());
-        let given = apart.len() - header.len();
-        if given < shared.len() {
-            buffer.give(shared.range(given..shared.len()));
-        }
-        return;
-    }
-    buffer.extend(header);
-    buffer.give(match framed {
-        0 => shared.clone(),
-        _ => shared.range(framed..shared.len()),
-    });
+// Give an owned message's payload after `header`, which the buffer keeps in
+// front of it as its own data, so that none of it is copied for each
+// connection, nor anything allocated.
+#[inline]
+fn give(header: &FrameHeader, owned: &OwnedMessage, buffer: &mut BodyBuffer) {
+    buffer.extend(header.as_ref());
+    buffer.give(owned.shared().clone());
 }
 
 // Write a control frame, copied after its header.

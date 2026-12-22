@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index c12a09fe..c9d80575 100644
+index c12a09fe..38fe63ff 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -2,6 +2,41 @@
+@@ -2,6 +2,50 @@
  # It is not intended for manual editing.
  version = 4
  
@@ -14,11 +14,11 @@ index c12a09fe..c9d80575 100644
 +
 +[[package]]
 +name = "base-buffer"
-+version = "0.1.0"
++version = "0.2.0"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "e7311de0e51922bf7d253249e51ea5a96678af72e0752b492001b9045a51959a"
++checksum = "cc0e004319d9d95dad65ef771198a57020ec4296cce90e4e98582b725af391a5"
 +dependencies = [
-+ "base-scheduler",
++ "base-scheduler 0.7.0",
 +]
 +
 +[[package]]
@@ -27,7 +27,16 @@ index c12a09fe..c9d80575 100644
 +source = "registry+https://github.com/rust-lang/crates.io-index"
 +checksum = "c5dab860df48ec6e85fb41a11316d937626162f831777beaacda4fffda99f053"
 +dependencies = [
-+ "base-scheduler",
++ "base-scheduler 0.6.8",
++]
++
++[[package]]
++name = "base-endpoint"
++version = "0.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "71d3c3702516ec444a52dc48d0db9b173837b0081cdb90d69295d11e9cea8543"
++dependencies = [
++ "base-scheduler 0.7.0",
 +]
 +
 +[[package]]
@@ -36,7 +45,7 @@ index c12a09fe..c9d80575 100644
 +dependencies = [
 + "arrayvec",
 + "base-buffer",
-+ "base-scheduler",
++ "base-scheduler 0.7.0",
 + "event-listener",
 + "smallvec",
 +]
@@ -44,19 +53,19 @@ index c12a09fe..c9d80575 100644
  [[package]]
  name = "base-http-websocket"
  version = "0.0.0"
-@@ -13,7 +48,11 @@ dependencies = [
+@@ -13,7 +57,11 @@ dependencies = [
  name = "base-http-websocket-benchmark"
  version = "0.0.0"
  dependencies = [
-+ "base-endpoint",
++ "base-endpoint 0.4.4",
 + "base-http",
   "base-http-websocket",
 + "base-http1",
-+ "base-scheduler",
++ "base-scheduler 0.6.8",
   "fastwebsockets",
   "futures-lite",
   "libc",
-@@ -21,6 +60,27 @@ dependencies = [
+@@ -21,6 +69,36 @@ dependencies = [
   "tungstenite",
  ]
  
@@ -65,9 +74,9 @@ index c12a09fe..c9d80575 100644
 +version = "0.4.0"
 +dependencies = [
 + "base-buffer",
-+ "base-endpoint",
++ "base-endpoint 0.5.0",
 + "base-http",
-+ "base-scheduler",
++ "base-scheduler 0.7.0",
 + "httparse",
 + "smallvec",
 +]
@@ -81,10 +90,19 @@ index c12a09fe..c9d80575 100644
 + "event-listener",
 +]
 +
++[[package]]
++name = "base-scheduler"
++version = "0.7.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "080d248acc48e37aef9b05ab3ba4da9071f1d2246674ed64e72df8bc93a18c89"
++dependencies = [
++ "event-listener",
++]
++
  [[package]]
  name = "bytes"
  version = "1.12.2"
-@@ -53,6 +113,16 @@ dependencies = [
+@@ -53,6 +131,16 @@ dependencies = [
   "libc",
  ]
  
@@ -101,7 +119,7 @@ index c12a09fe..c9d80575 100644
  [[package]]
  name = "fastrand"
  version = "2.5.0"
-@@ -120,6 +190,12 @@ dependencies = [
+@@ -120,6 +208,12 @@ dependencies = [
   "rand_core 0.10.1",
  ]
  
@@ -114,7 +132,7 @@ index c12a09fe..c9d80575 100644
  [[package]]
  name = "libc"
  version = "0.2.191"
-@@ -224,6 +300,12 @@ version = "0.10.1"
+@@ -224,6 +318,12 @@ version = "0.10.1"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
  
@@ -154,10 +172,10 @@ index d19cb6e1..7f534157 100644
  fastwebsockets = { version = "=0.10.0", default-features = false }
 diff --git a/src/fanout.rs b/src/fanout.rs
 new file mode 100644
-index 00000000..4fe006c5
+index 00000000..7de19a05
 --- /dev/null
 +++ b/src/fanout.rs
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,162 @@
 +// Released under the MIT License.
 +// Copyright, 2026, by Samuel Williams.
 +
@@ -171,9 +189,8 @@ index 00000000..4fe006c5
 +//!   and each connection is given its payload without a copy, after a
 +//!   header of its own, with `session::write_message`.
 +//! - **assembled**: as **shared**, for a message the server received in
-+//!   four fragments with nothing before them in its input, so that it is
-+//!   given after a block of its header and first bytes, kept apart once, or
-+//!   in it, up to 2049 bytes.
++//!   four fragments with nothing before them in its input, which the
++//!   decoder gathers at its front.
 +//! - **built**: as **shared**, for a message the server made itself, from
 +//!   its own bytes, kept with `Message::into_owned`, as a broadcast is.
 +//! - **adopted**: as **built**, for one made from a vector the server owns
@@ -189,9 +206,13 @@ index 00000000..4fe006c5
 +//! `FANOUT_CASE=mode/size/recipients` names one case; without it, every case
 +//! runs, each in a process of its own. With `FANOUT_WRITE=1`, each
 +//! connection's frame is written to `/dev/null` with `writev`, so that the
-+//! kernel's part is measured too. It prints nanoseconds and allocations per
-+//! message sent to one connection.
++//! kernel's part is measured too. With `FANOUT_VIA=http1` or
++//! `http1-chunked`, each connection's frame is sent through base-http1's
++//! body writer instead, with fixed or chunked framing, and the writes'
++//! slices are counted. It prints nanoseconds and allocations per message
++//! sent to one connection.
 +
++mod fanout_http1;
 +mod fanout_via;
 +
 +use std::{
@@ -231,9 +252,9 @@ index 00000000..4fe006c5
 +static ALLOCATOR: Counting = Counting;
 +
 +const MODES: [&str; 6] = ["shared", "assembled", "built", "adopted", "direct", "copy"];
-+// 2049 and 2050 bytes, either side of where an assembled message stops
-+// being sent whole in its block.
-+const SIZES: [usize; 7] = [16, 125, 1024, 2049, 2050, 65536, 1048576];
++// 2049 and 2050 bytes, either side of where #130 stopped sending an
++// assembled message whole in a block of its own.
++const SIZES: [usize; 8] = [16, 125, 1024, 2049, 2050, 16384, 65536, 1048576];
 +const RECIPIENTS: [usize; 3] = [1, 16, 256];
 +
 +fn main() {
@@ -299,12 +320,50 @@ index 00000000..4fe006c5
 +        sent += (rounds * recipients) as u64;
 +    }
 +    let seconds = elapsed.as_secs_f64();
++    let via = fanout_http1::via();
++    let writes = fanout_http1::WRITES.load(Ordering::Relaxed);
++    // A build whose connections ignore `FANOUT_VIA`, as `main.patch`'s does,
++    // would be measured as gathered under another name.
++    assert!(
++        via == "gathered" || writes > 0,
++        "this build does not send through {via}"
++    );
 +    println!(
-+        "{{\"case\":\"{mode}\",\"size\":{size},\"recipients\":{recipients},\"write\":{write},\"sent\":{sent},\"ns_per_send\":{:.2},\"gib_per_second\":{:.3},\"allocations_per_send\":{:.4}}}",
++        "{{\"case\":\"{mode}\",\"size\":{size},\"recipients\":{recipients},\"write\":{write},\"via\":\"{via}\",\"sent\":{sent},\"ns_per_send\":{:.2},\"gib_per_second\":{:.3},\"allocations_per_send\":{:.4},\"slices_per_write\":{:.3},\"most_slices\":{},\"spills_per_write\":{:.4}}}",
 +        seconds * 1e9 / sent as f64,
 +        bytes as f64 / seconds / (1u64 << 30) as f64,
 +        allocations as f64 / sent as f64,
++        fanout_http1::SLICES.load(Ordering::Relaxed) as f64 / writes.max(1) as f64,
++        fanout_http1::MOST_SLICES.load(Ordering::Relaxed),
++        fanout_http1::SPILLS.load(Ordering::Relaxed) as f64 / writes.max(1) as f64,
 +    );
++}
+diff --git a/src/fanout_http1.rs b/src/fanout_http1.rs
+new file mode 100644
+index 00000000..a0aefeca
+--- /dev/null
++++ b/src/fanout_http1.rs
+@@ -0,0 +1,21 @@
++// Released under the MIT License.
++// Copyright, 2026, by Samuel Williams.
++
++//! `main` sends each connection's frame gathered only, as its
++//! [`fanout_via`](crate::fanout_via) does: no `FANOUT_VIA` path is built for
++//! it, and the counters stay at zero, so that asking for one fails.
++
++use std::sync::atomic::AtomicU64;
++
++pub static WRITES: AtomicU64 = AtomicU64::new(0);
++pub static SLICES: AtomicU64 = AtomicU64::new(0);
++pub static SPILLS: AtomicU64 = AtomicU64::new(0);
++pub static MOST_SLICES: AtomicU64 = AtomicU64::new(0);
++
++/// The path frames take, as `FANOUT_VIA` names it.
++pub fn via() -> String {
++    std::env::var("FANOUT_VIA")
++        .ok()
++        .filter(|via| !via.is_empty())
++        .unwrap_or_else(|| "gathered".into())
 +}
 diff --git a/src/fanout_via.rs b/src/fanout_via.rs
 new file mode 100644

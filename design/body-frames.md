@@ -228,7 +228,7 @@ A body read into a buffer its caller owns serves every kind of data with one met
 
 ### Given data apart from the own storage
 
-A `StreamBuffer` is one contiguous region, so a parser never meets data split across segments; given data cannot join it without a copy. The body buffer keeps the two apart, given data first and own data after it, which is the order every body produces: a body that gives data holds all of its data, and a body that reads a source reads into the own storage. Moving own data into the given list before giving more keeps the order for the rare producer that mixes them, at the cost of `take_front` on its own data, which shares a large piece. A writer sends the given segments and the own data in one vectored write, and a parser that needs the data contiguous asks for it with `data_mut`, which gathers only when given data is present.
+A `StreamBuffer` is one contiguous region, so a parser never meets data split across segments; given data cannot join it without a copy. The body buffer keeps the two apart, given data first and own data after it, which is the order every body produces: a body that gives data holds all of its data, and a body that reads a source reads into the own storage. Moving own data into the given list before giving more keeps the order for the rare producer that mixes them, at the cost of `take_front` on its own data, which shares a large piece. A writer sends the given segments and the own data in one vectored write, and a parser that needs the data contiguous asks for it with `data_mut`, which gathers only when given data is present. Since 2026-12-22, own data written before anything is given stays in front of the given data, where it is, so that a frame's header written before a shared payload is sent as a slice of its own without a copy or a handle: [own data in front of given data](#own-data-in-front-of-given-data-the-header-machinery-removed).
 
 ### base-buffer's buffers
 
@@ -715,6 +715,8 @@ Decided by the user on 2026-12-21, on fragmented text of 1 KiB, 34 instructions 
 
 ### Messages an application builds, sent as one piece
 
+Superseded by [own data in front of given data](#own-data-in-front-of-given-data-the-header-machinery-removed): the paths below were #130's, and the table records what each cost then.
+
 Asked by the user on 2026-12-21: a server broadcasting a message it built itself is the commonest fan-out, and the goal is fan-out without a copy or an allocation for each connection. An `OwnedMessage` was then made only by `Message::into_owned`; an application built one from a borrowed `Message` over its own bytes, which `into_owned` copies, since the crate had no constructor that adopts a `Vec<u8>`, `String` or `SharedBytes`, as `OwnedMessage::binary` and `text` now do, [below](#messages-an-application-builds-sent-as-one-piece). Such a copy had nothing before it, so `session::write_message` wrote the header into each connection's body buffer and gave the payload after it, and the buffer, given a piece after its own data, froze the header into storage of its own: one allocation for each connection, 42 ns a connection against 28 ns for a message kept with its header.
 
 Now `into_owned` copies a data message of more than 1 KiB that the input does not share, an application's as well as a large decoded one below the input's sharing floor, once, with the header a server sends it with before it, as the decoder writes it before a message it fences, so that it is given to every connection as one piece. Small keeps are not touched: the copy is taken only past the test for 512 bytes keeping already made.
@@ -741,6 +743,30 @@ Keeping, against `r12`: messages of 16 and 125 bytes within 1.5%, overlapping; o
 **Fragmented messages by `decode_message` on the default build.** In the same run they took more than `r12`, apart: text of 16, 125 and 1,024 bytes 4.9%, 4.7% and 6.7% more, binary of 16 bytes 8.4% more, and 5.6–7.1% more than `d9dea7c8`, whose `decode_message` is the same code. Decided by the user on 2026-12-22 as code placement, as for mixed text, with no change to the code: the instructions are `d9dea7c8`'s within 0.1%, 864.2 a message against 864.6 for text of 16 bytes; aligned, every one overlaps `r12`; and the counter run before it measured the same comparison 14% faster, at the same instructions.
 
 The oracle builds every message it keeps again from its own bytes and checks that it is equal, is received as it was when sent, and, larger than 1 KiB, is held with its header. Decided by the user on 2026-12-21: `OwnedMessage::binary(impl Into<SharedBytes>)` and `OwnedMessage::text(String)` make a message from the application's own buffer, a `Vec<u8>`, `Box<[u8]>`, `String` or `SharedBytes`, beside the copying `Message::…(..).into_owned()`. A payload of at least 512 bytes is adopted without a copy, and a smaller one copied, as `into_owned` copies small ones, so that a small piece of a larger buffer does not keep the rest alive; text stays checked, a `String` being UTF-8. A vector has no room before its bytes for the header, so one of more than 1 KiB is sent unmasked after the block of its header and first 1025 bytes that reassembled messages are sent after, built on its first send, or in it alone up to 2049 bytes: each connection costs counts and no allocation. Control frames, whose payloads are at most 125 bytes and always copied, have no adopting form. The oracle adopts every message it keeps, binary and text, and checks that it is equal and received as it was sent, as a server and masked as a client.
+
+### Own data in front of given data, the header machinery removed
+
+Decided by the user on 2026-12-22, after the buffer-model prototype's claim 1c, in [`results/second-segment-20261222`](../benchmarks/websocket/results/second-segment-20261222) on the `buffer-model-at0` branch: a header written for each connection, sent as a second slice in front of a shared payload, cost what #130's one piece did or less, on base-buffer 0.2.0 and with a change to `BodyBuffer`'s internals alone. So `BodyBuffer` keeps own data written before anything is given where it is, in front of the given data, and a writer sends the two as separate slices: no freeze, no split of the own storage, no counted handle, and no interface change. The order is the own data's first bytes up to where the given data was added, the given segments, then the rest of the own data; `segments` yields them in that order, and `data`, `advance`, `take_front` and `data_mut` read and consume them so. Own data written after given data, before more is given, still moves into the given list first, both the part in front and the rest, as all own data did before, and `own_mut` moves the part in front into the list before handing out the own storage, so that what is read into it follows the given data, as base-http1's writer relies on when it reads a small body after the head into the head's own storage.
+
+With that, #130's machinery for avoiding the freeze goes, and `session::write_message` writes the header as the buffer's own data and gives the shared payload after it, for every owned message of more than 1 KiB, however it was made:
+
+- The decoder fences a large message with no prefix, `StreamBuffer::fence` with an empty one, its signature unchanged on base-buffer 0.2.0, rather than writing the header a server sends it with before it.
+- `into_owned` shares a large message where it arrived, when the input fenced it, and copies it otherwise, a plain copy, one allocation, rather than the framed copy of header and bytes, a vector behind an `Arc`, two; the known cost recorded above for base-buffer 0.2.0 is gone with it.
+- The block of header and first 1025 bytes kept apart for a message reassembled at the input's front or adopted, and the cell that held it, go: such a message is sent as any other is.
+
+The adopting constructors, `into_owned`'s sharing or copying, and fan-out without a copy or an allocation for each connection stay. Every way a message reaches `write_message`, as a server sends it:
+
+| How the message was made | Sent as | Each connection |
+| --- | --- | --- |
+| Any owned message of more than 1 KiB: decoded and shared, decoded and copied, built and kept, or adopted | the header, the buffer's own data, then the payload, given | a header written, a count, no allocation |
+| Any owned message of 1 KiB or less | header and payload copied into the buffer | a copy of at most 1 KiB, no allocation |
+| A borrowed `Message`, sent without `into_owned` | header and payload copied into the buffer | a copy of the payload |
+| Sent by a client, masked | header and masked payload copied | a copy of the payload |
+| Any owned message over 1 KiB sent as the last fragment of a message the encoder is continuing | the continuation's header, then the payload | as any other: no allocation |
+
+A buffer holding several large messages, each written after the last was given, as a session batching sends to one connection before a write does, moves the own data between them into the given list, as before #130: from the second such message, the header in front and its own are each copied into a block of their own, two allocations, where #130 gave a message shared with its header in one piece. Fan-out writes one message a connection before each write, as a broadcast does, and is not affected; a list holding owned segments, as the buffer model proposes, would remove it.
+
+The oracle checks that every message it adopts is adopted without a copy from 512 bytes and copied below, and counts the messages it keeps by sharing as copied when sent, of 1 KiB or less, or given after the header.
 
 ### Not taken: small payloads held in the message
 
