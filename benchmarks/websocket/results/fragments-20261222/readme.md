@@ -1,0 +1,3 @@
+# `decode_messages` on fragmented messages, `e36e4ec5`
+
+hana, run by `run22.sh`: `e36e4ec5` (`r22`, `r22b` by `decode_messages`), which offers a message the general path assembled where it is built, against `d9dea7c8` (`r19`, `r19b`), `r12` and `main`, three alternating runs by default and aligned, perf stat counts for the cases the fix touches and controls, aligned, and fan-out, three runs aligned. Falcon was stopped while it measured. A ZFS scrub's kernel threads (`dsl_scan_iss`, `z_rd_int`) were running throughout, off core 3, where the benchmark runs; the baselines in the same run control for it. Tables: `table-aligned.md`, `table-default.md`, `fanout.md`.

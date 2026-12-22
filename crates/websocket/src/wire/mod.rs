@@ -8,34 +8,46 @@
 //! and uses no scheduler, so a session over Base HTTP bodies, a blocking
 //! thread or any other I/O model can drive it.
 //!
-//! - A [`Decoder`] is given each received chunk, owned, and returns what it
-//!   read: pieces of messages as [`Event`]s, borrowed from the chunk, or whole
-//!   [`Message`]s, assembled when they span frames or chunks. It unmasks payload
-//!   in place, checks text as UTF-8 as it arrives, and enforces RFC 6455's rules
-//!   and a message size limit, failing with the close code each violation calls
-//!   for.
+//! - A [`Decoder`] reads from an input of its own, a base-buffer
+//!   [`StreamBuffer`](base_buffer::StreamBuffer), handed out as an [`Input`],
+//!   that a session reads what it receives into, and finds pieces of messages
+//!   as [`Event`]s, or whole [`Message`]s, assembled in place when they span
+//!   frames, borrowed from the input, or kept with [`Message::into_owned`] as
+//!   an [`OwnedMessage`], shared where they arrived when large, as
+//!   base-buffer's [`SharedBytes`], and copied when small. It unmasks payload
+//!   in place, checks text as UTF-8 as it arrives, unless told not to, and
+//!   enforces RFC 6455's rules and a message limit, failing with the close code
+//!   each violation calls for.
 //! - An [`Encoder`] writes frame headers, as [`FrameHeader`] values that are
-//!   body data without allocating. [`apply_mask`] masks a client's payload in
-//!   place, and [`mask_into`] copies a borrowed one once while masking it.
+//!   body data without allocating, for any [`Message`] or
+//!   [`OwnedMessage`].
+//!   [`apply_mask`] masks a client's payload in place, and [`mask_into`]
+//!   copies a borrowed one once while masking it.
 //!
-//! Neither allocates per frame: the decoder's only allocation is the buffer in
-//! which it assembles messages, which it reuses.
+//! Neither allocates per frame: the decoder's only allocation is its input's
+//! storage, which grows while a large message arrives and returns to its read
+//! size once emptied.
 
 mod close;
 mod decoder;
-mod encoder;
+pub(crate) mod encoder;
 mod error;
 mod frame;
-#[cfg(test)]
 mod input;
 mod mask;
+pub(crate) mod message;
 mod utf8;
 
-pub use close::{CloseCode, CloseFrame, ClosePayload};
-pub use decoder::{Data, Decoder, Event, Message, Payload};
+pub use close::{CloseCode, ClosePayload};
+pub use decoder::{Data, Decoder, Event, Payload};
 pub use encoder::{Encoder, FrameHeader};
 pub use error::ProtocolError;
+pub use input::Input;
 pub use mask::{apply_mask, mask_into};
+pub use message::{Bytes, CloseFrame, Message, OwnedMessage, Sendable, Text};
+
+/// The bytes of a message kept beyond the next read, from base-buffer.
+pub use base_buffer::SharedBytes;
 
 /// Which end of a connection this is. It decides masking: a client masks every
 /// frame it sends and a server none, and each rejects frames masked the other

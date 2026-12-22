@@ -1,0 +1,15 @@
+{"case":"copy","size":16,"recipients":1,"write":true,"sent":4194304,"ns_per_send":578.56,"gib_per_second":0.029,"allocations_per_send":0.0000}
+{"case":"copy","size":16,"recipients":16,"write":true,"sent":4194304,"ns_per_send":578.59,"gib_per_second":0.029,"allocations_per_send":0.0000}
+{"case":"copy","size":16,"recipients":256,"write":true,"sent":4194304,"ns_per_send":583.48,"gib_per_second":0.029,"allocations_per_send":0.0001}
+{"case":"copy","size":125,"recipients":1,"write":true,"sent":2147480,"ns_per_send":583.39,"gib_per_second":0.203,"allocations_per_send":0.0000}
+{"case":"copy","size":125,"recipients":16,"write":true,"sent":2147456,"ns_per_send":577.57,"gib_per_second":0.205,"allocations_per_send":0.0000}
+{"case":"copy","size":125,"recipients":256,"write":true,"sent":2147328,"ns_per_send":577.60,"gib_per_second":0.205,"allocations_per_send":0.0002}
+{"case":"copy","size":1024,"recipients":1,"write":true,"sent":1769472,"ns_per_send":585.51,"gib_per_second":1.635,"allocations_per_send":0.0000}
+{"case":"copy","size":1024,"recipients":16,"write":true,"sent":1703936,"ns_per_send":589.06,"gib_per_second":1.625,"allocations_per_send":0.0000}
+{"case":"copy","size":1024,"recipients":256,"write":true,"sent":1703936,"ns_per_send":594.78,"gib_per_second":1.610,"allocations_per_send":0.0003}
+{"case":"copy","size":65536,"recipients":1,"write":true,"sent":479232,"ns_per_send":2091.10,"gib_per_second":29.193,"allocations_per_send":2.0000}
+{"case":"copy","size":65536,"recipients":16,"write":true,"sent":444416,"ns_per_send":2254.20,"gib_per_second":27.080,"allocations_per_send":2.0000}
+{"case":"copy","size":65536,"recipients":256,"write":true,"sent":268288,"ns_per_send":3729.47,"gib_per_second":16.368,"allocations_per_send":2.0010}
+{"case":"copy","size":1048576,"recipients":1,"write":true,"sent":2432,"ns_per_send":420647.53,"gib_per_second":2.322,"allocations_per_send":2.0004}
+{"case":"copy","size":1048576,"recipients":16,"write":true,"sent":2368,"ns_per_send":426214.77,"gib_per_second":2.291,"allocations_per_send":2.0068}
+{"case":"copy","size":1048576,"recipients":256,"write":true,"sent":2560,"ns_per_send":424531.51,"gib_per_second":2.300,"allocations_per_send":2.1000}

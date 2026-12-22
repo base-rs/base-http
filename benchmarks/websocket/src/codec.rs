@@ -2,10 +2,12 @@
 // Copyright, 2026, by Samuel Williams.
 
 //! The `wire` codec's microbenchmark: decoding throughput per frame size,
-//! masked and not, read as pieces and as messages; decoding masked messages
-//! as a server, against tungstenite and fastwebsockets, each paying for one
-//! copy of its input; encoding headers; and unmasking against fastwebsockets'
-//! and a byte-at-a-time loop.
+//! masked and not, read as pieces and as messages, given owned chunks, which
+//! the decoder's input adopts when nothing is unread and copies otherwise;
+//! decoding masked messages as a server, against tungstenite and
+//! fastwebsockets, each reading its input from a stream, which copies it once,
+//! as Base reads into its input; encoding headers; and unmasking against
+//! fastwebsockets' and a byte-at-a-time loop.
 //!
 //! Each case prints one JSON line. Run it pinned to one CPU:
 //! `taskset -c 3 target/release/codec [SECONDS_PER_CASE [FILTER]]`, where
@@ -84,7 +86,9 @@ fn decode(size: usize, masked: bool, by_message: bool, budget: Duration) {
         let mut decoder = Decoder::new(role);
         let start = Instant::now();
         for chunk in round {
-            decoder.push(chunk);
+            // Owned, as a transport gives chunks: adopted when nothing is
+            // unread, and copied after unread input otherwise.
+            decoder.input().adopt(chunk);
             if by_message {
                 while let Some(message) = decoder.next_message().unwrap() {
                     if let Message::Binary(payload) = message {
@@ -169,13 +173,34 @@ fn compare(size: usize, budget: Duration) {
     let input = frame.repeat((32usize << 20).div_ceil(frame.len()));
     let count = (input.len() / frame.len()) as u64;
     type Decode<'a> = &'a dyn Fn(&[u8]) -> u64;
-    let implementations: [(&str, Decode); 3] = [
+    let implementations: [(&str, Decode); 4] = [
         ("compare-base", &|input| {
+            // Read into the decoder's input, a chunk at a time, as a session
+            // reads its body: each read copies, as a socket's would, and the
+            // input offers a large frame room for more of it.
+            let mut decoder = Decoder::new(Role::Server).with_read_size(CHUNK);
+            let mut messages = 0;
+            let mut rest = input;
+            while !rest.is_empty() {
+                let mut buffer = decoder.input();
+                let spare = buffer.spare_up_to(rest.len());
+                let n = spare.len();
+                spare.copy_from_slice(&rest[..n]);
+                buffer.filled(n);
+                rest = &rest[n..];
+                while let Some(message) = decoder.next_message().unwrap() {
+                    black_box(message);
+                    messages += 1;
+                }
+            }
+            messages
+        }),
+        ("compare-base-extend", &|input| {
+            // Each chunk borrowed, copied after the unread input.
             let mut decoder = Decoder::new(Role::Server);
             let mut messages = 0;
-            // Each chunk is copied, as a body's read would produce it.
             for chunk in input.chunks(CHUNK) {
-                decoder.push(chunk.to_vec());
+                decoder.input().extend(chunk);
                 while let Some(message) = decoder.next_message().unwrap() {
                     black_box(message);
                     messages += 1;
@@ -282,7 +307,7 @@ fn unmask(size: usize, budget: Duration) {
 }
 
 fn main() {
-    // Decoding frees each chunk as the next is pushed, inside the timed
+    // Decoding frees each chunk as the next is given, inside the timed
     // region. glibc returns memory to the system when the top of its heap is
     // free beyond a threshold, which made a case run alone 40 times slower
     // than within a full run; never trimming makes freeing a chunk cost the
