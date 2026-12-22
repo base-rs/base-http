@@ -1,6 +1,6 @@
 # Releases
 
-## Unreleased
+## v0.5.0
 
 **Breaking changes**
 
@@ -21,6 +21,53 @@
 - HTTP/1's request and response writers call `WritableStream::write_vectored`. A transport implementing `WritableStream` directly gets the provided default, which writes one slice at a time, but a `SocketStreamWriter` whose `write_vectored` reports `Unsupported` now fails HTTP/1 writes, so such a transport must implement it.
 - base-http1's `Options` fields are renamed: `max_head_bytes` is now `head_size_limit`, `max_fields` is now `field_count_limit`, and `max_chunk_line_bytes` is now `chunk_line_length_limit`. `field_count_limit` defaults to 1,024 fields per section instead of 100, counting every field, so a request head, response head or trailer section of 101 to 1,024 fields, which was refused with `Limit("field count")` or `Limit("trailer count")`, is now accepted, including through base-http-server and base-http-client; set it to 100 to keep the old limit. The other defaults are unchanged.
 - base-http-server's `Options::max_connections` is renamed to `connection_count_limit`, and base-http-client's `Options::max_requests` to `request_count_limit`, with the same meanings and defaults of 256 and 1,024.
+
+**Changes**
+
+- Curate 0.5's breaking changes in one list that describes the release as it ships against 0.4. ([#133](https://github.com/base-rs/base-http/pull/133))
+- Drop base-http-content's base-buffer dependency, which nothing in the crate uses. ([#132](https://github.com/base-rs/base-http/pull/132))
+- Correct the published crates' descriptions and readmes for 0.5, and add keywords and categories to the crates that lacked them. ([#131](https://github.com/base-rs/base-http/pull/131))
+- Build the WebSocket decoder on an append-only base-buffer input that sessions read into, checking text as it arrives, decoding every whole message of a read in one call, and keeping messages with into_owned, shared where they arrived. ([#130](https://github.com/base-rs/base-http/pull/130))
+- Move to base-scheduler 0.7, base-pool 0.7, base-endpoint 0.5 and base-buffer 0.2, and check numeric bound names in CI. ([#129](https://github.com/base-rs/base-http/pull/129))
+- Update the task tooling to base-project 0.1.17 and bake-releases 0.3.13. ([#128](https://github.com/base-rs/base-http/pull/128))
+- Rename numeric limits to the Base naming convention, the measured quantity followed by `_limit`. ([#127](https://github.com/base-rs/base-http/pull/127))
+- Read and write bodies through a body buffer of given and own data, with a limit for each read and the end beside the data. ([#126](https://github.com/base-rs/base-http/pull/126))
+- Make three flaky tests wait for the events they check, rather than for thread order or a fixed pause, so that they pass on a loaded host. ([#125](https://github.com/base-rs/base-http/pull/125))
+- Update bake to 0.30 and bake-cargo to 0.14. ([#124](https://github.com/base-rs/base-http/pull/124))
+- Update the lockfiles away from the yanked serde 1.0.229 and pin-project-lite 0.2.17 releases, and refresh the stale benchmark and fuzz lockfiles so that they build with --locked. ([#123](https://github.com/base-rs/base-http/pull/123))
+- Bound the client tests' scheduler runs with base-scheduler's Clock::timeout_local rather than watchdog threads, so that a stalled test fails with a clear message. ([#122](https://github.com/base-rs/base-http/pull/122))
+- Raise base-http1's default field limit from 100 to 1,024 fields per section, so that ordinary messages with many fields are no longer refused. ([#121](https://github.com/base-rs/base-http/pull/121))
+- Add `base-http-hpack`, a native HPACK encoder and decoder for HTTP/2 ported from `protocol-hpack`, with independent encoder and decoder state, raw byte fields, never-indexed fields that survive forwarding, reusable output buffers, and bounded, streaming decoding with typed errors. ([#95](https://github.com/base-rs/base-http/pull/95))
+- End every server and client close within a close time, so that a peer that stops reading cannot hold a TLS connection, and make a zero close time a hard close. ([#120](https://github.com/base-rs/base-http/pull/120))
+- Read and write the client's bodies through frames, sending HTTP/1 framing and data in one vectored write. ([#118](https://github.com/base-rs/base-http/pull/118))
+- Count the shutdown test's listener probes among the connections it may serve. ([#117](https://github.com/base-rs/base-http/pull/117))
+- Remove ReadableBody::is_ready, which writers no longer consult. ([#116](https://github.com/base-rs/base-http/pull/116))
+- Make HTTP/1's writer read bodies into its batch frame. ([#115](https://github.com/base-rs/base-http/pull/115))
+- Update the task tooling to bake 0.25, bake-cargo 0.13.1, and base-project 0.1.16. ([#114](https://github.com/base-rs/base-http/pull/114))
+- Read and write bodies through frames the caller owns. ([#113](https://github.com/base-rs/base-http/pull/113))
+- Run tasks with bake::main(), which reports errors through base-console. ([#112](https://github.com/base-rs/base-http/pull/112))
+- Fuzz and benchmark the WebSocket codec, and speed up its message reads and unmasking. ([#108](https://github.com/base-rs/base-http/pull/108))
+- Update to bake-benchmark 0.3.1. ([#110](https://github.com/base-rs/base-http/pull/110))
+- Add a sans-IO WebSocket frame codec as the first part of base-http-websocket. ([#107](https://github.com/base-rs/base-http/pull/107))
+- Clients can now stop gracefully, letting calls in progress finish until a deadline. ([#106](https://github.com/base-rs/base-http/pull/106))
+- Linger before closing a connection, so that input the server never read cannot reset it and cut off the last response. ([#105](https://github.com/base-rs/base-http/pull/105))
+- Stop servers gracefully, finishing exchanges in progress and closing idle connections until a stop's deadline forces the rest. ([#103](https://github.com/base-rs/base-http/pull/103))
+- Parse HTTP/1 response heads in one pass, capturing their controls while the fields are read, which saves about 1,000 instructions per response. ([#98](https://github.com/base-rs/base-http/pull/98))
+- Encode HTTP/1 request heads by appending bytes rather than formatting them, so each client request executes about 950 fewer instructions. ([#96](https://github.com/base-rs/base-http/pull/96))
+- Watch each connection's cancellation, on `base-scheduler` 0.6.4, so that serving through `Server::run` costs about what passing `never` does. ([#94](https://github.com/base-rs/base-http/pull/94))
+- Report a call waiting when the client driver's lifetime ends as cancelled, not closed, even when the driver's run returns first. ([#93](https://github.com/base-rs/base-http/pull/93))
+- Depend on `base-scheduler` 0.6.3 and name where connections run by its `Parent`, the new name of `Placement`. ([#92](https://github.com/base-rs/base-http/pull/92))
+- Restore M5's per-request server cost by not moving the interim writer for every request, lending input only to bodies that can be read, and handing out interim senders without locking. ([#90](https://github.com/base-rs/base-http/pull/90))
+- Add `Server`, whose endpoint decides encryption, and run each connection as its own task when a server or client driver is given a scope. ([#89](https://github.com/base-rs/base-http/pull/89))
+- Fix a race in the client test for shutting the driver down during connection establishment. ([#87](https://github.com/base-rs/base-http/pull/87))
+- Generate release notes from pull request titles and `Breaking:` paragraphs. ([#85](https://github.com/base-rs/base-http/pull/85))
+- Depend on `base-scheduler` 0.6, `base-pool` 0.6 and `base-endpoint` 0.4. ([#84](https://github.com/base-rs/base-http/pull/84))
+- Select engines from an ordered list and dispatch selected client and server connections, as Async::HTTP's protocol connections. ([38c4f79](https://github.com/base-rs/base-http/commit/38c4f79160ea8ef4496f03fc9fe53b0ed60079c4))
+- Run `Client::call` on the direct path and let the client implement the shared request interface. ([44aa080](https://github.com/base-rs/base-http/commit/44aa0801be06d3e1c52080491f8bfdeee765326e))
+- Move `Handler` into `base-http` as the shared request interface, called with a server or client context. ([cb58054](https://github.com/base-rs/base-http/commit/cb5805479120431808727291a124695d95fb2584))
+- Make server request bodies independent values that can outlive their handler, as `design/middleware.md` decides. ([9a48b13](https://github.com/base-rs/base-http/commit/9a48b135478256dfbbad4f85cfd4ddfbf08cf1e6))
+- Require body data to implement `Chunk`, so any consumer can take a chunk as an owned buffer without copying vectors. ([4735ad5](https://github.com/base-rs/base-http/commit/4735ad5162ceb53fee1956f587936683154763f0))
+- Update to bake-license 0.2.10. ([#68](https://github.com/base-rs/base-http/pull/68))
 
 ## v0.4.0
 
