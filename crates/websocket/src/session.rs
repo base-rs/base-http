@@ -93,9 +93,10 @@ pub fn try_read<B: ReadableBody>(
 /// server sends it with, which the decoder wrote before it, as one piece;
 /// built by the application from its own bytes, or copied when kept, it was
 /// copied once with that header before it, and is given as one piece too;
-/// reassembled with no room before it, it is given after a block of the
-/// header and its first bytes, or all of them, built the first time it is
-/// sent so and kept with it; none of it is copied, nor anything allocated,
+/// made with [`OwnedMessage::binary`] or [`OwnedMessage::text`] from the
+/// application's own buffer, or reassembled with no room before it, it is
+/// given after a block of the header and its first bytes, or all of them,
+/// built the first time it is sent so and kept with it; none of it is copied, nor anything allocated,
 /// for each connection, unless it is sent as the last fragment of a message
 /// `encoder` is continuing, whose header is a continuation's, written for
 /// each connection.

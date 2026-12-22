@@ -467,12 +467,18 @@ impl OwnedMessage {
     /// A binary message of `payload`, the application's own buffer, a
     /// `Vec<u8>`, `Box<[u8]>`, `String` or base-buffer's [`SharedBytes`],
     /// adopted without a copy when it is large, at least 512 bytes, and
-    /// copied, as [`Message::into_owned`] copies a small payload, otherwise.
+    /// copied, as [`Message::into_owned`] copies a small payload, otherwise,
+    /// on purpose, even when the copy costs more than the buffer would keep.
+    /// A large payload adopted keeps its whole owner alive while the message
+    /// or a clone lives: a range of a larger block keeps the block, and a
+    /// vector its capacity, so slice or shrink a buffer before adopting it.
     /// Sent unmasked with
     /// [`session::write_message`](crate::session::write_message), one of
     /// more than 1 KiB is given after a block of the header a server sends it
-    /// with and its first bytes, built the first time it is sent so, so that
-    /// sending it to many connections costs each counts and no allocation.
+    /// with and its first 1025 bytes, or in that block alone up to 2049
+    /// bytes, built on its first such send and kept with the message, so
+    /// that sending it to many connections costs each a count for each piece
+    /// and no allocation.
     /// Control frames, whose payloads are at most 125 bytes and always
     /// copied, are made with [`Message::into_owned`].
     ///
@@ -500,10 +506,11 @@ impl OwnedMessage {
         Self::adopt(Kind::Text, MessageKind::Text, text.into())
     }
 
-    // Keep `payload` as a data message of `kind`: adopted when large, with
-    // a cell for the block it is sent after when more than `GIVEN_COPIED`,
-    // and copied when small, so that a small piece of a larger buffer does
-    // not keep the rest alive.
+    // Keep `payload` as a data message of `kind`: adopted when at least
+    // `SHARED` bytes, with a cell for the block it is sent after when more
+    // than `GIVEN_COPIED`, whatever its owner keeps alive, as `binary`
+    // says, and copied when shorter, so that a payload of less than 512
+    // bytes, a piece of a larger buffer or not, keeps nothing else alive.
     fn adopt(kind: Kind, data: MessageKind, payload: SharedBytes) -> Self {
         let length = payload.len();
         let payload = if length < SHARED {
@@ -701,7 +708,10 @@ pub(crate) fn text(bytes: &[u8]) -> &str {
     //   frame's reason, only from a `Text` or a `&str`, keeping its bytes as
     //   they were: a copy, or a share of them where they lie in the
     //   decoder's input, which the input never writes again while they are
-    //   shared, having fenced them.
+    //   shared, having fenced them; or, by `OwnedMessage::text`, from a
+    //   `String`, copied or adopted as a vector no holder writes while it is
+    //   shared, and which only `into_payload`, consuming the message, can
+    //   hand out to be written alone.
     // - What a decode found, or `decode_messages` offers, is a whole frame
     //   found valid by `str::from_utf8` or all ASCII as it was unmasked, in
     //   the same call, or at most `checked` held bytes, the prefix

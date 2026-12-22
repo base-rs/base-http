@@ -596,3 +596,61 @@ fn a_message_made_from_an_applications_buffer_is_adopted_and_given_without_a_cop
         }
     }
 }
+
+#[test]
+fn adopted_buffers_of_every_owner_are_sent_as_they_are() {
+    use base_buffer::SharedBytes;
+    // Empty, static, boxed, and a range of a larger block, each received as
+    // sent; large, the piece after the block is the adopted bytes themselves.
+    assert_eq!(
+        received(&written(&OwnedMessage::binary(Vec::new())).concat()),
+        Message::Binary((&[][..]).into())
+    );
+    assert_eq!(
+        received(&written(&OwnedMessage::text(String::new())).concat()),
+        Message::Text("".into())
+    );
+    static BYTES: [u8; 4096] = [9; 4096];
+    let block = SharedBytes::from(payload(70_000));
+    let range = block.range(1000..5096);
+    for (message, at) in [
+        (OwnedMessage::binary(&BYTES[..]), BYTES.as_ptr()),
+        (
+            OwnedMessage::binary(payload(3000).into_boxed_slice()),
+            std::ptr::null(),
+        ),
+        (OwnedMessage::binary(range.clone()), range.as_ptr()),
+    ] {
+        let mut buffer = BodyBuffer::new();
+        session::write_message(&mut Encoder::new(Role::Server), &message, None, &mut buffer);
+        let pieces: Vec<&[u8]> = buffer.segments().collect();
+        assert_eq!(pieces.len(), 2);
+        if !at.is_null() {
+            assert_eq!(pieces[1].as_ptr(), at.wrapping_add(1025));
+        }
+        let sent: Vec<u8> = pieces.concat();
+        assert_eq!(received(&sent), message);
+    }
+    drop(block);
+    // Sent as the last fragment of a message the encoder is continuing, then
+    // whole, by the same encoder.
+    for length in [1025, 2049, 2050, 70_000] {
+        let text = "é".repeat(length / 2) + if length % 2 == 1 { "a" } else { "" };
+        let message = OwnedMessage::text(text.clone());
+        let mut encoder = Encoder::new(Role::Server);
+        let mut buffer = BodyBuffer::new();
+        let first = encoder.data(MessageKind::Text, false, 3, None);
+        buffer.extend(first.as_ref());
+        buffer.extend(b"abc");
+        session::write_message(&mut encoder, &message, None, &mut buffer);
+        session::write_message(&mut encoder, &message, None, &mut buffer);
+        let sent: Vec<u8> = buffer.segments().flatten().copied().collect();
+        let mut client = Decoder::new(Role::Client).with_message_size_limit(usize::MAX);
+        client.input().extend(&sent);
+        assert_eq!(
+            client.next_message().unwrap().unwrap(),
+            Message::Text((String::from("abc") + &text).as_str().into())
+        );
+        assert_eq!(message, client.next_message().unwrap().unwrap());
+    }
+}
