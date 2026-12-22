@@ -577,11 +577,11 @@ impl Decoder {
             if !self.decode_message()? {
                 return Ok(ControlFlow::Continue(()));
             }
-            // A message assembled from fragments is offered as it is built,
-            // as the batch offers one, rather than through `message`, whose
-            // arms meet through memory, a control frame's being out of
+            // A message the general path assembled is offered as it is
+            // built, as the batch offers one, rather than through `message`,
+            // whose arms meet through memory, a control frame's being out of
             // line: read back at once, that cost a store-forwarding stall a
-            // message, 10–15% of a small fragmented one.
+            // message, 4–12% of a small fragmented one.
             let flow = match self.ready {
                 Ready::Data {
                     kind,

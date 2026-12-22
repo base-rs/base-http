@@ -613,44 +613,60 @@ fn adopted_buffers_of_every_owner_are_sent_as_they_are() {
     static BYTES: [u8; 4096] = [9; 4096];
     let block = SharedBytes::from(payload(70_000));
     let range = block.range(1000..5096);
+    let boxed = payload(3000).into_boxed_slice();
+    let boxed_at = boxed.as_ptr();
     for (message, at) in [
         (OwnedMessage::binary(&BYTES[..]), BYTES.as_ptr()),
-        (
-            OwnedMessage::binary(payload(3000).into_boxed_slice()),
-            std::ptr::null(),
-        ),
+        (OwnedMessage::binary(boxed), boxed_at),
         (OwnedMessage::binary(range.clone()), range.as_ptr()),
     ] {
         let mut buffer = BodyBuffer::new();
         session::write_message(&mut Encoder::new(Role::Server), &message, None, &mut buffer);
         let pieces: Vec<&[u8]> = buffer.segments().collect();
         assert_eq!(pieces.len(), 2);
-        if !at.is_null() {
-            assert_eq!(pieces[1].as_ptr(), at.wrapping_add(1025));
-        }
+        assert_eq!(pieces[1].as_ptr(), at.wrapping_add(1025));
         let sent: Vec<u8> = pieces.concat();
         assert_eq!(received(&sent), message);
     }
     drop(block);
     // Sent as the last fragment of a message the encoder is continuing, then
-    // whole, by the same encoder.
+    // whole, by the same encoder, and the other way about: the whole send
+    // uses the block, in one piece up to 2049 bytes and before the rest
+    // above, and the continuation never does, whether or not it is built.
     for length in [1025, 2049, 2050, 70_000] {
         let text = "é".repeat(length / 2) + if length % 2 == 1 { "a" } else { "" };
-        let message = OwnedMessage::text(text.clone());
-        let mut encoder = Encoder::new(Role::Server);
-        let mut buffer = BodyBuffer::new();
-        let first = encoder.data(MessageKind::Text, false, 3, None);
-        buffer.extend(first.as_ref());
-        buffer.extend(b"abc");
-        session::write_message(&mut encoder, &message, None, &mut buffer);
-        session::write_message(&mut encoder, &message, None, &mut buffer);
-        let sent: Vec<u8> = buffer.segments().flatten().copied().collect();
-        let mut client = Decoder::new(Role::Client).with_message_size_limit(usize::MAX);
-        client.input().extend(&sent);
-        assert_eq!(
-            client.next_message().unwrap().unwrap(),
-            Message::Text((String::from("abc") + &text).as_str().into())
-        );
-        assert_eq!(message, client.next_message().unwrap().unwrap());
+        let whole = if length <= 2049 { 1 } else { 2 };
+        for continuation_first in [true, false] {
+            let message = OwnedMessage::text(text.clone());
+            let mut encoder = Encoder::new(Role::Server);
+            let mut buffer = BodyBuffer::new();
+            let continue_with = |encoder: &mut Encoder, buffer: &mut BodyBuffer| {
+                let first = encoder.data(MessageKind::Text, false, 3, None);
+                buffer.extend(first.as_ref());
+                buffer.extend(b"abc");
+                session::write_message(encoder, &message, None, buffer);
+            };
+            if continuation_first {
+                continue_with(&mut encoder, &mut buffer);
+            }
+            let before = buffer.segments().count();
+            session::write_message(&mut encoder, &message, None, &mut buffer);
+            assert_eq!(buffer.segments().count() - before, whole);
+            if !continuation_first {
+                continue_with(&mut encoder, &mut buffer);
+            }
+            let sent: Vec<u8> = buffer.segments().flatten().copied().collect();
+            let mut client = Decoder::new(Role::Client).with_message_size_limit(usize::MAX);
+            client.input().extend(&sent);
+            let continued_text = String::from("abc") + &text;
+            let continued = Message::Text(continued_text.as_str().into());
+            if continuation_first {
+                assert_eq!(client.next_message().unwrap().unwrap(), continued);
+                assert_eq!(message, client.next_message().unwrap().unwrap());
+            } else {
+                assert_eq!(message, client.next_message().unwrap().unwrap());
+                assert_eq!(client.next_message().unwrap().unwrap(), continued);
+            }
+        }
     }
 }
