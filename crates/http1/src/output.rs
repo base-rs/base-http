@@ -650,8 +650,9 @@ impl<W: WritableStream> ResponseWriter<W> {
             std::mem::swap(&mut self.head, self.body.own_mut());
             // Given data the buffer did not copy, which only a body giving
             // more than its length leaves, and which then fails its count,
-            // is in the body buffer before what the head now holds, so all
-            // of the head's bytes go after it.
+            // is in the body buffer, with the head's bytes written before it
+            // moved in front of it as the swap back settles the list, so the
+            // head's bytes left go after it.
             self.split = 0;
             let added = (self.head.len() + self.body.len()).checked_sub(before);
             match read.map_err(failed)? {
