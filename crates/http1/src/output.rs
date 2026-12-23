@@ -43,8 +43,9 @@ const OUTPUT_BATCH_SIZE_LIMIT: usize = 16 * 1024;
 const COPIED_BODY: usize = 2 * 1024;
 
 // A body of a known length of at most this much is read straight after the
-// head when it is ready: the body buffer copies any data it is given of up to
-// this length, so all of it lands there.
+// head when it is ready: the body buffer copies any data given to it with
+// `give` of up to this length, so all of it lands there, but for segments a
+// body pushes, which stay shared and are sent in order.
 const DIRECT_BODY: u64 = 1024;
 
 // Check a read's report against what it `added`, count its data and finish
@@ -648,11 +649,11 @@ impl<W: WritableStream> ResponseWriter<W> {
             std::mem::swap(&mut self.head, self.body.own_mut());
             let read = body.try_read(&mut self.body, usize::MAX);
             std::mem::swap(&mut self.head, self.body.own_mut());
-            // Given data the buffer did not copy, which only a body giving
-            // more than its length leaves, and which then fails its count,
-            // is in the body buffer, with the head's bytes written before it
-            // moved in front of it as the swap back settles the list, so the
-            // head's bytes left go after it.
+            // Shared data the buffer did not copy, which a body pushing
+            // segments or giving more than its length leaves, is in the body
+            // buffer, with the head's bytes written before it moved in front
+            // of it as the swap back settles the list, so the head's bytes
+            // left go after it.
             self.split = 0;
             let added = (self.head.len() + self.body.len()).checked_sub(before);
             match read.map_err(failed)? {
