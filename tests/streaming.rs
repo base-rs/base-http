@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_http::body::{BodyBuffer, BodyError, BodyReader, ReadableBody};
+use base_http::body::{BodyError, BodyReader, BufferList, ReadableBody};
 use base_scheduler::Cancellation;
 use futures_lite::future::block_on;
 use std::{
@@ -38,7 +38,7 @@ async fn next_chunk<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
 ) -> Result<(Vec<u8>, bool), B::Error> {
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let next = body.read(&mut buffer, usize::MAX, cancellation).await?;
     let mut data = Vec::new();
     while !buffer.is_empty() {

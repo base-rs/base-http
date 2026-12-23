@@ -4,7 +4,7 @@
 use super::{Tracked, accept, chain, head, payload, peer, remainder, run_endpoint, unconnected};
 use base_http::{
     Method, Protocol, Request, Scheme,
-    body::{BodyBuffer, EmptyBody, ReadableBody},
+    body::{BufferList, EmptyBody, ReadableBody},
 };
 use base_http_client::{Endpoint, Error, Options};
 use base_scheduler::Cancellation;
@@ -120,8 +120,8 @@ async fn collect_response(
     use base_http_fixtures::body::collect_into;
     let never = Cancellation::never();
     let mut buffer = match reader {
-        2 => BodyBuffer::with_read_size(1),
-        _ => BodyBuffer::new(),
+        2 => BufferList::with_read_size(1),
+        _ => BufferList::new(),
     };
     let limit = if reader == 3 { 1 } else { usize::MAX };
     collect_into(body, &mut buffer, limit, reader != 1, &never)
@@ -170,7 +170,7 @@ fn streaming_response_bodies_read_into_any_frame() {
             let trailers = collected.trailers.expect("the response has trailers");
             assert!(trailers.contains("x-digest"));
             // After its end, the body keeps marking the end.
-            let mut buffer = BodyBuffer::new();
+            let mut buffer = BufferList::new();
             let next = response
                 .body
                 .read(&mut buffer, usize::MAX, &never)
@@ -211,7 +211,7 @@ fn closing_a_response_body_abandons_its_connection() {
             .await
             .unwrap();
         response.body.close(Some(Error::Abandoned));
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         assert!(
             response
                 .body
@@ -246,7 +246,7 @@ fn truncated_response_bodies_report_the_protocol_failure() {
             .await
             .unwrap();
         // A failure discards queued data, so the prefix may not be observed.
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         let error = loop {
             match response.body.read(&mut buffer, usize::MAX, &never).await {
                 Ok(next) => assert!(!next.is_end()),

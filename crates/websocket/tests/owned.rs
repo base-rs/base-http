@@ -8,7 +8,7 @@ use std::{
     ops::ControlFlow,
 };
 
-use base_http::body::BodyBuffer;
+use base_http::body::BufferList;
 use base_http_websocket::{
     session,
     wire::{
@@ -47,7 +47,7 @@ fn payload(length: usize) -> Vec<u8> {
 
 // Every segment of what `message` writes, as a server sends it.
 fn written(message: &impl Sendable) -> Vec<Vec<u8>> {
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     session::write_message(&mut Encoder::new(Role::Server), message, None, &mut buffer);
     buffer.segments().map(<[u8]>::to_vec).collect()
 }
@@ -60,7 +60,7 @@ fn received(wire: &[u8]) -> OwnedMessage {
 }
 
 // Where each piece `buffer` holds lies, and its length.
-fn pieces(buffer: &BodyBuffer) -> Vec<(*const u8, usize)> {
+fn pieces(buffer: &BufferList) -> Vec<(*const u8, usize)> {
     buffer
         .segments()
         .map(|segment| (segment.as_ptr(), segment.len()))
@@ -73,7 +73,7 @@ fn pieces(buffer: &BodyBuffer) -> Vec<(*const u8, usize)> {
 // returns what the first was sent.
 fn given_to_two(message: &OwnedMessage) -> Vec<u8> {
     let payload = message.payload().unwrap();
-    let mut buffers = [BodyBuffer::new(), BodyBuffer::new()];
+    let mut buffers = [BufferList::new(), BufferList::new()];
     for buffer in &mut buffers {
         session::write_message(&mut Encoder::new(Role::Server), message, None, buffer);
     }
@@ -178,7 +178,7 @@ fn a_shared_message_is_given_after_its_header() {
         assert_eq!(received(&sent), kept);
         assert_eq!(kept.clone().into_payload(), large[..]);
         // A client masks it, copying it after the header.
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         session::write_message(
             &mut Encoder::new(Role::Client),
             &kept,
@@ -191,7 +191,7 @@ fn a_shared_message_is_given_after_its_header() {
         // continuation, and the payload is given after it.
         let mut encoder = Encoder::new(Role::Server);
         let _ = encoder.data(MessageKind::Binary, false, 0, None);
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         session::write_message(&mut encoder, &kept, None, &mut buffer);
         let segments: Vec<&[u8]> = buffer.segments().collect();
         assert_eq!(segments.len(), 2);
@@ -220,7 +220,7 @@ fn an_assembled_message_at_the_inputs_front_is_shared_and_given_after_its_header
     assert_eq!(sent[..10], [0x82, 127, 0, 0, 0, 0, 0, 1, 0, 0]);
     assert!(sent[10..] == large[..]);
     // A client, masking, copies it after a header of its own.
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     session::write_message(
         &mut Encoder::new(Role::Client),
         &kept,
@@ -276,7 +276,7 @@ fn control_frames_and_unchecked_text_are_sent_and_kept() {
     assert_eq!(written(&Message::Close(None)), [vec![0x88, 0]]);
     assert_eq!(Message::Close(None).into_owned(), Message::Close(None));
     // A client masks a close frame's payload.
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     session::write_message(
         &mut Encoder::new(Role::Client),
         &close,
@@ -448,7 +448,7 @@ fn a_kept_message_ending_a_fragmented_one_is_given_after_its_continuation() {
         decoder.input().extend(&wire);
         let kept = decoder.next_message().unwrap().unwrap().into_owned();
         let mut encoder = Encoder::new(Role::Server);
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         let first = encoder.data(MessageKind::Binary, false, 3, None);
         buffer.extend(first.as_ref());
         buffer.extend(b"abc");
@@ -533,7 +533,7 @@ fn a_message_made_from_an_applications_buffer_is_adopted_and_given_without_a_cop
             };
             assert_eq!(received(&sent), message);
             assert_eq!(received(&sent).payload().unwrap(), &expected[..]);
-            let mut masked = BodyBuffer::new();
+            let mut masked = BufferList::new();
             session::write_message(
                 &mut Encoder::new(Role::Client),
                 &message,
@@ -556,7 +556,7 @@ fn a_message_made_from_an_applications_buffer_is_adopted_and_given_without_a_cop
 
 #[test]
 fn adopted_buffers_of_every_owner_are_sent_as_they_are() {
-    use base_buffer::SharedBytes;
+    use base_buffer::SharedBuffer;
     // Empty, static, boxed, and a range of a larger block, each received as
     // sent; large, the piece after the header is the adopted bytes
     // themselves.
@@ -569,7 +569,7 @@ fn adopted_buffers_of_every_owner_are_sent_as_they_are() {
         Message::Text("".into())
     );
     static BYTES: [u8; 4096] = [9; 4096];
-    let block = SharedBytes::from(payload(70_000));
+    let block = SharedBuffer::from(payload(70_000));
     let range = block.range(1000..5096);
     let boxed = payload(3000).into_boxed_slice();
     let boxed_at = boxed.as_ptr();
@@ -578,7 +578,7 @@ fn adopted_buffers_of_every_owner_are_sent_as_they_are() {
         (OwnedMessage::binary(boxed), boxed_at),
         (OwnedMessage::binary(range.clone()), range.as_ptr()),
     ] {
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         session::write_message(&mut Encoder::new(Role::Server), &message, None, &mut buffer);
         let pieces: Vec<&[u8]> = buffer.segments().collect();
         assert_eq!(pieces.len(), 2);
@@ -595,8 +595,8 @@ fn adopted_buffers_of_every_owner_are_sent_as_they_are() {
         for continuation_first in [true, false] {
             let message = OwnedMessage::text(text.clone());
             let mut encoder = Encoder::new(Role::Server);
-            let mut buffer = BodyBuffer::new();
-            let continue_with = |encoder: &mut Encoder, buffer: &mut BodyBuffer| {
+            let mut buffer = BufferList::new();
+            let continue_with = |encoder: &mut Encoder, buffer: &mut BufferList| {
                 let first = encoder.data(MessageKind::Text, false, 3, None);
                 buffer.extend(first.as_ref());
                 buffer.extend(b"abc");

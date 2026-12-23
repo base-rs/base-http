@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use base_http::body::{
-    BodyBuffer, BodyError, BodyReader, BodyWriter, End, ReadableBody, WritableBody,
+    BodyError, BodyReader, BodyWriter, BufferList, End, ReadableBody, WritableBody,
 };
 use base_http_fixtures::body::collect;
 use base_scheduler::Cancellation;
@@ -24,7 +24,7 @@ async fn produce<W: WritableBody>(
 ) -> Result<(), W::Error> {
     writer.write_all(b"one", cancellation).await?;
     writer.flush(cancellation).await?;
-    let mut buffer = BodyBuffer::from(b"two".to_vec());
+    let mut buffer = BufferList::from(b"two".to_vec());
     writer.write(&mut buffer, None, cancellation).await?;
     writer.close_write(None);
     Ok(())
@@ -38,7 +38,7 @@ fn borrowed_writers_forward_writes_flushes_and_closure() {
         produce(&mut writer, &never).await.unwrap();
         // Each write queued a piece, and the writer finished before the
         // reads, so the second read marks the end.
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         let next = body.read(&mut buffer, usize::MAX, &never).await.unwrap();
         assert_eq!((buffer.data(), next.is_end()), (&b"one"[..], false));
         buffer.advance(3);
@@ -65,13 +65,13 @@ fn borrowed_writers_forward_abort_and_failure() {
     abort(&mut writer);
     assert!(body.is_empty());
     assert!(matches!(
-        block_on(body.read(&mut BodyBuffer::new(), usize::MAX, &never)),
+        block_on(body.read(&mut BufferList::new(), usize::MAX, &never)),
         Err(BodyError::Abandoned)
     ));
 
     let (mut body, mut writer) = BodyReader::bounded(16, 4);
     fail(&mut writer, failure("producer failed"));
-    let error = block_on(body.read(&mut BodyBuffer::new(), usize::MAX, &never)).unwrap_err();
+    let error = block_on(body.read(&mut BufferList::new(), usize::MAX, &never)).unwrap_err();
     assert_eq!(source(&error), "producer failed");
 }
 
@@ -82,7 +82,7 @@ fn inherent_abort_discards_queued_frames_and_reports_abandonment() {
     block_on(writer.write_all(&[1], &never)).unwrap();
     writer.abort();
     assert!(matches!(
-        block_on(body.read(&mut BodyBuffer::new(), usize::MAX, &never)),
+        block_on(body.read(&mut BufferList::new(), usize::MAX, &never)),
         Err(BodyError::Abandoned)
     ));
     assert!(matches!(
@@ -104,7 +104,7 @@ fn flushing_reports_cancellation_abandonment_and_reader_failure() {
         Err(BodyError::Cancelled)
     ));
     // Flushing does not consume or close the queue.
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let next = block_on(body.read(&mut buffer, usize::MAX, &never)).unwrap();
     assert_eq!(buffer.data(), [1]);
     assert!(!next.is_end());
@@ -127,7 +127,7 @@ fn reader_failure_is_reported_to_later_writes() {
     body.close(Some(failure("consumer failed")));
     let error = block_on(writer.write_all(&[1], &never)).unwrap_err();
     assert_eq!(source(&error), "consumer failed");
-    let error = block_on(body.read(&mut BodyBuffer::new(), usize::MAX, &never)).unwrap_err();
+    let error = block_on(body.read(&mut BufferList::new(), usize::MAX, &never)).unwrap_err();
     assert_eq!(source(&error), "consumer failed");
 }
 
@@ -141,7 +141,7 @@ fn precancelled_writes_leave_the_queue_unchanged() {
         block_on(writer.write_all(&[1], &cancelled)),
         Err(BodyError::Cancelled)
     ));
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     assert!(matches!(
         block_on(writer.write(&mut buffer, Some(End::default()), &cancelled)),
         Err(BodyError::Cancelled)
@@ -158,12 +158,12 @@ fn the_first_failure_is_preserved_whichever_side_reports_it() {
     let (mut body, mut writer) = BodyReader::bounded(16, 4);
     body.close(Some(failure("consumer failed")));
     writer.close_write(Some(failure("producer failed")));
-    let error = block_on(body.read(&mut BodyBuffer::new(), usize::MAX, &never)).unwrap_err();
+    let error = block_on(body.read(&mut BufferList::new(), usize::MAX, &never)).unwrap_err();
     assert_eq!(source(&error), "consumer failed");
 
     let (mut body, mut writer): (BodyReader, BodyWriter) = BodyReader::bounded(16, 4);
     writer.close_write(Some(failure("producer failed")));
     body.close(Some(failure("consumer failed")));
-    let error = block_on(body.read(&mut BodyBuffer::new(), usize::MAX, &never)).unwrap_err();
+    let error = block_on(body.read(&mut BufferList::new(), usize::MAX, &never)).unwrap_err();
     assert_eq!(source(&error), "producer failed");
 }

@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{BodyBuffer, Read, ReadableBody};
+use super::{BufferList, Read, ReadableBody};
 use base_scheduler::Cancellation;
 use std::{future::Future, pin::Pin};
 
@@ -62,14 +62,14 @@ pub trait DynReadableBody: Send {
     /// [`ReadableBody::read`], boxed.
     fn dyn_read<'a>(
         &'a mut self,
-        buffer: &'a mut BodyBuffer,
+        buffer: &'a mut BufferList,
         limit: usize,
         cancellation: &'a Cancellation,
     ) -> BoxedRead<'a, Self::Error>;
     /// As [`ReadableBody::try_read`].
     fn dyn_try_read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
     ) -> Result<Option<Read>, Self::Error>;
 }
@@ -97,7 +97,7 @@ impl<B: ReadableBody> DynReadableBody for B {
     }
     fn dyn_read<'a>(
         &'a mut self,
-        buffer: &'a mut BodyBuffer,
+        buffer: &'a mut BufferList,
         limit: usize,
         cancellation: &'a Cancellation,
     ) -> BoxedRead<'a, Self::Error> {
@@ -105,7 +105,7 @@ impl<B: ReadableBody> DynReadableBody for B {
     }
     fn dyn_try_read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
     ) -> Result<Option<Read>, Self::Error> {
         ReadableBody::try_read(self, buffer, limit)
@@ -139,7 +139,7 @@ impl<'b, E: std::error::Error + Send + Sync + 'static> ReadableBody
     /// erasing a body never changes its answer, at any limit.
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, E> {
@@ -152,7 +152,7 @@ impl<'b, E: std::error::Error + Send + Sync + 'static> ReadableBody
         }
         self.dyn_read(buffer, limit, cancellation).await
     }
-    fn try_read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, E> {
+    fn try_read(&mut self, buffer: &mut BufferList, limit: usize) -> Result<Option<Read>, E> {
         self.dyn_try_read(buffer, limit)
     }
 }
@@ -180,13 +180,13 @@ impl<E: std::error::Error + Send + Sync + 'static> ReadableBody for BoxedBody<'_
     }
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, E> {
         ReadableBody::read(&mut *self.0, buffer, limit, cancellation).await
     }
-    fn try_read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, E> {
+    fn try_read(&mut self, buffer: &mut BufferList, limit: usize) -> Result<Option<Read>, E> {
         self.0.dyn_try_read(buffer, limit)
     }
 }

@@ -18,7 +18,7 @@ use std::{
 };
 
 use base_endpoint::stream::WritableStream;
-use base_http::{Method, RequestMetadata, body::BodyBuffer};
+use base_http::{Method, RequestMetadata, body::BufferList};
 use base_http1::RequestWriter;
 use base_scheduler::{Cancellation, OperationResult};
 
@@ -137,7 +137,7 @@ fn writer(chunked: bool, write: bool) -> RequestWriter<Sink> {
 /// it, and clear the buffer, as the gathered path does, returning its
 /// length.
 #[inline]
-pub fn send(writer: &mut RequestWriter<Sink>, buffer: &mut BodyBuffer) -> usize {
+pub fn send(writer: &mut RequestWriter<Sink>, buffer: &mut BufferList) -> usize {
     let length = buffer.len();
     now(writer.write(buffer, None, &Cancellation::never())).expect("a write");
     buffer.clear();

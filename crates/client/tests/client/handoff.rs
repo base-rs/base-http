@@ -7,7 +7,7 @@
 use super::{accept, head, peer, remainder, run_endpoint};
 use base_http::{
     Method, Request,
-    body::{self, BodyBuffer, BodyError, ReadableBody},
+    body::{self, BodyError, BufferList, ReadableBody},
 };
 use base_http_client::{Endpoint, Options};
 use base_http_fixtures::Latch;
@@ -60,7 +60,7 @@ impl ReadableBody for Pieces {
 
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _limit: usize,
         cancellation: &Cancellation,
     ) -> Result<body::Read, BodyError> {

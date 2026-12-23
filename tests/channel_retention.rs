@@ -6,7 +6,7 @@
 //! size limit rather than a block of the producer's buffer per write. The
 //! allocator counts live bytes, so this is its own test binary.
 
-use base_http::body::{BodyBuffer, BodyReader};
+use base_http::body::{BodyReader, BufferList};
 use base_scheduler::Cancellation;
 use futures_lite::future::block_on;
 use std::{
@@ -59,7 +59,7 @@ fn small_writes_keep_the_queue_near_its_size_limit() {
         let (mut body, mut writer) = BodyReader::bounded(LIMIT, WRITES);
         // The producer's buffer holds its storage before the writes, as a
         // producer that reads into it does.
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         buffer.spare_up_to(usize::MAX);
         let before = LIVE.load(Ordering::Relaxed);
         for _ in 0..WRITES {

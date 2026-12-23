@@ -12,7 +12,7 @@ use crate::{
 use base_endpoint::stream::ReadableStream;
 use base_http::{
     Fields, Method, RequestMetadata, Response, Status,
-    body::{BodyBuffer, End, Read, ReadableBody},
+    body::{BufferList, End, Read, ReadableBody},
 };
 use base_http1::{Error, Options, RequestReader, ResponseReader};
 use base_scheduler::{Cancellation, OperationResult};
@@ -73,7 +73,7 @@ impl ReadableStream for Split {
 // the body; a synchronous read that reports nothing must change nothing.
 async fn read_checked<B: ReadableBody<Error = Error>>(
     body: &mut B,
-    buffer: &mut BodyBuffer,
+    buffer: &mut BufferList,
     room: usize,
     limit: usize,
     try_first: bool,
@@ -115,7 +115,7 @@ async fn read_checked<B: ReadableBody<Error = Error>>(
 // input first, and how many bytes after the head arrived with it.
 struct Case<'a> {
     input: Split,
-    buffer: &'a mut BodyBuffer,
+    buffer: &'a mut BufferList,
     room: usize,
     limit: usize,
     try_first: bool,
@@ -133,7 +133,7 @@ fn for_every_read(bytes: &'static [u8], head: usize, largest: usize, read: impl 
                 for try_first in [false, true] {
                     read(Case {
                         input: Split::new(bytes, split, step),
-                        buffer: &mut BodyBuffer::with_read_size(room),
+                        buffer: &mut BufferList::with_read_size(room),
                         room,
                         limit: usize::MAX,
                         try_first,
@@ -141,7 +141,7 @@ fn for_every_read(bytes: &'static [u8], head: usize, largest: usize, read: impl 
                     });
                     read(Case {
                         input: Split::new(bytes, split, step),
-                        buffer: &mut BodyBuffer::new(),
+                        buffer: &mut BufferList::new(),
                         room,
                         limit: room,
                         try_first,
@@ -331,7 +331,7 @@ fn small_reads_go_through_the_connection_buffer_and_large_ones_into_the_buffer()
         block_on(async {
             let never = Cancellation::never();
             let (mut request, _) = input.read_request(&never).await.unwrap().unwrap();
-            let mut buffer = BodyBuffer::with_read_size(room);
+            let mut buffer = BufferList::with_read_size(room);
             let collected = read_checked(&mut request.body, &mut buffer, room, usize::MAX, true)
                 .await
                 .unwrap();
@@ -352,7 +352,7 @@ fn small_reads_go_through_the_connection_buffer_and_large_ones_into_the_buffer()
         assert!(matches!(
             request
                 .body
-                .read(&mut BodyBuffer::new(), usize::MAX, &never)
+                .read(&mut BufferList::new(), usize::MAX, &never)
                 .await,
             Err(Error::Truncated)
         ));
@@ -378,7 +378,7 @@ fn segmented(parts: &[&[u8]], options: Options) -> (RequestReader<Segments>, Seg
 // body, and returning the trailers it ended with.
 fn try_read_expecting<B: ReadableBody<Error = Error>>(
     body: &mut B,
-    buffer: &mut BodyBuffer,
+    buffer: &mut BufferList,
     expected: Option<(&[u8], bool)>,
 ) -> Option<Fields> {
     try_read_expecting_at(body, buffer, usize::MAX, expected)
@@ -387,7 +387,7 @@ fn try_read_expecting<B: ReadableBody<Error = Error>>(
 // Read synchronously at most `limit` bytes, as `try_read_expecting` does.
 fn try_read_expecting_at<B: ReadableBody<Error = Error>>(
     body: &mut B,
-    buffer: &mut BodyBuffer,
+    buffer: &mut BufferList,
     limit: usize,
     expected: Option<(&[u8], bool)>,
 ) -> Option<Fields> {
@@ -414,7 +414,7 @@ fn try_read_expecting_at<B: ReadableBody<Error = Error>>(
 // Poll a read once, dropping it if it waits.
 async fn read_once<B: ReadableBody<Error = Error>>(
     body: &mut B,
-    buffer: &mut BodyBuffer,
+    buffer: &mut BufferList,
 ) -> Option<Result<Read, Error>> {
     poll_once(pin!(body.read(buffer, usize::MAX, &Cancellation::never()))).await
 }
@@ -431,7 +431,7 @@ fn fixed_input_is_read_synchronously_only_while_buffered() {
             .await
             .unwrap()
             .unwrap();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         try_read_expecting(&mut request.body, &mut buffer, None);
         // Buffered input is read synchronously, up to what is buffered.
         assert!(read_once(&mut request.body, &mut buffer).await.is_none());
@@ -463,7 +463,7 @@ fn fixed_input_is_read_synchronously_only_while_buffered() {
             .await
             .unwrap()
             .unwrap();
-        let mut buffer = BodyBuffer::with_read_size(3);
+        let mut buffer = BufferList::with_read_size(3);
         try_read_expecting(&mut request.body, &mut buffer, Some((b"abc", false)));
         try_read_expecting(&mut request.body, &mut buffer, Some((b"def", false)));
         // The last data's read ends the body, and never takes the next request.
@@ -498,7 +498,7 @@ fn resume_after_synchronous_reads(
     block_on(async {
         let never = Cancellation::never();
         let (mut request, exchange) = input.read_request(&never).await.unwrap().unwrap();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         for expected in synchronous {
             try_read_expecting(
                 &mut request.body,
@@ -594,7 +594,7 @@ fn chunk_boundaries_are_parsed_synchronously_only_when_buffered_whole() {
             .await
             .unwrap()
             .unwrap();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         try_read_expecting(&mut request.body, &mut buffer, Some((b"ab", false)));
         try_read_expecting(&mut request.body, &mut buffer, Some((b"c", false)));
         let trailers = try_read_expecting(&mut request.body, &mut buffer, Some((b"", true)))
@@ -615,7 +615,7 @@ fn chunk_boundaries_are_parsed_synchronously_only_when_buffered_whole() {
             .await
             .unwrap()
             .unwrap();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         let trailers = try_read_expecting(&mut request.body, &mut buffer, Some((b"", true)));
         assert!(trailers.is_some_and(|trailers| trailers.is_empty()));
     });
@@ -676,7 +676,7 @@ fn chunk_boundary_errors_found_synchronously_poison_the_input() {
             block_on(async {
                 let never = Cancellation::never();
                 let (mut request, _) = input.read_request(&never).await.unwrap().unwrap();
-                let mut buffer = BodyBuffer::new();
+                let mut buffer = BufferList::new();
                 let error = if synchronous {
                     if !data.is_empty() {
                         try_read_expecting(&mut request.body, &mut buffer, Some((data, false)));
@@ -777,7 +777,7 @@ fn a_buffer_limited_to_no_read_takes_nothing() {
                 .await
                 .unwrap()
                 .unwrap();
-            let mut buffer = BodyBuffer::with_read_size(3);
+            let mut buffer = BufferList::with_read_size(3);
             try_read_expecting(&mut request.body, &mut buffer, Some((b"hel", false)));
             buffer.extend(b"xyz");
             // At a limit of 0, a try reads nothing, and a read returns at
@@ -832,7 +832,7 @@ fn a_buffer_limited_to_no_read_takes_nothing() {
             .read_response(&connect, &mut observer(), &Cancellation::never())
             .await
             .unwrap();
-        let mut buffer = BodyBuffer::with_read_size(2);
+        let mut buffer = BufferList::with_read_size(2);
         try_read_expecting(&mut response.body, &mut buffer, Some((b"ra", false)));
         buffer.extend(b"..");
         try_read_expecting_at(&mut response.body, &mut buffer, 0, None);
@@ -858,7 +858,7 @@ fn raw_input_is_read_synchronously_only_while_buffered() {
             .read_response(&get, &mut observer(), &Cancellation::never())
             .await
             .unwrap();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         // Only the input's end ends the body, which takes a read.
         try_read_expecting(&mut response.body, &mut buffer, Some((b"hello", false)));
         try_read_expecting(&mut response.body, &mut buffer, None);
@@ -880,7 +880,7 @@ fn raw_input_is_read_synchronously_only_while_buffered() {
     block_on(async {
         let never = Cancellation::never();
         let (mut request, exchange) = input.read_request(&never).await.unwrap().unwrap();
-        let mut buffer = BodyBuffer::with_read_size(3);
+        let mut buffer = BufferList::with_read_size(3);
         try_read_expecting(&mut request.body, &mut buffer, Some((b"", true)));
         let (mut output, _) = output();
         output
@@ -920,7 +920,7 @@ fn content_on_a_205_is_refused_synchronously_or_not() {
                 .read_response(&get, &mut observer(), &Cancellation::never())
                 .await
                 .unwrap();
-            let mut buffer = BodyBuffer::new();
+            let mut buffer = BufferList::new();
             let result = if try_first {
                 response.body.try_read(&mut buffer, usize::MAX).map(|_| ())
             } else {
@@ -954,7 +954,7 @@ fn content_on_a_205_is_refused_synchronously_or_not() {
             .read_response(&get, &mut observer(), &Cancellation::never())
             .await
             .unwrap();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         try_read_expecting(&mut response.body, &mut buffer, Some((b"", true)));
     });
     assert!(input.is_reusable());
@@ -977,7 +977,7 @@ fn a_dropped_read_leaves_the_buffers_data_unchanged() {
                 .unwrap()
                 .unwrap();
             // Data read before, data of the buffer's own and a given segment.
-            let mut buffer = BodyBuffer::new();
+            let mut buffer = BufferList::new();
             request
                 .body
                 .read(&mut buffer, usize::MAX, &Cancellation::never())
@@ -1024,7 +1024,7 @@ fn a_dropped_read_leaves_the_buffers_data_unchanged() {
             .await
             .unwrap()
             .unwrap();
-        let mut buffer = BodyBuffer::with_read_size(8);
+        let mut buffer = BufferList::with_read_size(8);
         try_read_expecting(&mut request.body, &mut buffer, Some((b"ab", false)));
         buffer.extend(b"kept");
         assert!(read_once(&mut request.body, &mut buffer).await.is_none());

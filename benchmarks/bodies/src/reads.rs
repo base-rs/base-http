@@ -4,12 +4,12 @@
 //! How the benchmark reads a body: into a buffer it keeps, trying each read
 //! without waiting first, as consumers do.
 
-use base_http::body::{BodyBuffer, ReadableBody};
+use base_http::body::{BufferList, ReadableBody};
 use base_scheduler::Cancellation;
 
 /// A consumer of bodies, keeping its buffer across them.
 pub struct Reader {
-    buffer: BodyBuffer,
+    buffer: BufferList,
 }
 
 impl Reader {

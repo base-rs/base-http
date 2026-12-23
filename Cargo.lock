@@ -240,8 +240,6 @@ dependencies = [
 [[package]]
 name = "base-buffer"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc0e004319d9d95dad65ef771198a57020ec4296cce90e4e98582b725af391a5"
 dependencies = [
  "base-scheduler",
 ]

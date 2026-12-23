@@ -35,3 +35,7 @@ bench = false
 # Fuzzing needs a nightly toolchain, so this stays outside the main workspace.
 [workspace]
 members = ["."]
+
+# Until base-buffer is released with BufferList: the local branch.
+[patch.crates-io]
+base-buffer = { path = "../../../../base-buffer-step1" }

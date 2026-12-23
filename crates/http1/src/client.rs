@@ -9,7 +9,7 @@ use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
     InterimHandler, InterimResponses, Method, Protocol, Request, RequestMetadata, Response,
     ResponseMetadata, Status, Version,
-    body::{BodyBuffer, End, Read, ReadableBody},
+    body::{BufferList, End, Read, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use std::io;
@@ -104,7 +104,7 @@ impl<W: WritableStream> RequestWriter<W> {
     /// else.
     pub async fn write(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
@@ -521,7 +521,7 @@ impl<R: ReadableStream> ResponseReader<R> {
     pub async fn read_body(
         &mut self,
         body: &mut DetachedBody,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, Error> {
@@ -545,7 +545,7 @@ impl<R: ReadableStream> ResponseReader<R> {
     pub fn try_read_body(
         &mut self,
         body: &mut DetachedBody,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
     ) -> Result<Option<Read>, Error> {
         self.check_follows(body);

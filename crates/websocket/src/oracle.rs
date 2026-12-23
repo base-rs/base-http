@@ -25,7 +25,7 @@ use std::{
     str,
 };
 
-use base_http::body::{BodyBuffer, Read as BodyRead, ReadableBody, StreamBuffer};
+use base_http::body::{BufferList, Read as BodyRead, ReadableBody, StreamBuffer};
 use base_scheduler::Cancellation;
 use tungstenite::protocol::{Role as TheirRole, WebSocket, WebSocketConfig};
 
@@ -156,7 +156,7 @@ fn sent(message: &impl Sendable, borrowed: Message<'_>) {
         (Role::Server, Role::Client, None),
         (Role::Client, Role::Server, Some([7, 1, 8, 2])),
     ] {
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         session::write_message(&mut Encoder::new(from), message, mask, &mut buffer);
         // A server gives a large owned payload where the message holds it,
         // after the header, without a copy.
@@ -282,7 +282,7 @@ enum Harm {
 }
 
 impl Fed {
-    fn fill(&mut self, buffer: &mut BodyBuffer) -> BodyRead {
+    fn fill(&mut self, buffer: &mut BufferList) -> BodyRead {
         let bytes = std::mem::take(&mut self.bytes);
         let size = bytes.len();
         if self.gives {
@@ -317,7 +317,7 @@ impl ReadableBody for Fed {
 
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<BodyRead, io::Error> {
@@ -337,7 +337,7 @@ impl ReadableBody for Fed {
 
     fn try_read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _: usize,
     ) -> Result<Option<BodyRead>, io::Error> {
         Ok(Some(self.fill(buffer)))

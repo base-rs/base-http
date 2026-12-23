@@ -3,7 +3,7 @@
 
 use std::{fmt, hash, ops::Deref, str};
 
-use base_buffer::{SharedBytes, StreamBuffer};
+use base_buffer::{SharedBuffer, StreamBuffer};
 
 use super::{CloseCode, ControlKind, MessageKind};
 
@@ -40,7 +40,7 @@ impl<'a> Bytes<'a> {
     // The bytes kept: shared where they lie in the input when it fenced
     // them, and copied otherwise.
     #[inline]
-    fn keep(self) -> SharedBytes {
+    fn keep(self) -> SharedBuffer {
         // The input is as it was when it fenced them, or not, since they
         // borrow it: bytes shorter than its floor were not. Only a data
         // message's bytes come with the input.
@@ -50,7 +50,7 @@ impl<'a> Bytes<'a> {
         {
             return shared;
         }
-        SharedBytes::copy_from_slice(self.bytes)
+        SharedBuffer::copy_from_slice(self.bytes)
     }
 }
 
@@ -64,7 +64,7 @@ const SHARED: usize = 512;
 // them, which bytes at least its floor always are as the decoder fences
 // them, and `None` otherwise, for the caller to copy them.
 #[inline(never)]
-fn keep_large(bytes: &[u8], input: &StreamBuffer) -> Option<SharedBytes> {
+fn keep_large(bytes: &[u8], input: &StreamBuffer) -> Option<SharedBuffer> {
     if bytes.len() < input.fence_floor() {
         return None;
     }
@@ -374,7 +374,7 @@ pub struct OwnedMessage {
     // The kind a data message is sent as, read without matching on `kind`.
     data: Option<MessageKind>,
     // The payload, or a close frame's reason.
-    payload: SharedBytes,
+    payload: SharedBuffer,
     // A close frame's code, when it carried one.
     code: Option<CloseCode>,
 }
@@ -391,7 +391,7 @@ enum Kind {
 
 impl OwnedMessage {
     /// A binary message of `payload`, the application's own buffer, a
-    /// `Vec<u8>`, `Box<[u8]>`, `String` or base-buffer's [`SharedBytes`],
+    /// `Vec<u8>`, `Box<[u8]>`, `String` or base-buffer's [`SharedBuffer`],
     /// adopted without a copy when it is large, at least 512 bytes, and
     /// copied, as [`Message::into_owned`] copies a small payload, otherwise,
     /// on purpose, even when the copy costs more than the buffer would keep.
@@ -411,7 +411,7 @@ impl OwnedMessage {
     /// let message = OwnedMessage::binary(vec![7; 4096]);
     /// assert_eq!(message, Message::Binary((&[7; 4096]).into()));
     /// ```
-    pub fn binary(payload: impl Into<SharedBytes>) -> Self {
+    pub fn binary(payload: impl Into<SharedBuffer>) -> Self {
         Self::adopt(Kind::Binary, MessageKind::Binary, payload.into())
     }
 
@@ -433,9 +433,9 @@ impl OwnedMessage {
     // `SHARED` bytes, whatever its owner keeps alive, as `binary` says, and
     // copied when shorter, so that a payload of less than 512 bytes, a piece
     // of a larger buffer or not, keeps nothing else alive.
-    fn adopt(kind: Kind, data: MessageKind, payload: SharedBytes) -> Self {
+    fn adopt(kind: Kind, data: MessageKind, payload: SharedBuffer) -> Self {
         let payload = if payload.len() < SHARED {
-            SharedBytes::copy_from_slice(&payload)
+            SharedBuffer::copy_from_slice(&payload)
         } else {
             payload
         };
@@ -477,14 +477,14 @@ impl OwnedMessage {
     }
 
     /// The payload, or a close frame's reason, as base-buffer's
-    /// [`SharedBytes`], without a copy.
-    pub fn into_payload(self) -> SharedBytes {
+    /// [`SharedBuffer`], without a copy.
+    pub fn into_payload(self) -> SharedBuffer {
         self.payload
     }
 
     // The payload as it is held, to give without a copy.
     #[inline]
-    pub(crate) fn shared(&self) -> &SharedBytes {
+    pub(crate) fn shared(&self) -> &SharedBuffer {
         &self.payload
     }
 }

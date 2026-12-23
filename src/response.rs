@@ -105,7 +105,7 @@ impl<B: crate::body::ReadableBody> Response<B> {
     /// `HttpHeaders::append_trailers`.
     pub async fn read(
         &mut self,
-        buffer: &mut crate::body::BodyBuffer,
+        buffer: &mut crate::body::BufferList,
         limit: usize,
         cancellation: &base_scheduler::Cancellation,
     ) -> Result<crate::body::Read, B::Error> {

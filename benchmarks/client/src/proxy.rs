@@ -151,8 +151,8 @@ where
         let (mut upstream, response) = client.open_request(metadata, lifetime).await?.split();
         let send = async {
             let mut buffer = match &pool {
-                Some(pool) => BodyBuffer::new().with_pool(pool.clone()),
-                None => BodyBuffer::new(),
+                Some(pool) => BufferList::new().with_pool(pool.clone()),
+                None => BufferList::new(),
             };
             loop {
                 let next = match request.body.try_read(&mut buffer, usize::MAX)? {

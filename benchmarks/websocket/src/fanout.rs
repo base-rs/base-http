@@ -31,8 +31,10 @@
 //! kernel's part is measured too. With `FANOUT_VIA=http1` or
 //! `http1-chunked`, each connection's frame is sent through base-http1's
 //! body writer instead, with fixed or chunked framing, and the writes'
-//! slices are counted. It prints nanoseconds and allocations per message
-//! sent to one connection.
+//! slices are counted. With `FANOUT_SHIFT=n`, n bytes of the heap are taken
+//! before the connections' storage, so that a case is measured with its
+//! buffers elsewhere in memory. It prints nanoseconds and allocations per
+//! message sent to one connection.
 
 mod fanout_http1;
 mod fanout_via;

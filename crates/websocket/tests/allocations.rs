@@ -189,15 +189,15 @@ fn encoding_allocates_nothing() {
 
 #[test]
 fn fan_out_of_a_large_owned_message_allocates_nothing_per_connection() {
-    use base_http::body::BodyBuffer;
+    use base_http::body::BufferList;
     use base_http_websocket::{session, wire::OwnedMessage};
     // Sent unmasked to connections whose buffers are reused, each given the
     // header as its own data and the payload where the message holds it: no
     // allocation for any of them, built, adopted or continuing a message.
     let built = Message::Binary((&vec![7; 4096][..]).into()).into_owned();
     let adopted = OwnedMessage::binary(vec![9; 70_000]);
-    let mut connections: Vec<(Encoder, BodyBuffer)> = (0..4)
-        .map(|_| (Encoder::new(Role::Server), BodyBuffer::new()))
+    let mut connections: Vec<(Encoder, BufferList)> = (0..4)
+        .map(|_| (Encoder::new(Role::Server), BufferList::new()))
         .collect();
     for round in 0..3 {
         for message in [&built, &adopted] {
@@ -210,6 +210,19 @@ fn fan_out_of_a_large_owned_message_allocates_nothing_per_connection() {
             if round > 0 {
                 assert_eq!(allocations() - before, 0);
             }
+        }
+        // Several batched into one buffer before a write, each header kept
+        // as own data between the payloads.
+        let before = allocations();
+        for (encoder, buffer) in &mut connections {
+            for message in [&built, &adopted, &built] {
+                session::write_message(encoder, message, None, buffer);
+            }
+            assert_eq!(buffer.segments().count(), 6);
+            buffer.clear();
+        }
+        if round > 0 {
+            assert_eq!(allocations() - before, 0);
         }
         // The last fragment of a message, after its first.
         let before = allocations();

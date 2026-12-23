@@ -5,7 +5,7 @@
 use super::{Stalled, accept, chain, drive_until, head, peer, remainder, run_endpoint};
 use base_http::{
     Method, Request,
-    body::{BodyBuffer, BufferedBody, EmptyBody, Read, ReadableBody},
+    body::{BufferList, BufferedBody, EmptyBody, Read, ReadableBody},
 };
 use base_http_client::{Client, Endpoint, Error, Options};
 use base_scheduler::{
@@ -722,7 +722,7 @@ impl ReadableBody for Failing {
     fn close(&mut self, _: Option<Self::Error>) {}
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<Read, Self::Error> {
@@ -766,13 +766,13 @@ impl ReadableBody for FailingAtOnce {
     fn close(&mut self, _: Option<Self::Error>) {}
     async fn read(
         &mut self,
-        _: &mut BodyBuffer,
+        _: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<Read, Self::Error> {
         unreachable!("the upload tries each read first")
     }
-    fn try_read(&mut self, buffer: &mut BodyBuffer, _: usize) -> Result<Option<Read>, Self::Error> {
+    fn try_read(&mut self, buffer: &mut BufferList, _: usize) -> Result<Option<Read>, Self::Error> {
         if std::mem::replace(&mut self.0, true) {
             return Err(io::Error::other("upload failed"));
         }
@@ -902,7 +902,7 @@ fn truncated_response_body_reports_an_error_to_its_reader() {
             )
             .await
             .unwrap();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         let error = loop {
             match response
                 .body
@@ -1138,13 +1138,13 @@ impl ReadableBody for Misreporting {
     fn close(&mut self, _: Option<Self::Error>) {}
     async fn read(
         &mut self,
-        _: &mut BodyBuffer,
+        _: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<Read, Self::Error> {
         unreachable!("the upload tries each read first")
     }
-    fn try_read(&mut self, buffer: &mut BodyBuffer, _: usize) -> Result<Option<Read>, Self::Error> {
+    fn try_read(&mut self, buffer: &mut BufferList, _: usize) -> Result<Option<Read>, Self::Error> {
         buffer.extend(&vec![b'x'; self.added]);
         Ok(Some(Read::more(self.reported)))
     }

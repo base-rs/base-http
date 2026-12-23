@@ -4,7 +4,7 @@
 //! The `ReadableBody` suite passes for the fixture bodies and fails for bodies which break each part of the contract.
 use base_http::{
     Fields,
-    body::{BodyBuffer, BodyError, BufferedBody, EmptyBody, Read, ReadableBody},
+    body::{BodyError, BufferList, BufferedBody, EmptyBody, Read, ReadableBody},
 };
 use base_http_fixtures::{
     Latch,
@@ -91,7 +91,7 @@ fn a_staged_wait_holds_until_released_and_observes_cancellation() {
         assert!(Staged::new([Step::Wait(Latch::new())], None).is_empty());
         let cancellation = Cancellation::new();
         {
-            let mut buffer = BodyBuffer::new();
+            let mut buffer = BufferList::new();
             let mut read = pin!(body.read(&mut buffer, usize::MAX, &cancellation));
             assert!(poll_once(read.as_mut()).await.is_none());
             cancellation.cancel();
@@ -241,7 +241,7 @@ impl ReadableBody for Faulty {
 
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, BodyError> {

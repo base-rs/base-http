@@ -7,7 +7,7 @@
 
 use base_http::{
     Fields,
-    body::{BodyBuffer, Read, ReadableBody},
+    body::{BufferList, Read, ReadableBody},
 };
 use base_scheduler::Cancellation;
 
@@ -29,7 +29,7 @@ pub async fn collect<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
 ) -> Result<Collected, B::Error> {
-    collect_into(body, &mut BodyBuffer::new(), usize::MAX, true, cancellation).await
+    collect_into(body, &mut BufferList::new(), usize::MAX, true, cancellation).await
 }
 
 /// Read `body` into `buffer` until it ends, at most `limit` bytes a read, as
@@ -41,7 +41,7 @@ pub async fn collect<B: ReadableBody>(
 /// When `limit` is 0, at which a body need never end.
 pub async fn collect_into<B: ReadableBody>(
     body: &mut B,
-    buffer: &mut BodyBuffer,
+    buffer: &mut BufferList,
     limit: usize,
     try_first: bool,
     cancellation: &Cancellation,
@@ -132,7 +132,7 @@ fn pairs(fields: &Fields) -> Vec<(String, Vec<u8>)> {
 /// nothing.
 pub async fn read_after_close<B: ReadableBody>(mut sample: Sample<B>) {
     sample.body.close(None);
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let read = sample
         .body
         .read(&mut buffer, usize::MAX, &Cancellation::never())
@@ -186,7 +186,7 @@ pub async fn end_is_terminal<B: ReadableBody>(mut sample: Sample<B>) {
     collect(&mut sample.body, &never)
         .await
         .expect("read the body");
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     for _ in 0..2 {
         let read = sample.body.read(&mut buffer, usize::MAX, &never).await;
         assert!(
@@ -210,7 +210,7 @@ pub async fn end_is_terminal<B: ReadableBody>(mut sample: Sample<B>) {
 /// usual.
 pub async fn read_limit_zero_returns_at_once<B: ReadableBody>(mut sample: Sample<B>) {
     let never = Cancellation::never();
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let tried = sample.body.try_read(&mut buffer, 0).expect("try the body");
     assert!(
         tried.as_ref().is_none_or(|read| read.size == 0) && buffer.is_empty(),
@@ -241,7 +241,7 @@ pub async fn read_limit_zero_returns_at_once<B: ReadableBody>(mut sample: Sample
 /// the same trailers.
 pub async fn read_with_small_limits<B: ReadableBody>(mut sample: Sample<B>) {
     let never = Cancellation::never();
-    let collected = collect_into(&mut sample.body, &mut BodyBuffer::new(), 1, true, &never)
+    let collected = collect_into(&mut sample.body, &mut BufferList::new(), 1, true, &never)
         .await
         .expect("read the body");
     assert_eq!(collected.data, sample.data, "body data");
@@ -251,7 +251,7 @@ pub async fn read_with_small_limits<B: ReadableBody>(mut sample: Sample<B>) {
         "body trailers"
     );
     if sample.body.rewind() {
-        let collected = collect_into(&mut sample.body, &mut BodyBuffer::new(), 3, false, &never)
+        let collected = collect_into(&mut sample.body, &mut BufferList::new(), 3, false, &never)
             .await
             .expect("read the rewound body");
         assert_eq!(collected.data, sample.data, "rewound body data");
@@ -262,7 +262,7 @@ pub async fn read_with_small_limits<B: ReadableBody>(mut sample: Sample<B>) {
 pub async fn read_without_trying<B: ReadableBody>(mut sample: Sample<B>) {
     let collected = collect_into(
         &mut sample.body,
-        &mut BodyBuffer::new(),
+        &mut BufferList::new(),
         usize::MAX,
         false,
         &Cancellation::never(),
@@ -274,7 +274,7 @@ pub async fn read_without_trying<B: ReadableBody>(mut sample: Sample<B>) {
 
 /// Reading into buffers of one byte at a time produces the same data.
 pub async fn read_into_small_buffers<B: ReadableBody>(mut sample: Sample<B>) {
-    let mut buffer = BodyBuffer::with_read_size(1);
+    let mut buffer = BufferList::with_read_size(1);
     let collected = collect_into(
         &mut sample.body,
         &mut buffer,
@@ -290,7 +290,7 @@ pub async fn read_into_small_buffers<B: ReadableBody>(mut sample: Sample<B>) {
 /// Keeping each read's data beyond the buffer, as `take_front` hands it out,
 /// while later reads go on into the same buffer, produces the same data.
 pub async fn read_keeping_taken_data<B: ReadableBody>(mut sample: Sample<B>) {
-    let mut buffer = BodyBuffer::with_read_size(3);
+    let mut buffer = BufferList::with_read_size(3);
     let never = Cancellation::never();
     let mut kept = Vec::new();
     loop {
@@ -324,7 +324,7 @@ pub async fn read_keeping_taken_data<B: ReadableBody>(mut sample: Sample<B>) {
 pub async fn cancelled_read_consumes_nothing<B: ReadableBody>(mut sample: Sample<B>) {
     let cancelled = Cancellation::new();
     cancelled.cancel();
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     assert!(
         sample
             .body

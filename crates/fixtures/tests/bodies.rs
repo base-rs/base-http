@@ -4,7 +4,7 @@
 //! The fixtures' own bodies at the edges of the read contract: empty steps,
 //! and failures that come without waiting.
 
-use base_http::body::{BodyBuffer, BodyError, Read, ReadableBody};
+use base_http::body::{BodyError, BufferList, Read, ReadableBody};
 use base_http_fixtures::{
     body::collect,
     protocol::{Staged, Step},
@@ -28,7 +28,7 @@ fn staged_bodies_skip_empty_data() {
         ],
         None,
     );
-    let mut buffer = base_http::body::BodyBuffer::new();
+    let mut buffer = base_http::body::BufferList::new();
     let read = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
     assert_eq!(read, base_http::body::Read::last(1, None));
 }
@@ -43,14 +43,14 @@ impl ReadableBody for FailsAtOnce {
 
     async fn read(
         &mut self,
-        _: &mut BodyBuffer,
+        _: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<Read, BodyError> {
         unreachable!("collect tries first")
     }
 
-    fn try_read(&mut self, _: &mut BodyBuffer, _: usize) -> Result<Option<Read>, BodyError> {
+    fn try_read(&mut self, _: &mut BufferList, _: usize) -> Result<Option<Read>, BodyError> {
         Err(BodyError::Abandoned)
     }
 }

@@ -10,7 +10,7 @@ mod readable;
 mod writable;
 
 use base_http::body::{
-    BodyBuffer, BodyError, BufferedBody, EmptyBody, End, HeadBody, Read, ReadableBody, SharedBytes,
+    BodyError, BufferList, BufferedBody, EmptyBody, End, HeadBody, Read, ReadableBody, SharedBuffer,
 };
 use base_scheduler::{Cancellation, Cancelled};
 use futures_lite::future::block_on;
@@ -21,7 +21,7 @@ async fn next_chunk<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
 ) -> Result<(Vec<u8>, bool), B::Error> {
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let next = body.read(&mut buffer, usize::MAX, cancellation).await?;
     assert!(next.end.as_ref().is_none_or(|end| end.trailers().is_none()));
     let mut data = Vec::new();
@@ -63,7 +63,7 @@ fn empty_chunks_are_skipped_and_the_end_comes_with_the_last_data() {
     assert!(chunk.is_empty());
     assert_eq!(body.read_chunk(), None);
     // A read marks the end and adds nothing.
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
     assert!(buffer.is_empty() && next.is_end());
 
@@ -98,7 +98,7 @@ fn returned_chunks_do_not_mutate_the_replay_source() {
 #[test]
 fn immutable_shared_chunks_do_not_require_copying_payloads() {
     let original: Arc<[u8]> = Arc::from(&b"hello"[..]);
-    let mut body = BufferedBody::from(SharedBytes::from(Arc::clone(&original)));
+    let mut body = BufferedBody::from(SharedBuffer::from(Arc::clone(&original)));
     let returned = body.read_chunk().expect("a chunk");
     assert_eq!(returned.as_ptr(), original.as_ptr());
     assert_eq!(returned, b"hello");
@@ -107,9 +107,9 @@ fn immutable_shared_chunks_do_not_require_copying_payloads() {
 #[test]
 fn shared_chunks_are_readable_body_data() {
     let original: Arc<[u8]> = Arc::from(vec![b'h'; 2048]);
-    let mut body = BufferedBody::from(SharedBytes::from(Arc::clone(&original)));
+    let mut body = BufferedBody::from(SharedBuffer::from(Arc::clone(&original)));
     // The buffer holds the shared bytes themselves.
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
     assert_eq!(buffer.data().as_ptr(), original.as_ptr());
     assert_eq!(buffer.data(), &original[..]);
@@ -124,9 +124,9 @@ fn shared_chunks_are_readable_body_data() {
 #[test]
 fn small_chunks_are_copied_into_the_buffer() {
     let original: Arc<[u8]> = Arc::from(&b"hello"[..]);
-    let mut body = BufferedBody::new([SharedBytes::from(Arc::clone(&original)), b" there".into()]);
+    let mut body = BufferedBody::new([SharedBuffer::from(Arc::clone(&original)), b" there".into()]);
     let never = Cancellation::never();
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     assert_eq!(
         block_on(body.read(&mut buffer, usize::MAX, &never)).unwrap(),
         Read::more(5)
@@ -143,9 +143,9 @@ fn small_chunks_are_copied_into_the_buffer() {
 #[test]
 fn a_limit_shorter_than_a_chunk_gives_its_front_without_a_copy() {
     let original: Arc<[u8]> = Arc::from((0..4096).map(|i| i as u8).collect::<Vec<u8>>());
-    let mut body = BufferedBody::new([SharedBytes::from(Arc::clone(&original)), b"!".into()]);
+    let mut body = BufferedBody::new([SharedBuffer::from(Arc::clone(&original)), b"!".into()]);
     let never = Cancellation::never();
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     // A limit of 0 adds nothing and returns at once.
     assert_eq!(body.try_read(&mut buffer, 0).unwrap(), Some(Read::more(0)));
     let read = block_on(body.read(&mut buffer, 2048, &never)).unwrap();
@@ -185,7 +185,7 @@ fn buffered_representation_has_an_independent_cursor() {
 fn a_read_end_is_final_until_the_body_is_rewound() {
     let never = Cancellation::never();
     let mut body = BufferedBody::from(b"ab".to_vec());
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let read = block_on(body.read(&mut buffer, usize::MAX, &never)).unwrap();
     assert_eq!(read, Read::last(2, None));
     assert!(matches!(body.write(b"cd"), Err(BodyError::Closed)));
@@ -293,16 +293,16 @@ fn buffered_storage_transitions_preserve_slices_replay_and_append_after_eof() {
     let mut body = BufferedBody::default();
     assert!(body.chunks().is_empty());
     body.write(b"one").unwrap();
-    assert_eq!(body.chunks(), [SharedBytes::from(b"one")]);
+    assert_eq!(body.chunks(), [SharedBuffer::from(b"one")]);
     assert_eq!(body.read_chunk().as_deref(), Some(&b"one"[..]));
     body.write(b"two").unwrap();
     body.write(b"three").unwrap();
     assert_eq!(
         body.chunks(),
         [
-            SharedBytes::from(b"one"),
-            SharedBytes::from(b"two"),
-            SharedBytes::from(b"three")
+            SharedBuffer::from(b"one"),
+            SharedBuffer::from(b"two"),
+            SharedBuffer::from(b"three")
         ]
     );
     assert_eq!(body.length(), Some(11));

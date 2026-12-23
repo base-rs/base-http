@@ -14,7 +14,7 @@ use crate::{Error, Exchange, RequestReader, input::BodyState};
 use base_endpoint::stream::ReadableStream;
 use base_http::{
     Request,
-    body::{BodyBuffer, Read, ReadableBody},
+    body::{BufferList, Read, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use std::{
@@ -304,7 +304,7 @@ impl<R: ReadableStream + Send> ReadableBody for LentBody<R> {
     }
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, Error> {
@@ -320,7 +320,7 @@ impl<R: ReadableStream + Send> ReadableBody for LentBody<R> {
             _ => Ok(Read::ended()),
         }
     }
-    fn try_read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, Error> {
+    fn try_read(&mut self, buffer: &mut BufferList, limit: usize) -> Result<Option<Read>, Error> {
         match &self.lane {
             Some(lane) if !self.state.is_finished() => {
                 let mut input = lane.borrow()?;
@@ -394,7 +394,7 @@ impl<R: ReadableStream> Lane<R> {
     async fn read(
         &self,
         state: &mut BodyState,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, Error> {
@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(body.length(), Some(5));
         assert!(!body.may_have_trailers());
         assert!(!body.is_empty());
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         let next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
         assert_eq!(buffer.data(), b"hello");
         assert!(next.is_end());
@@ -516,7 +516,7 @@ mod tests {
         }
         // The input has returned, so closing again changes nothing.
         body.close(None);
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         let next = block_on(body.read(&mut buffer, usize::MAX, &never)).unwrap();
         assert!(next.is_end() && buffer.is_empty());
     }
@@ -526,7 +526,7 @@ mod tests {
         let (mut input, mut body) = lend(POST);
         block_on(input.reclaim());
         let closed =
-            block_on(body.read(&mut BodyBuffer::new(), usize::MAX, &Cancellation::never()))
+            block_on(body.read(&mut BufferList::new(), usize::MAX, &Cancellation::never()))
                 .err()
                 .unwrap();
         assert_eq!(closed.to_string(), Error::Closed.to_string());
@@ -546,7 +546,7 @@ mod tests {
         let (mut input, mut body) = lend(POST);
         let cancelled = Cancellation::new();
         cancelled.cancel();
-        let read = block_on(body.read(&mut BodyBuffer::new(), usize::MAX, &cancelled))
+        let read = block_on(body.read(&mut BufferList::new(), usize::MAX, &cancelled))
             .err()
             .unwrap();
         assert_eq!(read.to_string(), Error::Cancelled.to_string());
@@ -630,7 +630,7 @@ mod tests {
     #[test]
     fn a_lent_body_reads_buffered_input_synchronously() {
         let (mut input, mut body) = lend(CHUNKED);
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         assert_eq!(
             body.try_read(&mut buffer, usize::MAX).unwrap(),
             Some(Read::more(5))
@@ -659,7 +659,7 @@ mod tests {
     fn a_lent_body_without_buffered_input_reads_nothing_synchronously() {
         let (mut input, mut body) =
             lend(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n");
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         assert!(body.try_read(&mut buffer, usize::MAX).unwrap().is_none());
         assert!(buffer.is_empty());
         // Once the connection takes the input back, a synchronous read fails.
@@ -673,7 +673,7 @@ mod tests {
         let (mut input, mut body) = lend(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
         // Settled input is never lent, so the connection holds it already.
         assert!(input.input().is_some());
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         assert_eq!(
             body.try_read(&mut buffer, usize::MAX).unwrap(),
             Some(Read::ended())
@@ -719,7 +719,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut body = request.body;
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         block_on(async {
             let mut read = pin!(body.read(&mut buffer, usize::MAX, &never));
             // The read borrows the input and waits for the transport.
@@ -746,7 +746,7 @@ mod tests {
         let reader = input.input().expect("the input rests with the connection");
         assert!(reader.has_ended() && reader.is_poisoned());
         let closed = body
-            .try_read(&mut BodyBuffer::new(), usize::MAX)
+            .try_read(&mut BufferList::new(), usize::MAX)
             .err()
             .unwrap();
         assert_eq!(closed.to_string(), Error::Closed.to_string());

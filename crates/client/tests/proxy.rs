@@ -4,7 +4,7 @@
 //! Direct client handles forward a transient borrowed server body. The proxy
 //! always polls both directions; it never selects the sequential convenience.
 use base_endpoint::{AddressEndpoint, BindEndpoint, BindOptions};
-use base_http::body::{BodyBuffer, ReadableBody};
+use base_http::body::{BufferList, ReadableBody};
 use base_http_client::{Client, Endpoint, Error, Options};
 use base_http1::{RequestReader, ResponseWriter};
 use base_scheduler::{
@@ -136,7 +136,7 @@ fn forwarding(response_bytes: usize) {
                         metadata.fields.remove("host");
                         let (mut upstream_output, response) = client.open_request(metadata, &lifetime).await?.split();
                         let send = supervised(async {
-                            let mut buffer = BodyBuffer::new();
+                            let mut buffer = BufferList::new();
                             loop {
                                 let next = request.body.read(&mut buffer, usize::MAX, &lifetime).await?;
                                 upstream_output.write(&mut buffer, None, &lifetime).await?;

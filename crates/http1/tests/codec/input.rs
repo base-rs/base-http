@@ -4,7 +4,7 @@
 use crate::support::{Segments, failing_input, input, is_invalid, is_io, output, reader};
 use base_http::{
     Fields, Method, Response, Status,
-    body::{BodyBuffer, End, Read, ReadableBody},
+    body::{BufferList, End, Read, ReadableBody},
 };
 use base_http1::{Error, LentInput, Options, RequestReader};
 use base_scheduler::Cancellation;
@@ -100,7 +100,7 @@ fn body_result_from(mut input: RequestReader<crate::support::Input>) -> Result<V
         let never = Cancellation::never();
         let (mut request, _) = input.read_request(&never).await?.unwrap();
         let mut body = Vec::new();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         loop {
             let next = request.body.read(&mut buffer, usize::MAX, &never).await?;
             while !buffer.is_empty() {
@@ -213,7 +213,7 @@ fn a_failed_body_read_cannot_be_retried() {
     block_on(async {
         let never = Cancellation::never();
         let (mut request, _) = input.read_request(&never).await.unwrap().unwrap();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         let next = request
             .body
             .read(&mut buffer, usize::MAX, &never)
@@ -247,7 +247,7 @@ fn a_cancelled_body_read_consumes_no_input() {
             .unwrap();
         let cancelled = Cancellation::new();
         cancelled.cancel();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         assert!(matches!(
             request.body.read(&mut buffer, usize::MAX, &cancelled).await,
             Err(Error::Cancelled)
@@ -277,7 +277,7 @@ fn segmented(head: &'static [u8]) -> (RequestReader<Segments>, Segments) {
 // Poll a read once, dropping it if it waits.
 async fn try_one_read(
     body: &mut impl ReadableBody<Error = Error>,
-    buffer: &mut BodyBuffer,
+    buffer: &mut BufferList,
 ) -> Option<Result<Read, Error>> {
     poll_once(pin!(body.read(buffer, usize::MAX, &Cancellation::never()))).await
 }
@@ -299,7 +299,7 @@ async fn read_dropping_pending_reads(
     arrivals: &[&'static [u8]],
 ) -> Vec<ReadResult> {
     let mut results = Vec::new();
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     for segment in arrivals {
         assert!(
             try_one_read(body, &mut buffer).await.is_none(),
@@ -404,7 +404,7 @@ fn cancelling_a_waiting_body_read_loses_no_input() {
             .await
             .unwrap()
             .unwrap();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         assert!(matches!(
             try_one_read(&mut request.body, &mut buffer).await,
             Some(Ok(Read { size: 5, end: None }))
@@ -446,7 +446,7 @@ fn dropping_a_body_after_a_dropped_read_prevents_reuse() {
             .unwrap()
             .unwrap();
         segments.push(b"5\r\nhel");
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         assert!(matches!(
             try_one_read(&mut request.body, &mut buffer).await,
             Some(Ok(Read { size: 3, end: None }))
@@ -484,7 +484,7 @@ fn only_chunked_request_bodies_may_have_trailers() {
             .unwrap()
             .unwrap();
         assert_eq!(request.body.may_have_trailers(), trailers, "{bytes:?}");
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         let ended_with_trailers = loop {
             let next = block_on(request.body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
             buffer.clear();
@@ -565,7 +565,7 @@ fn a_buffer_with_no_read_room_takes_nothing() {
         let mut input = reader(bytes, usize::MAX);
         let never = Cancellation::never();
         let (mut request, _) = block_on(input.read_request(&never)).unwrap().unwrap();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         assert_eq!(request.body.try_read(&mut buffer, 0).unwrap(), None);
         let next = block_on(request.body.read(&mut buffer, 0, &never)).unwrap();
         assert!(buffer.is_empty() && next == Read::more(0));
@@ -591,7 +591,7 @@ fn a_buffer_with_no_read_room_still_finds_a_known_end() {
         usize::MAX,
     );
     let (mut request, _) = block_on(input.read_request(&never)).unwrap().unwrap();
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     assert_eq!(
         request.body.try_read(&mut buffer, 0).unwrap(),
         Some(Read::ended())

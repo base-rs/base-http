@@ -16,7 +16,7 @@ publish = false
 
 [dependencies]
 # The decoder's input is a base-buffer `StreamBuffer`, and a message kept
-# beyond the next read is its `SharedBytes`.
+# beyond the next read is its `SharedBuffer`.
 base-buffer = "0.2"
 # Sessions read Base HTTP bodies, and the decoder keeps the body buffer
 # its reads fill.

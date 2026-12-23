@@ -45,3 +45,7 @@ futures-channel = "0.3.31"
 futures-lite = "2.6.1"
 futures-util = { version = "0.3.31", default-features = false, features = ["async-await-macro"] }
 tempfile = "3"
+
+# Until base-buffer is released with BufferList: the local branch.
+[patch.crates-io]
+base-buffer = { path = "../base-buffer-step1" }

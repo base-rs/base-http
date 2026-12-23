@@ -5,7 +5,7 @@
 use base_endpoint::tls::{TlsAcceptor, rustls::RustlsAcceptor};
 use base_http::{
     Request, Response, Status,
-    body::{self, BodyBuffer, BufferedBody, ReadableBody},
+    body::{self, BufferList, BufferedBody, ReadableBody},
 };
 use base_http_protocol::{HttpProtocols, NegotiationError};
 use base_http_server::{Error, Handler, Options, ServerContext};
@@ -673,7 +673,7 @@ impl ReadableBody for ThenStall {
     fn close(&mut self, _: Option<io::Error>) {}
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<body::Read, io::Error> {

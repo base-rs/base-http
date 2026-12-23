@@ -12,7 +12,7 @@ use crate::{
 use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
     InterimHandler, InterimResponses, Method, Path, RequestMetadata, Response, ResponseMetadata,
-    body::{BodyBuffer, DynReadableBody, End, Read, ReadableBody, WritableBody},
+    body::{BufferList, DynReadableBody, End, Read, ReadableBody, WritableBody},
 };
 use base_http1::{DetachedBody, RequestWriter, ResponseReader};
 use base_scheduler::Cancellation;
@@ -39,7 +39,7 @@ impl<T: Sink<Cancellation, Error = Error> + IdleOwner + Recycle> Push for T {}
 /// caller's buffer, through [`Owner::write_from`].
 struct Writer<'scope, W> {
     output: Return<'scope, RequestWriter<W>>,
-    buffer: BodyBuffer,
+    buffer: BufferList,
     end: Option<End>,
     /// The client's lifetime, checked around each write.
     lifetime: Cancellation,
@@ -49,7 +49,7 @@ impl<W: WritableStream> Writer<'_, W> {
     // Write the caller's `buffer`, then `end`.
     async fn write(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
@@ -63,7 +63,7 @@ impl<W: WritableStream> Writer<'_, W> {
 async fn send<W: WritableStream>(
     output: &mut Return<'_, RequestWriter<W>>,
     lifetime: &Cancellation,
-    buffer: &mut BodyBuffer,
+    buffer: &mut BufferList,
     end: Option<End>,
     cancellation: &Cancellation,
 ) -> Result<(), Error> {
@@ -93,12 +93,12 @@ async fn send<W: WritableStream>(
 }
 
 impl<W: WritableStream> Owner for Writer<'_, W> {
-    fn upload(&mut self) -> (&mut BodyBuffer, &mut Option<End>) {
+    fn upload(&mut self) -> (&mut BufferList, &mut Option<End>) {
         (&mut self.buffer, &mut self.end)
     }
     fn write_from<'a>(
         &'a mut self,
-        buffer: &'a mut BodyBuffer,
+        buffer: &'a mut BufferList,
         end: Option<End>,
         cancellation: &'a Cancellation,
     ) -> BoxedWrite<'a> {
@@ -176,7 +176,7 @@ impl<R: ReadableStream + Send> ReadableBody for ResponseInput<'_, R> {
     /// client's are checked around them.
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, Error> {
@@ -208,7 +208,7 @@ impl<R: ReadableStream + Send> ReadableBody for ResponseInput<'_, R> {
         self.settle(result, Read::is_end)
     }
 
-    fn try_read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, Error> {
+    fn try_read(&mut self, buffer: &mut BufferList, limit: usize) -> Result<Option<Read>, Error> {
         let reader = self
             .input
             .value
@@ -423,7 +423,7 @@ impl<'scope> WritableRequest<'scope> {
     /// [`RequestBodyWriter::write`] does.
     pub async fn write(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
@@ -486,7 +486,7 @@ impl RequestBodyWriter<'_> {
     /// exchange.
     pub async fn write(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
@@ -531,7 +531,7 @@ impl RequestBodyWriter<'_> {
         bytes: &[u8],
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         buffer.extend(bytes);
         self.write(&mut buffer, None, cancellation).await
     }
@@ -569,7 +569,7 @@ impl RequestBodyWriter<'_> {
     }
     pub async fn finish(mut self, cancellation: &Cancellation) -> Result<(), Error> {
         if !self.ended {
-            self.write(&mut BodyBuffer::new(), Some(End::default()), cancellation)
+            self.write(&mut BufferList::new(), Some(End::default()), cancellation)
                 .await?;
         }
         self.wait_finished(cancellation).await
@@ -630,7 +630,7 @@ impl RequestBodyWriter<'_> {
     }
     /// The buffer the next write sends, and what follows its data, to fill
     /// once [`poll_writable`](Self::poll_writable) is ready.
-    pub(crate) fn upload(&mut self) -> (&mut BodyBuffer, &mut Option<End>) {
+    pub(crate) fn upload(&mut self) -> (&mut BufferList, &mut Option<End>) {
         self.sink
             .as_mut()
             .expect("output retains its sink until its end is written")
@@ -653,7 +653,7 @@ impl WritableBody for RequestBodyWriter<'_> {
     type Error = Error;
     async fn write(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
@@ -766,7 +766,7 @@ impl ReadableBody for StreamingResponseBody<'_> {
     }
     /// Input the connection has already buffered, or the end of a body read
     /// to its end.
-    fn try_read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, Error> {
+    fn try_read(&mut self, buffer: &mut BufferList, limit: usize) -> Result<Option<Read>, Error> {
         if let Some(failure) = &self.failure {
             return Err(failure.clone());
         }
@@ -781,7 +781,7 @@ impl ReadableBody for StreamingResponseBody<'_> {
     }
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, Error> {
@@ -1019,7 +1019,7 @@ where
             owned_sink(
                 Writer {
                     output,
-                    buffer: BodyBuffer::new(),
+                    buffer: BufferList::new(),
                     end: None,
                     lifetime: lifetime.clone(),
                 },

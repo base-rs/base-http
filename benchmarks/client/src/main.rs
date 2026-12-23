@@ -3,7 +3,7 @@
 
 use base_http::{
     Method, Request, RequestMetadata,
-    body::{BodyBuffer, BufferedBody, EmptyBody, End, ReadableBody, StreamBuffer},
+    body::{BufferList, BufferedBody, EmptyBody, End, ReadableBody, StreamBuffer},
 };
 use base_http_client::{Client as BaseClient, Endpoint, Options};
 use base_scheduler::{Cancellation, Clock, Parent, Spawn, SpawnScoped};
@@ -243,7 +243,7 @@ impl BenchClient for Base<'_> {
         if self.direct {
             let mut request = self.client.open_request(metadata, &cancel).await?;
             // A producer's buffer, filled from its own storage for each write.
-            let mut buffer = BodyBuffer::new();
+            let mut buffer = BufferList::new();
             for piece in upload.chunks(UPLOAD_PIECE) {
                 buffer.extend(piece);
                 request.write(&mut buffer, None, &cancel).await?;
@@ -278,7 +278,7 @@ impl BenchClient for Base<'_> {
 }
 async fn consume_base(mut body: impl ReadableBody) -> Result<()> {
     let mut offset = 0;
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     loop {
         let next = match body.try_read(&mut buffer, usize::MAX)? {
             Some(next) => next,

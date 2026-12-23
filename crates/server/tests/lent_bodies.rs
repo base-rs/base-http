@@ -8,7 +8,7 @@
 mod support;
 use base_http::{
     Request, Response, Status,
-    body::{BodyBuffer, BufferedBody, ReadableBody},
+    body::{BufferList, BufferedBody, ReadableBody},
 };
 use base_http_server::{Error, Handler, HandlerContext, ServerContext};
 use base_scheduler::{Cancellation, Clock, SocketAccept, SocketClose};
@@ -117,7 +117,7 @@ enum Outcome {
 
 async fn read_all<B: ReadableBody>(body: &mut B, received: &AtomicUsize) -> Outcome {
     let mut data = Vec::new();
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     loop {
         match body
             .read(&mut buffer, usize::MAX, &Cancellation::never())

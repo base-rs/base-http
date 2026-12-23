@@ -754,7 +754,7 @@ impl Decoder {
     // is shared where it lies; a message not fenced is copied when kept.
     #[inline(never)]
     fn fence_frame(&mut self, start: usize, length: usize) {
-        self.input.fence(start..start + length, &[]);
+        self.input.fence(start..start + length);
     }
 
     // Decode the common case without the general path's bookkeeping: with

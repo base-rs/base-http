@@ -2,7 +2,7 @@
 // Copyright, 2020-2026, by Samuel Williams.
 // Copyright, 2025, by William T. Nelson.
 
-use super::{BodyBuffer, Read, ReadableBody};
+use super::{BufferList, Read, ReadableBody};
 use base_scheduler::{Cancellation, Cancelled};
 
 /// An empty body retaining the representation length for a HEAD response.
@@ -43,7 +43,7 @@ impl ReadableBody for HeadBody {
 
     async fn read(
         &mut self,
-        _buffer: &mut BodyBuffer,
+        _buffer: &mut BufferList,
         _limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, Self::Error> {
@@ -53,7 +53,7 @@ impl ReadableBody for HeadBody {
 
     fn try_read(
         &mut self,
-        _buffer: &mut BodyBuffer,
+        _buffer: &mut BufferList,
         _limit: usize,
     ) -> Result<Option<Read>, Self::Error> {
         Ok(Some(Read::ended()))

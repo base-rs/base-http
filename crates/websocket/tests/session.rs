@@ -6,7 +6,7 @@
 //! wait, and reads that do not wait.
 use std::{future::Future, io, pin::pin, task::Poll};
 
-use base_http::body::{BodyBuffer, BufferedBody, End, Read, ReadableBody, SharedBytes};
+use base_http::body::{BufferList, BufferedBody, End, Read, ReadableBody, SharedBuffer};
 use base_http_websocket::{
     session,
     wire::{Decoder, Message, Role},
@@ -56,7 +56,7 @@ impl Stream {
         }
     }
 
-    fn fill(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Read {
+    fn fill(&mut self, buffer: &mut BufferList, limit: usize) -> Read {
         let rest = &self.bytes[self.at..];
         let spare = buffer.spare_up_to(limit.min(self.step).min(rest.len()));
         let n = spare.len();
@@ -77,7 +77,7 @@ impl ReadableBody for Stream {
 
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         _: &Cancellation,
     ) -> Result<Read, io::Error> {
@@ -99,7 +99,7 @@ impl ReadableBody for Stream {
 
     fn try_read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
     ) -> Result<Option<Read>, io::Error> {
         Ok((!self.waits).then(|| self.fill(buffer, limit)))
@@ -172,9 +172,9 @@ fn given_data_follows_the_input_in_order() {
     let mut decoder = Decoder::new(Role::Client);
     decoder.input().extend(&wire[..100]);
     assert_eq!(decoder.next_message().unwrap(), None);
-    let pieces: Vec<SharedBytes> = wire[100..]
+    let pieces: Vec<SharedBuffer> = wire[100..]
         .chunks(2048)
-        .map(|piece| SharedBytes::from(piece.to_vec()))
+        .map(|piece| SharedBuffer::from(piece.to_vec()))
         .collect();
     let mut body = BufferedBody::new(pieces);
     let messages = drain(&mut decoder, &mut body);
@@ -246,7 +246,7 @@ impl ReadableBody for Hostile {
 
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         _: &Cancellation,
     ) -> Result<Read, io::Error> {
@@ -448,19 +448,19 @@ impl ReadableBody for Stalls {
 
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<Read, io::Error> {
         if self.gives {
-            buffer.give(SharedBytes::from(vec![0xff; 4096]));
+            buffer.give(SharedBuffer::from(vec![0xff; 4096]));
         } else {
             buffer.extend(&[0xff; 16]);
         }
         std::future::pending().await
     }
 
-    fn try_read(&mut self, _: &mut BodyBuffer, _: usize) -> Result<Option<Read>, io::Error> {
+    fn try_read(&mut self, _: &mut BufferList, _: usize) -> Result<Option<Read>, io::Error> {
         Ok(None)
     }
 }
@@ -493,9 +493,9 @@ fn a_giving_body_adds_only_what_each_read_gives() {
     let mut decoder = Decoder::new(Role::Client).with_read_size(64 * 1024);
     decoder.input().extend(&wire[..100]);
     assert_eq!(decoder.next_message().unwrap(), None);
-    let pieces: Vec<SharedBytes> = wire[100..]
+    let pieces: Vec<SharedBuffer> = wire[100..]
         .chunks(2048)
-        .map(|piece| SharedBytes::from(piece.to_vec()))
+        .map(|piece| SharedBuffer::from(piece.to_vec()))
         .collect();
     let mut body = BufferedBody::new(pieces);
     let never = Cancellation::never();

@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_http::body::{BodyBuffer, BufferedBody, EmptyBody, HeadBody, Read, ReadableBody};
+use base_http::body::{BufferList, BufferedBody, EmptyBody, HeadBody, Read, ReadableBody};
 use base_scheduler::{Cancellation, Cancelled};
 use futures_lite::future::block_on;
 
@@ -21,7 +21,7 @@ impl ReadableBody for Minimal {
 
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, Cancelled> {
@@ -40,7 +40,7 @@ fn provided_observations_are_conservative() {
     assert!(body.may_have_trailers());
     assert!(!body.is_rewindable());
     assert!(!body.rewind());
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
     assert!(buffer.is_empty() && next.is_end());
     assert_eq!(body.reads, 1);
@@ -51,9 +51,9 @@ async fn read_rewind_and_close<B: ReadableBody>(
     mut body: B,
     cancellation: &Cancellation,
     error: Option<B::Error>,
-) -> (bool, Result<Read, B::Error>, bool, BodyBuffer) {
+) -> (bool, Result<Read, B::Error>, bool, BufferList) {
     let rewindable = body.is_rewindable();
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let read = body.read(&mut buffer, usize::MAX, cancellation).await;
     let rewound = body.rewind();
     body.close(error);
@@ -94,18 +94,18 @@ fn borrowed_bodies_forward_reads_rewinding_and_closure() {
 fn static_bodies_reject_precancelled_reads() {
     let cancelled = Cancellation::new();
     cancelled.cancel();
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     assert!(matches!(
         block_on(EmptyBody.read(&mut buffer, usize::MAX, &cancelled)),
         Err(Cancelled)
     ));
     let mut head = HeadBody::new(Some(5));
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     assert!(matches!(
         block_on(head.read(&mut buffer, usize::MAX, &cancelled)),
         Err(Cancelled)
     ));
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let next = block_on(head.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
     assert!(buffer.is_empty() && next == Read::ended());
 }
@@ -116,7 +116,7 @@ fn closing_a_head_body_preserves_its_length_and_completion() {
     head.close(Some(Cancelled));
     assert_eq!(head.length(), Some(5));
     assert!(head.is_empty());
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let next = block_on(head.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
     assert!(buffer.is_empty() && next.is_end());
 }

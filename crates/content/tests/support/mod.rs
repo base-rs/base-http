@@ -7,7 +7,7 @@
 
 use base_http::{
     Fields, Method, Request,
-    body::{BodyBuffer, BodyError, Read, ReadableBody},
+    body::{BodyError, BufferList, Read, ReadableBody},
 };
 use base_http_content::UploadStore;
 use base_scheduler::Cancellation;
@@ -81,7 +81,7 @@ impl ReadableBody for TestBody {
 
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, BodyError> {
@@ -114,7 +114,7 @@ impl ReadableBody for TestBody {
         })
     }
 
-    fn try_read(&mut self, _: &mut BodyBuffer, _: usize) -> Result<Option<Read>, BodyError> {
+    fn try_read(&mut self, _: &mut BufferList, _: usize) -> Result<Option<Read>, BodyError> {
         if let Some(Step::FailTry) = self.steps.front() {
             self.steps.pop_front();
             self.reads += 1;

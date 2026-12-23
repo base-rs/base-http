@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use base_http::body::{
-    BodyBuffer, BoxedBody, BufferedBody, DynReadableBody, End, Read, ReadableBody,
+    BoxedBody, BufferList, BufferedBody, DynReadableBody, End, Read, ReadableBody,
 };
 use base_scheduler::{Cancellation, Cancelled};
 use futures_lite::future::block_on;
@@ -15,7 +15,7 @@ fn exercise<B: ReadableBody<Error = Cancelled> + ?Sized>(body: &mut B) {
     assert!(!body.may_have_trailers());
     assert!(body.is_rewindable());
 
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     assert_eq!(
         body.try_read(&mut buffer, usize::MAX).unwrap(),
         Some(Read::more(5))
@@ -32,7 +32,7 @@ fn exercise<B: ReadableBody<Error = Cancelled> + ?Sized>(body: &mut B) {
     assert!(body.rewind());
     let cancelled = Cancellation::never().child();
     cancelled.cancel();
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     assert!(block_on(body.read(&mut buffer, usize::MAX, &cancelled)).is_err());
     assert!(buffer.is_empty());
 
@@ -69,7 +69,7 @@ fn an_erased_read_is_boxed_and_sendable() {
     }
     let mut body = hello();
     let body: &mut dyn DynReadableBody<Error = Cancelled> = &mut body;
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let never = Cancellation::never();
     let read = require_send(body.dyn_read(&mut buffer, usize::MAX, &never));
     block_on(read).unwrap();
@@ -83,13 +83,13 @@ impl ReadableBody for Invalid {
     fn close(&mut self, _: Option<Cancelled>) {}
     async fn read(
         &mut self,
-        _: &mut BodyBuffer,
+        _: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<Read, Cancelled> {
         unreachable!("the buffered input fails first")
     }
-    fn try_read(&mut self, _: &mut BodyBuffer, _: usize) -> Result<Option<Read>, Cancelled> {
+    fn try_read(&mut self, _: &mut BufferList, _: usize) -> Result<Option<Read>, Cancelled> {
         Err(Cancelled)
     }
 }
@@ -97,7 +97,7 @@ impl ReadableBody for Invalid {
 #[test]
 fn an_erased_read_reports_what_its_buffered_input_fails_with() {
     let mut body = BoxedBody::new(Invalid);
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     assert!(block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).is_err());
 }
 
@@ -112,7 +112,7 @@ impl ReadableBody for Ended {
 
     async fn read(
         &mut self,
-        _: &mut BodyBuffer,
+        _: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<Read, Cancelled> {
@@ -124,7 +124,7 @@ impl ReadableBody for Ended {
 // `try_read` finds nothing is read, boxed, and reports its end.
 #[test]
 fn an_erased_read_at_a_limit_of_0_keeps_the_body_s_answer() {
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let mut body = BoxedBody::new(Ended);
     assert_eq!(body.try_read(&mut buffer, 0).unwrap(), None);
     let read = block_on(body.read(&mut buffer, 0, &Cancellation::never())).unwrap();

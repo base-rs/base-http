@@ -22,23 +22,23 @@
 //! assert_eq!(head.length(), Some(5));
 //! ```
 //!
-//! A body is read into a [`BodyBuffer`] its caller owns and lends to each read, with a limit, as Ruby's `IO#read(length, buffer)` takes a length and a buffer, and written from one. A body reading a transport reads straight into the buffer's own storage, a base-buffer [`StreamBuffer`]; a body holding its data gives it to the buffer without a copy, as [`SharedBytes`]. Each read returns a [`Read`]: the bytes it added and, with the last data when the body knows it, the body's [`End`] with any trailers. The caller takes the data from the buffer, a segment at a time, then advances past it, or keeps it beyond the buffer without a copy with [`BodyBuffer::take_front`], and keeps the buffer for the next read and, once [cleared](BodyBuffer::clear), the next body. Initial fields stay in the message metadata; trailers travel in [`End`], so a wrapper that passes a read's result on forwards them.
+//! A body is read into a [`BufferList`] its caller owns and lends to each read, with a limit, as Ruby's `IO#read(length, buffer)` takes a length and a buffer, and written from one. A body reading a transport reads straight into the buffer's own storage, a base-buffer [`StreamBuffer`]; a body holding its data gives it to the buffer without a copy, as [`SharedBuffer`]. Each read returns a [`Read`]: the bytes it added and, with the last data when the body knows it, the body's [`End`] with any trailers. The caller takes the data from the buffer, a segment at a time, then advances past it, or keeps it beyond the buffer without a copy with [`BufferList::take_front`], and keeps the buffer for the next read and, once [cleared](BufferList::clear), the next body. Initial fields stay in the message metadata; trailers travel in [`End`], so a wrapper that passes a read's result on forwards them.
 //!
 //! [`BodyReader`] and [`BodyWriter`] are bounded consumer/producer halves implementing [`ReadableBody`] and [`WritableBody`]. [`BodyReader::bounded`] applies backpressure under both a size limit, which counts the bytes of the data and trailers queued, and a chunk count limit. The writer queues its buffer's data without copying given segments, and takes the buffer's own data as [`StreamBuffer::take_front`] does, sharing it or copying a small piece. Normal write closure drains accepted data and marks the last of it as final; failure discards queued data and preserves the cause.
 //!
 //! ```rust
-//! use base_http::body::{BodyBuffer, BodyError, BodyReader, End, ReadableBody, WritableBody};
+//! use base_http::body::{BufferList, BodyError, BodyReader, End, ReadableBody, WritableBody};
 //! use base_scheduler::Cancellation;
 //! use futures_lite::future::{block_on, zip};
 //!
 //! let (mut reader, mut writer) = BodyReader::bounded(1024, 16);
 //! let producer = async {
-//!     let mut buffer = BodyBuffer::from(b"hello".to_vec());
+//!     let mut buffer = BufferList::from(b"hello".to_vec());
 //!     writer.write(&mut buffer, Some(End::default()), &Cancellation::never()).await?;
 //!     Ok::<_, BodyError>(())
 //! };
 //! let consumer = async {
-//!     let mut buffer = BodyBuffer::new();
+//!     let mut buffer = BufferList::new();
 //!     let mut bytes = Vec::new();
 //!     loop {
 //!         let read = reader.read(&mut buffer, usize::MAX, &Cancellation::never()).await?;
@@ -69,7 +69,7 @@
 //! The read future is not `Unpin`, and macros such as `futures_util::select!` require every arm to be `FusedFuture + Unpin`. Pin each read with [`std::pin::pin!`] and fuse it with `FutureExt::fuse`, and do the same for other futures which are not already fused, such as a channel's `recv()`; no custom wrapper type or allocation is needed. Combinators such as `futures_lite::future::or`, whose futures produce one output type, need neither. When the other source only needs to stop reading, a [`Cancellation`] passed to `read` is simpler still.
 //!
 //! ```rust
-//! use base_http::body::{BodyBuffer, BodyError, BodyReader, Read, ReadableBody, WritableBody};
+//! use base_http::body::{BufferList, BodyError, BodyReader, Read, ReadableBody, WritableBody};
 //! use base_scheduler::Cancellation;
 //! use futures_lite::future::block_on;
 //! use futures_util::{FutureExt, StreamExt, select_biased};
@@ -88,7 +88,7 @@
 //! let (mut body, mut writer) = BodyReader::bounded(1024, 16);
 //! let (sender, mut commands) = futures_channel::mpsc::unbounded();
 //! let never = Cancellation::never();
-//! let mut buffer = BodyBuffer::new();
+//! let mut buffer = BufferList::new();
 //! block_on(async {
 //!     writer.write_all(b"event", &never).await?;
 //!     let mut received = Vec::new();
@@ -134,7 +134,6 @@ use base_scheduler::Cancellation;
 use std::future::Future;
 
 mod boxed;
-mod buffer;
 mod buffered;
 mod empty;
 mod error;
@@ -142,9 +141,8 @@ mod head;
 mod read;
 mod writable;
 
-pub use base_buffer::{SharedBytes, SharedBytesList, StreamBuffer};
+pub use base_buffer::{BufferList, BufferListIter, SharedBuffer, StreamBuffer};
 pub use boxed::{BoxedBody, BoxedRead, DynReadableBody};
-pub use buffer::BodyBuffer;
 pub use buffered::BufferedBody;
 pub use empty::EmptyBody;
 pub use error::BodyError;
@@ -228,7 +226,7 @@ pub trait ReadableBody: Send {
     /// and never consumes, changes or clears what it holds.
     fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> impl Future<Output = Result<Read, Self::Error>> + Send;
@@ -251,7 +249,7 @@ pub trait ReadableBody: Send {
     /// knows its end only there still reports it.
     fn try_read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
     ) -> Result<Option<Read>, Self::Error> {
         let _ = (buffer, limit);
@@ -282,7 +280,7 @@ impl<R: ReadableBody + ?Sized> ReadableBody for &mut R {
     }
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, Self::Error> {
@@ -290,7 +288,7 @@ impl<R: ReadableBody + ?Sized> ReadableBody for &mut R {
     }
     fn try_read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
     ) -> Result<Option<Read>, Self::Error> {
         (**self).try_read(buffer, limit)
@@ -308,7 +306,7 @@ pub trait WritableBody: Send {
     /// trailers in the same call; later writes fail. A forwarding loop passes
     /// on what each read returned, so the last data and the end travel in one
     /// write. A body that queues data takes it from the buffer with
-    /// [`BodyBuffer::take_front`]. A cancelled or dropped write leaves what it
+    /// [`BufferList::take_front`]. A cancelled or dropped write leaves what it
     /// had not accepted in the buffer, and does not finish the body, whose end
     /// the caller writes again. `end` is taken by value, so its trailers are
     /// dropped with a write that does not finish: a caller that may retry
@@ -317,7 +315,7 @@ pub trait WritableBody: Send {
     /// transport has released its buffers.
     fn write(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         end: Option<End>,
         cancellation: &Cancellation,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
@@ -330,7 +328,7 @@ pub trait WritableBody: Send {
         cancellation: &Cancellation,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async move {
-            let mut buffer = BodyBuffer::new();
+            let mut buffer = BufferList::new();
             buffer.extend(bytes);
             self.write(&mut buffer, None, cancellation).await
         }
@@ -348,7 +346,7 @@ impl<W: WritableBody + ?Sized> WritableBody for &mut W {
     type Error = W::Error;
     async fn write(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), Self::Error> {

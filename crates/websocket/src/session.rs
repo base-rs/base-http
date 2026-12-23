@@ -8,7 +8,7 @@
 //! upgraded HTTP/1 connection's. [`read`] and [`try_read`] read once from the
 //! body into the decoder's input. A body that reads from a source, as a
 //! connection's does, reads straight into the input, without a copy of their
-//! own: the input's spare room is lent to the [`BodyBuffer`] the body reads
+//! own: the input's spare room is lent to the [`BufferList`] the body reads
 //! into for that read, and what was read there is added to the input in
 //! place when it ends, however it ends. Data a body
 //! gives rather than reads, as a [`BufferedBody`](base_http::body::BufferedBody)
@@ -27,7 +27,7 @@
 //! The decoder keeps the body buffer for its reads, so that a read builds no
 //! buffer: each points it at a new loan of the input's room, and takes the
 //! loan back in place when it ends.
-use base_http::body::{BodyBuffer, Read, ReadableBody};
+use base_http::body::{BufferList, Read, ReadableBody};
 use base_scheduler::Cancellation;
 
 use crate::wire::{
@@ -88,31 +88,29 @@ pub fn try_read<B: ReadableBody>(
 /// payload. An owned message's payload of more than 1 KiB, kept with
 /// [`Message::into_owned`] or made with [`OwnedMessage::binary`] or
 /// [`OwnedMessage::text`], is given without a copy, as base-buffer's
-/// `SharedBytes`, after its header, which is written into the buffer's own
-/// storage and stays in front of the payload, so that one message sent to
-/// many connections costs each a count and, into a buffer holding nothing
-/// given, no allocation, and a body writer sends header and payload
-/// together, in one vectored write. Written after a payload already given,
-/// the own data between them moves into the buffer's given list, as
-/// [`BodyBuffer::give`] says.
-/// Anything else is copied after the header, as [`BodyBuffer::give`] copies
+/// `SharedBuffer`, after its header, which is written into the list's own
+/// storage and stays where it is, before the payload, so that one message
+/// sent to many connections costs each a count and no allocation, however
+/// many messages the list already holds, and a body writer sends header and
+/// payload together, in one vectored write.
+/// Anything else is copied after the header, as [`BufferList::give`] copies
 /// a small piece, costing what encoding the header and copying the payload
 /// does. A client masks the payload with `mask`, a new key for each frame,
 /// which copies it; a server gives `None`.
 ///
 /// ```rust
-/// use base_http::body::BodyBuffer;
+/// use base_http::body::BufferList;
 /// use base_http_websocket::{
 ///     session,
 ///     wire::{Encoder, Message, Role},
 /// };
 ///
-/// let mut buffer = BodyBuffer::new();
+/// let mut buffer = BufferList::new();
 /// let message = Message::Binary((&[7; 3]).into());
 /// session::write_message(&mut Encoder::new(Role::Server), &message, None, &mut buffer);
 /// assert_eq!(buffer.data(), [0x82, 3, 7, 7, 7]);
 /// // Kept, it is sent as it was.
-/// let mut kept = BodyBuffer::new();
+/// let mut kept = BufferList::new();
 /// let owned = message.into_owned();
 /// session::write_message(&mut Encoder::new(Role::Server), &owned, None, &mut kept);
 /// assert_eq!(kept.data(), buffer.data());
@@ -126,7 +124,7 @@ pub fn write_message(
     encoder: &mut Encoder,
     message: &impl Sendable,
     mask: Option<[u8; 4]>,
-    buffer: &mut BodyBuffer,
+    buffer: &mut BufferList,
 ) {
     let Some((kind, payload)) = message.data(Token(())) else {
         return write_control(encoder, message.message(Token(())), mask, buffer);
@@ -144,7 +142,7 @@ pub fn write_message(
 
 // Copy `payload` after what `buffer` holds, masked with `mask` when given.
 #[inline]
-fn copy(payload: &[u8], mask: Option<[u8; 4]>, buffer: &mut BodyBuffer) {
+fn copy(payload: &[u8], mask: Option<[u8; 4]>, buffer: &mut BufferList) {
     match mask {
         None => buffer.extend(payload),
         Some(key) => {
@@ -160,7 +158,7 @@ fn copy(payload: &[u8], mask: Option<[u8; 4]>, buffer: &mut BodyBuffer) {
 // front of it as its own data, so that none of it is copied for each
 // connection, nor anything allocated.
 #[inline]
-fn give(header: &FrameHeader, owned: &OwnedMessage, buffer: &mut BodyBuffer) {
+fn give(header: &FrameHeader, owned: &OwnedMessage, buffer: &mut BufferList) {
     buffer.extend(header.as_ref());
     buffer.give(owned.shared().clone());
 }
@@ -170,7 +168,7 @@ fn write_control(
     encoder: &mut Encoder,
     message: Message<'_>,
     mask: Option<[u8; 4]>,
-    buffer: &mut BodyBuffer,
+    buffer: &mut BufferList,
 ) {
     let header = encoder.message(&message, mask);
     buffer.extend(header.as_ref());
@@ -186,7 +184,7 @@ fn write_control(
 }
 
 // Payloads of at most this many bytes are copied after the header rather
-// than given, as `BodyBuffer::give` copies them.
+// than given, as `BufferList::give` copies them.
 pub(crate) const GIVEN_COPIED: usize = 1024;
 
 // The session's state between reads, which the decoder keeps for it: the
@@ -195,14 +193,14 @@ pub(crate) const GIVEN_COPIED: usize = 1024;
 // goes into the buffer's own storage, copying only what it adds. Between
 // reads the buffer is empty, unless a read was leaked.
 pub(crate) struct Reads {
-    buffer: BodyBuffer,
+    buffer: BufferList,
     gives: bool,
 }
 
 impl Reads {
     pub(crate) const fn new() -> Self {
         Self {
-            buffer: BodyBuffer::new(),
+            buffer: BufferList::new(),
             gives: false,
         }
     }
@@ -242,7 +240,7 @@ impl<'a> Lent<'a> {
     }
 
     #[inline]
-    fn buffer(&mut self) -> &mut BodyBuffer {
+    fn buffer(&mut self) -> &mut BufferList {
         &mut self.decoder.reads.buffer
     }
 }
