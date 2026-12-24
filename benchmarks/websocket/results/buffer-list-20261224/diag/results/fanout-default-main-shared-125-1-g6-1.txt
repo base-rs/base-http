@@ -1,0 +1,7 @@
+# started on Thu Dec 24 15:08:59 2026
+
+2035771740,,cycles,505891248,100.00,,
+6423097336,,instructions,505891248,100.00,,
+16523010,,cycle_activity.stalls_total,505891248,100.00,,
+1543764,,resource_stalls.any,505891248,100.00,,
+1555405,,int_misc.recovery_cycles,505891248,100.00,,

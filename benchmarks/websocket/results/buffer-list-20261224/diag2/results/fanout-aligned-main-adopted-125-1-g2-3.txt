@@ -1,0 +1,7 @@
+# started on Thu Dec 24 15:30:15 2026
+
+2068161204,,cycles,510511332,100.00,,
+7440462123,,instructions,510511332,100.00,,
+7199259,,cycle_activity.stalls_mem_any,510511332,100.00,,
+992033,,cycle_activity.stalls_l1d_miss,510511332,100.00,,
+23256,,l1d_pend_miss.fb_full,510511332,100.00,,

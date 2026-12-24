@@ -1,0 +1,7 @@
+# started on Thu Dec 24 15:29:31 2026
+
+2066037713,,cycles,509827358,100.00,,
+6720487815,,instructions,509827358,100.00,,
+108671891,,resource_stalls.any,509827358,100.00,,
+97644816,,resource_stalls.sb,509827358,100.00,,
+63957,,exe_activity.bound_on_stores,509827358,100.00,,

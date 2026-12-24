@@ -57,6 +57,15 @@ FANOUT_CASE=shared/65536/256 taskset -c 3 target/release/fanout 1
 FANOUT_VIA=http1 taskset -c 3 target/release/fanout 1
 ```
 
+## Results: `BufferList`, own data anywhere, hana, 2026-12-24
+
+The buffer model's step 1 against `main` 0.5, `main` with only the held branch's WebSocket crate (`mainws`) and the held branch, in [`results/buffer-list-20261224`](results/buffer-list-20261224/readme.md), with three diagnostic runs of the gathered 125-byte cases and the default build's session misses.
+
+- **Fan-out over 2 KiB**, every mode, to 1, 16 and 256 connections: no allocation a send; gathered 22–34% less than `main`'s one-piece shared path, through base-http1's writer 10–16% less, chunked 7–16%.
+- **Fan-out of 1 KiB or less, gathered**: with the storage at eight places, every case overlapping `main` but one, 5.1% more; at the harness's own placement, 125 bytes 5–25% more, a page-split store in the payload copy, which the harness's allocations put at page offset 0xff0.
+- **Session**: aligned, one case 1.3% more than `main`, the rest overlapping or less; default, six cases of 16 and 125 bytes 3.5–11.3% more, as much in `mainws`, with legacy-decoder uop delivery from the JCC erratum.
+- **Bodies**: 120 cases, all overlapping but five, 1.4–6.4% more.
+
 ## Results: keeping after decode_message, profiled, hana, 2026-12-21
 
 The final build of the round below (`r15`, and `r15b` inside `decode_messages`), in [`results/keep-profile-20261221/r15`](results/keep-profile-20261221/r15), and two builds not taken beside it in [`r16`](results/keep-profile-20261221/r16): small payloads held in the owned message (`r16`, `r16b`) and a fenced token (`tok`).

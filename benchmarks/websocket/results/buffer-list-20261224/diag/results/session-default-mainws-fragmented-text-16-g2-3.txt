@@ -1,0 +1,7 @@
+# started on Thu Dec 24 15:22:00 2026
+
+4099109165,,cycles,1014543279,100.00,,
+13022985638,,instructions,1014543279,100.00,,
+42850616,,ld_blocks_partial.address_alias,1014543279,100.00,,
+59692,,ld_blocks.no_sr,1014543279,100.00,,
+72841,,machine_clears.count,1014543279,100.00,,

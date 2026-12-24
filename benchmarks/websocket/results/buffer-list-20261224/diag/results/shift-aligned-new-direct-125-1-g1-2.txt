@@ -1,0 +1,7 @@
+# started on Thu Dec 24 15:15:24 2026
+
+2021818075,,cycles,501403724,100.00,,
+6857428147,,instructions,501403724,100.00,,
+21475230,,mem_inst_retired.split_loads,501403724,100.00,,
+42950007,,mem_inst_retired.split_stores,501403724,100.00,,
+42505901,,ld_blocks.store_forward,501403724,100.00,,

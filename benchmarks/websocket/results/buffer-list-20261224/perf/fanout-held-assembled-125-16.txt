@@ -1,0 +1,7 @@
+# started on Thu Dec 24 14:55:43 2026
+
+1012.88,msec,task-clock,1012882661,100.00,,
+4093168360,,cycles,1012882661,100.00,,
+11521770803,,instructions,1012882661,100.00,,
+85954547,,ld_blocks.store_forward,1012882661,100.00,,
+353021192,,ld_blocks_partial.address_alias,1012882661,100.00,,
