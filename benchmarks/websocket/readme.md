@@ -59,10 +59,10 @@ FANOUT_VIA=http1 taskset -c 3 target/release/fanout 1
 
 ## Results: `BufferList`, own data anywhere, hana, 2026-12-24
 
-The buffer model's step 1 against `main` 0.5, `main` with only the held branch's WebSocket crate (`mainws`) and the held branch, in [`results/buffer-list-20261224`](results/buffer-list-20261224/readme.md), with three diagnostic runs of the gathered 125-byte cases and the default build's session misses.
+The buffer model's step 1 against `main` 0.5, `main` with only the held branch's WebSocket crate (`mainws`) and the held branch, in [`results/buffer-list-20261224`](results/buffer-list-20261224/readme.md), with four diagnostic runs: of the gathered 125-byte cases, built 16 bytes and the session's misses.
 
 - **Fan-out over 2 KiB**, shared, built, adopted and assembled, to 1, 16 and 256 connections: no allocation a send; gathered 22–34% less than `main`'s one-piece shared path, through base-http1's writer 10–16% less, chunked 7–16%. `direct`, copying for each connection, 0.4–2.1% more than `main`'s in three cases.
-- **Fan-out of 1 KiB or less, gathered**: with the storage at eight places, within 6% of `main`, slower and apart at 43 of 144 placement cases; at the harness's own placement, shared, adopted and direct of 125 bytes 5–25% more, where precise samples locate the cost on the payload copy's first store, crossing a 4 KiB page at the place the harness's allocations put it.
+- **Fan-out of 1 KiB or less, gathered**: with the storage at eight places, in the aligned build, at most 6% slower than `main`, slower and apart at 43 of 144 placement cases, built 16 bytes slower at every place and 5.5–8.1% faster in the default build; at the harness's own placement, shared, adopted and direct of 125 bytes 5–25% more, where precise samples locate the cost on the payload copy's first store, crossing a 4 KiB page at the place the harness's allocations put it.
 - **Session**: aligned, one case 1.3% more than `main`, and eight more of 0.4–2.5% in the last three runs; default, six cases of 16 and 125 bytes 3.5–11.3% more, with `mainws` over `main` in each, and four by `decode_messages` 1.5–4.3% more, two of them over `mainwsb` too; counted, consistent with code placement under the JCC erratum's microcode.
 - **Bodies**: 120 cases, five 1.4–6.4% more, apart, and one 1.0% less.
 
