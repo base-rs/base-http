@@ -1,0 +1,8 @@
+    41.61%  fanout                [.] <fanout::fanout_via::Connections>::send
+    32.18%  fanout                [.] <base_http_websocket::wire::encoder::Encoder>::data
+    13.55%  fanout                [.] <base_buffer::stream_buffer::StreamBuffer>::clear
+     1.61%  libc.so.6             [.] 0x00000000001763c6
+     1.59%  libc.so.6             [.] 0x000000000017638b
+     1.58%  libc.so.6             [.] 0x00000000001763f0
+     1.57%  fanout                [.] <base_http_websocket::wire::encoder::FrameHeader as core::convert::AsRef<[u8]>>::as_ref
+     1.54%  libc.so.6             [.] 0x00000000001763b3

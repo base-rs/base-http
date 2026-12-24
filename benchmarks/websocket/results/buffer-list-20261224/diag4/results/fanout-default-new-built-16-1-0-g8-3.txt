@@ -1,0 +1,7 @@
+# started on Thu Dec 24 22:04:49 2026
+
+2262187249,,cycles,560750415,100.00,,
+7405954392,,instructions,560750415,100.00,,
+1688031959,,mem_inst_retired.all_loads,560750415,100.00,,
+7046509233,,uops_issued.any,560750415,100.00,,
+9931639,,rs_events.empty_cycles,560750415,100.00,,

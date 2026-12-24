@@ -1,0 +1,7 @@
+# started on Thu Dec 24 22:00:37 2026
+
+2643203001,,cycles,658420892,100.00,,
+7340469508,,instructions,658420892,100.00,,
+1574704,,resource_stalls.sb,658420892,100.00,,
+118133670,,cycle_activity.stalls_mem_any,658420892,100.00,,
+1498539544,,mem_inst_retired.all_stores,658420892,100.00,,
