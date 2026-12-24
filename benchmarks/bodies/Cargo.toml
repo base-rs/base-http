@@ -18,7 +18,3 @@ libc = "0.2"
 
 [profile.release]
 debug = 1
-
-# Until base-buffer is released with BufferList: the local branch.
-[patch.crates-io]
-base-buffer = { path = "../../../base-buffer-step1" }

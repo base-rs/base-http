@@ -36,7 +36,3 @@ tracing-subscriber = { version = "=0.3.23", default-features = false, features =
 
 [profile.release]
 debug = 0
-
-# Until base-buffer is released with BufferList: the local branch.
-[patch.crates-io]
-base-buffer = { path = "../../../base-buffer-step1" }
