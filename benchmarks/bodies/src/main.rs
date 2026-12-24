@@ -462,7 +462,7 @@ pub fn kept_buffer(read_size: usize) -> BufferList {
     static POOLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let buffer = BufferList::with_read_size(read_size);
     match *POOLED.get_or_init(|| std::env::var_os("BODIES_POOL").is_some()) {
-        true => buffer.with_pool(HeapBufferPool::new(64, read_size).expect("a pool")),
+        true => buffer.with_provider(HeapBufferPool::new(64, read_size).expect("a pool")),
         false => buffer,
     }
 }

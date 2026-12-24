@@ -80,7 +80,7 @@ fn a_body_gives_its_shared_chunks_to_the_buffer_without_copying() {
 #[test]
 fn a_pooled_buffer_reads_into_the_pool() {
     let pool = base_scheduler::HeapBufferPool::new(2, 64).unwrap();
-    let mut buffer = BufferList::with_read_size(64).with_pool(pool);
+    let mut buffer = BufferList::with_read_size(64).with_provider(pool);
     buffer.extend(b"pooled");
     assert_eq!(buffer.data(), b"pooled");
 }
@@ -113,7 +113,7 @@ fn gathering_leaves_no_reservation_and_keeps_the_pool() {
     assert_eq!(buffer.spare_up_to(usize::MAX).len(), 1024);
     // A pooled buffer gathers into its pool's slot.
     let pool = base_scheduler::HeapBufferPool::new(1, 2048).unwrap();
-    let mut buffer = BufferList::with_read_size(2048).with_pool(pool.clone());
+    let mut buffer = BufferList::with_read_size(2048).with_provider(pool.clone());
     buffer.give(SharedBuffer::from_static(b"given"));
     buffer.extend(b" own");
     buffer.data_mut().make_ascii_uppercase();
