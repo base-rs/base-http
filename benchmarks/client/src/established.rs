@@ -110,7 +110,7 @@ impl<R: ReadableStream, W: WritableStream> ConnectionClient for BaseConnection<R
         metadata.content_length = Some(0);
         self.output.begin_request(&metadata, &cancel).await?;
         self.output
-            .write(&mut BodyBuffer::new(), Some(End::default()), &cancel)
+            .write(&mut BufferList::new(), Some(End::default()), &cancel)
             .await?;
         let mut interim =
             base_http::InterimResponses::new(|_: base_http::ResponseMetadata| async {

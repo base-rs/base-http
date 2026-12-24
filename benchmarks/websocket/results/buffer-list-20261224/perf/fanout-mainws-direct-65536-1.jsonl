@@ -1,0 +1,1 @@
+{"case":"direct","size":65536,"recipients":1,"write":false,"via":"gathered","sent":649216,"ns_per_send":1540.41,"gib_per_second":39.629,"allocations_per_send":2.0000,"slices_per_write":0.000,"most_slices":0,"spills_per_write":0.0000}

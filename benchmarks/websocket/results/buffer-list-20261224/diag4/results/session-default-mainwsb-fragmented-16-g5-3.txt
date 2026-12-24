@@ -1,0 +1,7 @@
+# started on Thu Dec 24 22:05:48 2026
+
+4111836930,,cycles,1020999799,100.00,,
+12473141714,,instructions,1020999799,100.00,,
+6935675,,baclears.any,1020999799,100.00,,
+262562687,,dsb2mite_switches.count,1020999799,100.00,,
+111238221,,dsb2mite_switches.penalty_cycles,1020999799,100.00,,

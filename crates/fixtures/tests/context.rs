@@ -4,7 +4,7 @@
 //! A server context serves, connects, bounds and tears down a test, and reports each way it can fail.
 use base_http::{
     Method, Status,
-    body::{BodyBuffer, EmptyBody, Read, ReadableBody},
+    body::{BufferList, EmptyBody, Read, ReadableBody},
 };
 use base_http_fixtures::{
     ClientFixture, Hello, Latch, RawServer, ServerFixture, TEARDOWN_TIMEOUT, TEST_TIMEOUT,
@@ -71,7 +71,7 @@ impl ReadableBody for Stalled {
     type Error = Infallible;
     async fn read(
         &mut self,
-        _: &mut BodyBuffer,
+        _: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<Read, Infallible> {

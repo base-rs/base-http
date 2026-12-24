@@ -13,7 +13,7 @@ mod options;
 
 use base_http::{
     Method, Request,
-    body::{self, BodyBuffer, EmptyBody, End, ReadableBody},
+    body::{self, BufferList, EmptyBody, End, ReadableBody},
 };
 use base_http_client::{Client, Endpoint, Options};
 use base_scheduler::{Cancellation, Clock};
@@ -104,7 +104,7 @@ impl ReadableBody for Borrowed<'_> {
     }
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<body::Read, Self::Error> {
@@ -226,7 +226,7 @@ fn response_finishes_before_upload_and_use_remains_charged() {
         );
         producer
             .write(
-                &mut BodyBuffer::from(b"late upload".to_vec()),
+                &mut BufferList::from(b"late upload".to_vec()),
                 None,
                 &Cancellation::never(),
             )
@@ -331,7 +331,7 @@ fn interim_responses_and_trailers_preserve_order() {
         );
         let mut headers = base_http::HttpHeaders::new(response.fields.clone());
         let mut bytes = Vec::new();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         loop {
             let next = response
                 .read(&mut buffer, usize::MAX, &Cancellation::never())
@@ -468,7 +468,7 @@ impl ReadableBody for Stalled {
     fn close(&mut self, _: Option<Self::Error>) {}
     async fn read(
         &mut self,
-        _: &mut BodyBuffer,
+        _: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<body::Read, Self::Error> {
@@ -559,7 +559,7 @@ fn upload_keeps_progressing_while_response_queue_is_full() {
         for _ in 0..SIZE / (16 * 1024) {
             producer
                 .write(
-                    &mut BodyBuffer::from(vec![b'u'; 16 * 1024]),
+                    &mut BufferList::from(vec![b'u'; 16 * 1024]),
                     None,
                     &Cancellation::never(),
                 )
@@ -585,7 +585,7 @@ impl ReadableBody for Tracked {
     }
     async fn read(
         &mut self,
-        _: &mut BodyBuffer,
+        _: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<body::Read, Self::Error> {

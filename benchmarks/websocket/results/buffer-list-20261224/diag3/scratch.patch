@@ -1,0 +1,21 @@
+--- a/src/buffer_list.rs
++++ b/src/buffer_list.rs
+@@ -62,6 +62,7 @@
+ /// data alone, of one shared segment, or of a header and a shared payload,
+ /// never touches the queue.
+ #[derive(Default)]
++#[repr(align(64))]
+ pub struct BufferList {
+     own: StreamBuffer,
+     // The first shared segment, `None` only when no shared data is held;
+--- a/src/block.rs
++++ b/src/block.rs
+@@ -57,7 +57,7 @@
+ // Eight bytes, after the bytes, so that a block of a common size, such as a
+ // copied kilobyte, stays within the allocator's size class for that size
+ // rather than the next, and the bytes keep the allocation's alignment.
+-#[repr(C, align(8))]
++#[repr(C, align(64))]
+ struct Header {
+     count: AtomicU32,
+     // The units before the header, so at most 32 GiB of bytes.

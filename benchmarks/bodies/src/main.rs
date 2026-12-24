@@ -43,7 +43,7 @@ mod reads;
 use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
     Response, Status,
-    body::{BodyBuffer, BodyReader, BufferedBody, End, ReadableBody, StreamBuffer},
+    body::{BodyReader, BufferList, BufferedBody, End, ReadableBody, StreamBuffer},
 };
 use base_http1::{LentInput, Options, RequestReader, ResponseWriter};
 use base_scheduler::{Cancellation, HeapBufferPool, OperationResult};
@@ -458,9 +458,9 @@ fn respond_with<B: ReadableBody>(case: &str, size: usize, budget: Duration, make
 // A buffer of `read_size` that the harness keeps, from a pool when
 // `BODIES_POOL` is set, which is read once, so that a buffer created for each
 // request costs what it would without the harness.
-pub fn kept_buffer(read_size: usize) -> BodyBuffer {
+pub fn kept_buffer(read_size: usize) -> BufferList {
     static POOLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let buffer = BodyBuffer::with_read_size(read_size);
+    let buffer = BufferList::with_read_size(read_size);
     match *POOLED.get_or_init(|| std::env::var_os("BODIES_POOL").is_some()) {
         true => buffer.with_pool(HeapBufferPool::new(64, read_size).expect("a pool")),
         false => buffer,

@@ -1,0 +1,6 @@
+# started on Thu Dec 24 16:19:33 2026
+
+2060054786,,cycles,511562359,100.00,,
+6964881653,,instructions,511562359,100.00,,
+135116369,,resource_stalls.any,511562359,100.00,,
+74652624,,cycle_activity.stalls_mem_any,511562359,100.00,,

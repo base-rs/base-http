@@ -4,7 +4,7 @@
 //! Trait forwarding, through the public interface.
 
 use base_http::body::{
-    BodyBuffer, BodyError, BodyReader, BufferedBody, End, Read, ReadableBody, WritableBody,
+    BodyError, BodyReader, BufferList, BufferedBody, End, Read, ReadableBody, WritableBody,
 };
 use base_scheduler::Cancellation;
 use futures_lite::future::block_on;
@@ -20,7 +20,7 @@ impl WritableBody for Recorder {
 
     async fn write(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _: Option<End>,
         _: &Cancellation,
     ) -> Result<(), BodyError> {
@@ -65,7 +65,7 @@ fn borrowed_bodies_forward_emptiness() {
 #[test]
 fn buffered_bodies_take_arrays() {
     let mut body = BufferedBody::from(b"array");
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let next = body.try_read(&mut buffer, usize::MAX).unwrap();
     assert_eq!(buffer.data(), b"array");
     assert_eq!(next, Some(Read::last(5, None)));
@@ -76,7 +76,7 @@ fn an_empty_write_to_an_abandoned_channel_fails() {
     let cancel = Cancellation::never();
     let (body, mut writer) = BodyReader::bounded(64, 4);
     drop(body);
-    let error = block_on(writer.write(&mut BodyBuffer::new(), None, &cancel)).unwrap_err();
+    let error = block_on(writer.write(&mut BufferList::new(), None, &cancel)).unwrap_err();
     assert!(matches!(error, BodyError::Abandoned));
 }
 
@@ -86,7 +86,7 @@ fn a_write_waiting_for_room_fails_when_the_reader_is_dropped() {
         let cancel = Cancellation::never();
         let (body, mut writer) = BodyReader::bounded(4, 1);
         writer.write_all(b"full", &cancel).await.unwrap();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         buffer.extend(b"more");
         let mut pending = Box::pin(writer.write(&mut buffer, None, &cancel));
         assert!(
@@ -104,7 +104,7 @@ fn a_closed_reader_ends_its_body() {
     let cancel = Cancellation::never();
     let (mut body, mut writer) = BodyReader::bounded(64, 4);
     body.close(None);
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     assert_eq!(
         body.try_read(&mut buffer, usize::MAX).unwrap(),
         Some(Read::ended())
@@ -115,7 +115,7 @@ fn a_closed_reader_ends_its_body() {
         block_on(writer.write_all(b"late", &cancel)),
         Err(BodyError::Abandoned)
     ));
-    let mut late = BodyBuffer::from(b"late".to_vec());
+    let mut late = BufferList::from(b"late".to_vec());
     assert!(matches!(
         block_on(writer.write(&mut late, None, &cancel)),
         Err(BodyError::Abandoned)

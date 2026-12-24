@@ -8,7 +8,7 @@ mod open;
 
 use base_http::{
     Fields, Method, Request, RequestMetadata, Scheme,
-    body::{BodyBuffer, EmptyBody, End, ReadableBody, WritableBody},
+    body::{BufferList, EmptyBody, End, ReadableBody, WritableBody},
 };
 use base_http_client::{Client, Endpoint, Error, Options};
 use base_http_server::ServerContext;
@@ -88,7 +88,7 @@ fn fixed_length_uploads_drop_their_trailers_and_stay_reusable() {
         fields.add("x-digest", "1").unwrap();
         request
             .write(
-                &mut BodyBuffer::new(),
+                &mut BufferList::new(),
                 Some(End::with_trailers(fields)),
                 &cancel,
             )
@@ -146,7 +146,7 @@ fn sequential_writes_flush_without_reading_and_share_pool_with_call() {
         fields.add("x-upload", "done").unwrap();
         request
             .write(
-                &mut BodyBuffer::new(),
+                &mut BufferList::new(),
                 Some(End::with_trailers(fields)),
                 &cancel,
             )
@@ -154,7 +154,7 @@ fn sequential_writes_flush_without_reading_and_share_pool_with_call() {
             .unwrap();
         let mut response = request.finish(&cancel).await.unwrap();
         assert_eq!(response.status.as_u16(), 200);
-        let mut read = BodyBuffer::new();
+        let mut read = BufferList::new();
         let mut received = Vec::new();
         let trailers = loop {
             let next = response
@@ -225,7 +225,7 @@ fn early_empty_response_does_not_finish_upload_or_release_pool_use() {
         assert_eq!(client.pool_stats().uses, 1);
         output
             .write(
-                &mut BodyBuffer::from(vec![b'x'; 1024 * 1024]),
+                &mut BufferList::from(vec![b'x'; 1024 * 1024]),
                 None,
                 &cancel,
             )
@@ -269,7 +269,7 @@ fn partial_input_and_unfinished_output_both_retire_connections() {
         drop(client.open(Method::POST, "/", &cancel).await.unwrap());
         let request = client.open(Method::POST, "/", &cancel).await.unwrap();
         let mut response = request.finish(&cancel).await.unwrap();
-        let mut read = BodyBuffer::new();
+        let mut read = BufferList::new();
         let next = response
             .body
             .read(&mut read, usize::MAX, &cancel)
@@ -388,7 +388,7 @@ fn normal_close_write_finalizes_without_a_body_queue() {
             .unwrap();
         WritableBody::write(
             &mut output,
-            &mut BodyBuffer::from(b"lo".to_vec()),
+            &mut BufferList::from(b"lo".to_vec()),
             None,
             &cancel,
         )
@@ -529,7 +529,7 @@ fn old_completed_handles_cannot_cancel_the_next_exchange() {
             .unwrap()
             .split();
         old_output
-            .write(&mut BodyBuffer::new(), Some(End::default()), &cancel)
+            .write(&mut BufferList::new(), Some(End::default()), &cancel)
             .await
             .unwrap();
         let old_response = pending.await.unwrap();
@@ -594,7 +594,7 @@ fn completed_adapters_release_observers_while_old_handles_remain_alive() {
                 .unwrap()
                 .split();
             output
-                .write(&mut BodyBuffer::new(), Some(End::default()), &cancel)
+                .write(&mut BufferList::new(), Some(End::default()), &cancel)
                 .await
                 .unwrap();
             let mut response = pending.await.unwrap();
@@ -745,7 +745,7 @@ fn dropping_a_pending_direct_write_retires_the_connection() {
     run(address, async move |client| {
         let cancel = Cancellation::never();
         let mut request = client.open(Method::POST, "/", &cancel).await.unwrap();
-        let mut data = BodyBuffer::from(vec![0; 16 * 1024 * 1024]);
+        let mut data = BufferList::from(vec![0; 16 * 1024 * 1024]);
         let mut writing = Box::pin(request.write(&mut data, None, &cancel));
         assert!(poll_once(&mut writing).await.is_none());
         drop(writing);
@@ -992,7 +992,7 @@ fn native_echo(tls: Option<bool>) {
                             for _ in 0..512 {
                                 output
                                     .write(
-                                        &mut BodyBuffer::from(vec![b'x'; 16384]),
+                                        &mut BufferList::from(vec![b'x'; 16384]),
                                         None,
                                         &lifetime,
                                     )
@@ -1003,7 +1003,7 @@ fn native_echo(tls: Option<bool>) {
                             fields.add("x-checksum", "done").unwrap();
                             output
                                 .write(
-                                    &mut BodyBuffer::new(),
+                                    &mut BufferList::new(),
                                     Some(End::with_trailers(fields)),
                                     &lifetime,
                                 )
@@ -1015,7 +1015,7 @@ fn native_echo(tls: Option<bool>) {
                             let mut response = response.await.unwrap();
                             assert_eq!(response.status, base_http::Status::OK);
                             let mut length = 0;
-                            let mut buffer = BodyBuffer::new();
+                            let mut buffer = BufferList::new();
                             let trailers = loop {
                                 let next = response
                                     .body
@@ -1107,7 +1107,7 @@ async fn paused_input_application(
     // Neither polling nor dropping the response body is needed for upload.
     for _ in 0..512 {
         output
-            .write(&mut BodyBuffer::from(vec![b'u'; 16384]), None, &cancel)
+            .write(&mut BufferList::from(vec![b'u'; 16384]), None, &cancel)
             .await
             .unwrap();
     }
@@ -1276,7 +1276,7 @@ fn dropped_input_reads_preserve_decoder_state_but_cancelled_reads_retire() {
             let mut response = request.finish(&cancel).await.unwrap();
             let stopped = Cancellation::new();
             stopped.cancel();
-            let mut buffer = BodyBuffer::new();
+            let mut buffer = BufferList::new();
             assert!(matches!(
                 response.body.read(&mut buffer, usize::MAX, &stopped).await,
                 Err(Error::Cancelled)

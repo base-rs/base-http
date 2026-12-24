@@ -4,7 +4,7 @@
 use super::{accept, chain, head, payload, peer, remainder, run, run_endpoint, unconnected};
 use base_http::{
     Method, RequestMetadata,
-    body::{BodyBuffer, End, ReadableBody, WritableBody},
+    body::{BufferList, End, ReadableBody, WritableBody},
 };
 use base_http_client::{Endpoint, Error, Options};
 use base_scheduler::Cancellation;
@@ -124,7 +124,7 @@ where
 {
     writer.flush(cancellation).await.unwrap();
     writer
-        .write(&mut BodyBuffer::new(), Some(End::default()), cancellation)
+        .write(&mut BufferList::new(), Some(End::default()), cancellation)
         .await
         .unwrap();
 }
@@ -151,7 +151,7 @@ fn request_output_flushes_and_rejects_writes_after_its_final_frame() {
         request.write_all(b"data", &never).await.unwrap();
         // A buffer with no data and no end writes nothing.
         request
-            .write(&mut BodyBuffer::new(), None, &never)
+            .write(&mut BufferList::new(), None, &never)
             .await
             .unwrap();
         request.flush(&never).await.unwrap();
@@ -215,14 +215,14 @@ fn a_read_into_a_full_frame_takes_nothing_from_the_response() {
         let request = client.open_request(empty_get("/"), &never).await.unwrap();
         let mut response = request.finish(&never).await.unwrap();
         // A read with a limit of 0 takes nothing, and returns at once.
-        let mut full = BodyBuffer::new();
+        let mut full = BufferList::new();
         full.extend(b"x");
         let next = response.body.read(&mut full, 0, &never).await.unwrap();
         assert_eq!(next, base_http::body::Read::more(0));
         assert_eq!(response.body.try_read(&mut full, 0).unwrap(), None);
         assert_eq!(full.data(), b"x");
         let mut received = Vec::new();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         loop {
             let next = response
                 .body
@@ -257,7 +257,7 @@ fn a_closed_response_reports_its_error_without_waiting() {
         let request = client.open_request(empty_get("/"), &never).await.unwrap();
         let mut response = request.finish(&never).await.unwrap();
         response.body.close(Some(Error::Cancelled));
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         assert!(matches!(
             response.body.try_read(&mut buffer, usize::MAX),
             Err(Error::Cancelled)
@@ -283,7 +283,7 @@ fn reads_after_a_failed_response_read_report_closed() {
         let request = client.open_request(empty_get("/"), &never).await.unwrap();
         let mut response = request.finish(&never).await.unwrap();
         let mut received = Vec::new();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         let error = loop {
             match response.body.read(&mut buffer, usize::MAX, &never).await {
                 Ok(next) => {

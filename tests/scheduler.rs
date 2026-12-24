@@ -3,7 +3,7 @@
 
 //! A borrowed bound reader exercises bodies against the released scheduler API.
 //! The caller owns reader retirement and exclusive file closure.
-use base_http::body::{BodyBuffer, Read, ReadableBody};
+use base_http::body::{BufferList, Read, ReadableBody};
 use base_scheduler::{
     Cancellation, FileClose, FileOpen, FileOptions, FileReader, FileReading, OperationError,
 };
@@ -29,7 +29,7 @@ impl<R: FileReader> ReadableBody for FileBody<'_, R> {
     }
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, Self::Error> {
@@ -61,7 +61,7 @@ async fn next_chunk<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
 ) -> Result<(Vec<u8>, bool), B::Error> {
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let next = body.read(&mut buffer, usize::MAX, cancellation).await?;
     let mut data = Vec::new();
     while !buffer.is_empty() {

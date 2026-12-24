@@ -1,0 +1,7 @@
+# started on Thu Dec 24 22:05:40 2026
+
+2239092438,,cycles,553928673,100.00,,
+7405893966,,instructions,553928673,100.00,,
+386962526,,ld_blocks_partial.address_alias,553928673,100.00,,
+0,,ld_blocks.no_sr,553928673,100.00,,
+128594,,machine_clears.count,553928673,100.00,,

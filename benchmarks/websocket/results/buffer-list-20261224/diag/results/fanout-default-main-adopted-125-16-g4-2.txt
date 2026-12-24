@@ -1,0 +1,7 @@
+# started on Thu Dec 24 15:14:31 2026
+
+2039891721,,cycles,504405241,100.00,,
+6306345479,,instructions,504405241,100.00,,
+52802970,,frontend_retired.dsb_miss,504405241,100.00,,
+348520,,icache_64b.iftag_miss,504405241,100.00,,
+469282,,icache_64b.iftag_stall,504405241,100.00,,

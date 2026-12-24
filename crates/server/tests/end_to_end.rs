@@ -3,7 +3,7 @@
 
 use base_http::{
     Fields, HttpHeaders, Method, Request, RequestMetadata, Response, ResponseMetadata, Status,
-    body::{BodyBuffer, BodyReader, BufferedBody, End, ReadableBody},
+    body::{BodyReader, BufferList, BufferedBody, End, ReadableBody},
 };
 use base_http_server::{Error, Handler, HandlerContext, ServerContext};
 use base_scheduler::{Cancellation, Clock};
@@ -22,7 +22,7 @@ mod support;
 use support::*;
 
 /// Move the buffer's data onto the end of `data`.
-fn drain(buffer: &mut BodyBuffer, data: &mut Vec<u8>) {
+fn drain(buffer: &mut BufferList, data: &mut Vec<u8>) {
     while !buffer.is_empty() {
         let chunk = buffer.data();
         data.extend_from_slice(chunk);
@@ -63,7 +63,7 @@ impl<'h> Handler<'h, ServerContext> for Collect {
         }
         let mut headers = HttpHeaders::new(request.fields.clone());
         let mut data = Vec::new();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         loop {
             let next = request
                 .read(&mut buffer, usize::MAX, cancellation)
@@ -297,7 +297,7 @@ fn imperative_producer_streams_unknown_length_chunks_without_driver_tasks() {
         block_on(async {
             writer
                 .write(
-                    &mut BodyBuffer::from(b"one".to_vec()),
+                    &mut BufferList::from(b"one".to_vec()),
                     None,
                     &Cancellation::never(),
                 )
@@ -305,7 +305,7 @@ fn imperative_producer_streams_unknown_length_chunks_without_driver_tasks() {
                 .unwrap();
             writer
                 .write(
-                    &mut BodyBuffer::from(b"two".to_vec()),
+                    &mut BufferList::from(b"two".to_vec()),
                     None,
                     &Cancellation::never(),
                 )
@@ -374,7 +374,7 @@ impl<'h> Handler<'h, ServerContext> for Trailed {
             .map_err(io::Error::other)?;
         writer
             .write(
-                &mut BodyBuffer::new(),
+                &mut BufferList::new(),
                 Some(End::with_trailers(trailers)),
                 cancellation,
             )
@@ -467,7 +467,7 @@ impl<'h> Handler<'h, ServerContext> for Fail {
         cancellation: &Cancellation,
     ) -> Result<Response<BufferedBody>, io::Error> {
         if request.path.as_deref() == Some("/read") {
-            let mut buffer = BodyBuffer::new();
+            let mut buffer = BufferList::new();
             let mut next = base_http::body::Read::default();
             while !next.is_end() {
                 buffer.clear();
@@ -795,7 +795,7 @@ impl<'h> Handler<'h, ServerContext> for PendingRead {
             future::{Future, poll_fn},
             pin::pin,
         };
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         loop {
             buffer.clear();
             let next = {
@@ -1141,7 +1141,7 @@ impl<'h> Handler<'h, ServerContext> for Racing {
         cancellation: &Cancellation,
     ) -> Result<Response<BufferedBody>, io::Error> {
         let mut data = Vec::new();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         loop {
             let read = self
                 .clock

@@ -5,7 +5,7 @@
 //! Starts one local HTTP/1 connection, echoes a POST body, then joins cleanup.
 use base_http::{
     InterimResponses, Method, Request, Response, ResponseMetadata, Status,
-    body::{BodyBuffer, BufferedBody, ReadableBody},
+    body::{BufferList, BufferedBody, ReadableBody},
 };
 use base_http_server::{Handler, ServerContext};
 use base_http1::{RequestWriter, ResponseReader};
@@ -91,7 +91,7 @@ async fn client(
                 // read_response returns when the final response metadata is ready.
                 println!("Response: {}", response.status);
                 let mut bytes = Vec::new();
-                let mut buffer = BodyBuffer::new();
+                let mut buffer = BufferList::new();
                 loop {
                     let next = response.read(&mut buffer, usize::MAX, cancellation).await?;
                     while !buffer.is_empty() {

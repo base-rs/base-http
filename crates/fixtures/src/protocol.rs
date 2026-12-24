@@ -7,7 +7,7 @@
 use crate::{Context, Latch, Scheduler, body};
 use base_http::{
     ClientContext, Fields, Method, Request, Response, ResponseMetadata, Status, Version,
-    body::{BodyBuffer, BodyError, BodyReader, BufferedBody, End, Read, ReadableBody},
+    body::{BodyError, BodyReader, BufferList, BufferedBody, End, Read, ReadableBody},
 };
 use base_http_server::{Handler, HandlerContext, ServerContext};
 use base_scheduler::Cancellation;
@@ -222,7 +222,7 @@ impl Staged {
     // end and any trailers when they follow it at once, trailers or the end,
     // or the latch of a wait that is first. At a limit of 0 data waits, and a
     // known end is reported.
-    fn ready(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Read, Latch> {
+    fn ready(&mut self, buffer: &mut BufferList, limit: usize) -> Result<Read, Latch> {
         loop {
             return match self.steps.pop_front() {
                 Some(Step::Wait(latch)) => {
@@ -289,7 +289,7 @@ impl ReadableBody for Staged {
 
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, BodyError> {
@@ -314,7 +314,7 @@ impl ReadableBody for Staged {
 
     fn try_read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
     ) -> Result<Option<Read>, BodyError> {
         Ok(match self.ready(buffer, limit) {
@@ -358,7 +358,7 @@ impl Zeroes {
     // Fill the buffer's spare room with zeroes, at most `limit` bytes,
     // returning what it read, or `None` when `limit` is 0 and the end is not
     // reached.
-    fn read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Option<Read> {
+    fn read(&mut self, buffer: &mut BufferList, limit: usize) -> Option<Read> {
         let mut size = 0;
         if self.remaining != 0 {
             if limit == 0 {
@@ -423,7 +423,7 @@ impl<B: ReadableBody> ReadableBody for Reply<B> {
 
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, BodyError> {
@@ -443,7 +443,7 @@ impl<B: ReadableBody> ReadableBody for Reply<B> {
 
     fn try_read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
     ) -> Result<Option<Read>, BodyError> {
         match self {
@@ -597,7 +597,7 @@ async fn duplex<S: Scheduler, H: Borrow<App>>(
             }
             writer
                 .write(
-                    &mut BodyBuffer::from(duplex_data(offset, DUPLEX_CHUNK)),
+                    &mut BufferList::from(duplex_data(offset, DUPLEX_CHUNK)),
                     None,
                     &never(),
                 )
@@ -616,7 +616,7 @@ async fn duplex<S: Scheduler, H: Borrow<App>>(
         assert_eq!(response.status, Status::OK);
         framing(response.body.may_have_trailers(), response.body.length());
         let mut echoed = Vec::new();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         let read = loop {
             match response.body.read(&mut buffer, usize::MAX, &never()).await {
                 Ok(next) => {
@@ -786,7 +786,7 @@ pub async fn request_trailer<S: Scheduler, H: Borrow<App>>(context: &Context<'_,
         trailers.add("etag", "abcd").expect("valid field");
         writer
             .write(
-                &mut BodyBuffer::new(),
+                &mut BufferList::new(),
                 Some(End::with_trailers(trailers)),
                 &never(),
             )
@@ -823,7 +823,7 @@ pub async fn response_trailer<S: Scheduler, H: Borrow<App>>(context: &Context<'_
     assert_eq!(response.status, Status::OK);
     assert!(response.fields.contains("trailer"));
     assert!(!response.fields.contains("etag"));
-    let mut buffer = BodyBuffer::new();
+    let mut buffer = BufferList::new();
     let read = response
         .body
         .read(&mut buffer, usize::MAX, &never())

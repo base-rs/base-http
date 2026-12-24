@@ -538,7 +538,7 @@ impl<'scope, R: ReadableStream + 'scope, W: WritableStream + 'scope>
                     .as_mut()
                     .unwrap()
                     .write(
-                        &mut base_http::body::BodyBuffer::new(),
+                        &mut base_http::body::BufferList::new(),
                         Some(base_http::body::End::default()),
                         &cancellation,
                     )

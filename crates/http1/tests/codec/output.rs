@@ -4,7 +4,7 @@
 use crate::support::{exchange, failing_output, is_invalid, is_io, output, unflushable_output};
 use base_http::{
     Fields, InterimHandler, Protocol, Response, ResponseMetadata, Status, Version,
-    body::{BodyBuffer, BufferedBody, Read, ReadableBody},
+    body::{BufferList, BufferedBody, Read, ReadableBody},
 };
 use base_http1::Error;
 use base_scheduler::Cancellation;
@@ -55,7 +55,7 @@ impl ReadableBody for Script {
     fn close(&mut self, _: Option<io::Error>) {}
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<Read, io::Error> {
@@ -574,7 +574,7 @@ struct Misreporting {
 }
 
 impl Misreporting {
-    fn misreport(&mut self, buffer: &mut BodyBuffer) -> Read {
+    fn misreport(&mut self, buffer: &mut BufferList) -> Read {
         buffer.extend(&vec![b'z'; self.added]);
         let end = self.last.then(base_http::body::End::default);
         Read {
@@ -593,7 +593,7 @@ impl ReadableBody for Misreporting {
         false
     }
     fn close(&mut self, _: Option<io::Error>) {}
-    fn try_read(&mut self, buffer: &mut BodyBuffer, _: usize) -> Result<Option<Read>, io::Error> {
+    fn try_read(&mut self, buffer: &mut BufferList, _: usize) -> Result<Option<Read>, io::Error> {
         if self.hides {
             buffer.extend(&vec![b'z'; self.added]);
             return Ok(None);
@@ -609,7 +609,7 @@ impl ReadableBody for Misreporting {
     }
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<Read, io::Error> {
@@ -677,12 +677,12 @@ impl ReadableBody for FailingTry {
         false
     }
     fn close(&mut self, _: Option<io::Error>) {}
-    fn try_read(&mut self, _: &mut BodyBuffer, _: usize) -> Result<Option<Read>, io::Error> {
+    fn try_read(&mut self, _: &mut BufferList, _: usize) -> Result<Option<Read>, io::Error> {
         Err(io::Error::other("ready read failed"))
     }
     async fn read(
         &mut self,
-        _: &mut BodyBuffer,
+        _: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<Read, io::Error> {

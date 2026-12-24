@@ -7,7 +7,7 @@
 //! every transition. Pin::set emitted copies of inactive future storage on
 //! Rust 1.87, including when a completed write restored its small codec owner.
 use crate::Error;
-use base_http::body::{BodyBuffer, End};
+use base_http::body::{BufferList, End};
 use base_scheduler::Cancellation;
 use futures_util::Sink;
 use pin_project_lite::pin_project;
@@ -53,10 +53,10 @@ pub(crate) type BoxedWrite<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> 
 /// the body's last, filled while it is idle, and a write from a caller's buffer, which keeps
 /// that buffer for the write.
 pub(crate) trait Owner: Send {
-    fn upload(&mut self) -> (&mut BodyBuffer, &mut Option<End>);
+    fn upload(&mut self) -> (&mut BufferList, &mut Option<End>);
     fn write_from<'a>(
         &'a mut self,
-        buffer: &'a mut BodyBuffer,
+        buffer: &'a mut BufferList,
         end: Option<End>,
         cancellation: &'a Cancellation,
     ) -> BoxedWrite<'a>;

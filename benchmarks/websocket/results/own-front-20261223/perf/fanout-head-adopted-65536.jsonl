@@ -1,0 +1,1 @@
+{"case":"adopted","size":65536,"recipients":16,"write":false,"via":"gathered","sent":11975680,"ns_per_send":83.51,"gib_per_second":730.995,"allocations_per_send":0.0000,"slices_per_write":0.000,"most_slices":0,"spills_per_write":0.0000}

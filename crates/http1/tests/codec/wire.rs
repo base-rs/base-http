@@ -10,7 +10,7 @@ use crate::support::exchange;
 use base_endpoint::stream::WritableStream;
 use base_http::{
     Fields, Response, Status,
-    body::{BodyBuffer, Read, ReadableBody, SharedBytes},
+    body::{BufferList, Read, ReadableBody, SharedBuffer},
 };
 use base_http1::ResponseWriter;
 use base_scheduler::{Cancellation, Cancelled, OperationResult};
@@ -90,7 +90,7 @@ struct Script {
 }
 
 impl Script {
-    fn fill(&mut self, buffer: &mut BodyBuffer) -> Read {
+    fn fill(&mut self, buffer: &mut BufferList) -> Read {
         if self.ended {
             return Read::ended();
         }
@@ -110,7 +110,7 @@ impl Script {
             self.produced.extend_from_slice(&data);
             size += n;
             if given {
-                buffer.give(SharedBytes::from(data));
+                buffer.give(SharedBuffer::from(data));
             } else {
                 buffer.extend(&data);
             }
@@ -134,7 +134,7 @@ impl ReadableBody for Script {
     fn close(&mut self, _: Option<Cancelled>) {}
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<Read, Cancelled> {
@@ -144,7 +144,7 @@ impl ReadableBody for Script {
         }
         Ok(self.fill(buffer))
     }
-    fn try_read(&mut self, buffer: &mut BodyBuffer, _: usize) -> Result<Option<Read>, Cancelled> {
+    fn try_read(&mut self, buffer: &mut BufferList, _: usize) -> Result<Option<Read>, Cancelled> {
         if self.ended {
             return Ok(Some(Read::ended()));
         }

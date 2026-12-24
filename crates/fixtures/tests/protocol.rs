@@ -4,7 +4,7 @@
 //! Each protocol case fails, at the assertion it exists for, against an application which breaks that case.
 use base_http::{
     Method, Request, Response, ResponseMetadata, Status, Version,
-    body::{BodyBuffer, BodyReader, BufferedBody, ReadableBody},
+    body::{BodyReader, BufferList, BufferedBody, ReadableBody},
 };
 use base_http_fixtures::{
     ServerFixture, body,
@@ -78,7 +78,7 @@ impl<'h> Handler<'h, ServerContext> for Sabotaged {
             (_, "/duplex") => {
                 let _ = request
                     .body
-                    .read(&mut BodyBuffer::new(), usize::MAX, cancellation)
+                    .read(&mut BufferList::new(), usize::MAX, cancellation)
                     .await;
                 return Ok(Response::new(Status::OK, Reply::Echo(request.body)));
             }
@@ -265,7 +265,7 @@ fn a_sequential_duplex_stream_stalls() {
                 while written.get() < SEQUENTIAL_BODY {
                     writer
                         .write(
-                            &mut BodyBuffer::from(protocol::duplex_data(
+                            &mut BufferList::from(protocol::duplex_data(
                                 written.get(),
                                 protocol::DUPLEX_CHUNK,
                             )),

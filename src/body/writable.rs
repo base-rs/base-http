@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2024-2026, by Samuel Williams.
 
-use super::{BodyBuffer, BodyError, End, Read, ReadableBody, SharedBytes, WritableBody};
+use super::{BodyError, BufferList, End, Read, ReadableBody, SharedBuffer, WritableBody};
 use crate::{Fields, future::cancellable};
 use base_scheduler::Cancellation;
 use event_listener::Event;
@@ -11,7 +11,7 @@ use std::{
 };
 
 struct State {
-    pieces: VecDeque<SharedBytes>,
+    pieces: VecDeque<SharedBuffer>,
     bytes: usize,
     trailers: Option<Fields>,
     read_closed: bool,
@@ -59,7 +59,7 @@ impl Channel {
     // report the end, returning what was read; `None` when nothing is ready.
     // A piece longer than the limit is split, and the rest stays queued. An
     // error is the channel's.
-    fn take(&self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, BodyError> {
+    fn take(&self, buffer: &mut BufferList, limit: usize) -> Result<Option<Read>, BodyError> {
         let mut state = self.lock();
         if let Some(error) = &state.error {
             return Err(error.clone());
@@ -123,7 +123,7 @@ fn fields_length(fields: &Fields) -> usize {
 /// that fit the size limit, however the writer's buffer holds it: a segment
 /// of the buffer that fits waits for room and is queued whole, and a longer
 /// one is taken in views of the same bytes. Data from the buffer's own
-/// storage is taken as [`BodyBuffer::take_front`] takes it, shared when the
+/// storage is taken as [`BufferList::take_front`] takes it, shared when the
 /// piece is a large part of its storage and copied otherwise, so that the
 /// storage queued pieces keep alive stays near the data they hold.
 /// Trailers larger than the size limit are rejected rather than waiting
@@ -226,7 +226,7 @@ impl ReadableBody for BodyReader {
 
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, BodyError> {
@@ -247,7 +247,7 @@ impl ReadableBody for BodyReader {
 
     fn try_read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
     ) -> Result<Option<Read>, BodyError> {
         self.channel.take(buffer, limit)
@@ -266,7 +266,7 @@ impl BodyWriter {
     /// keeps a clone of an end carrying trailers.
     pub async fn write(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), BodyError> {
@@ -357,7 +357,7 @@ impl BodyWriter {
                     state.bytes += n;
                     state
                         .pieces
-                        .push_back(SharedBytes::from(Arc::<[u8]>::from(&bytes[..n])));
+                        .push_back(SharedBuffer::from(Arc::<[u8]>::from(&bytes[..n])));
                     bytes = &bytes[n..];
                     drop(state);
                     self.channel.readable.notify(usize::MAX);
@@ -421,7 +421,7 @@ impl WritableBody for BodyWriter {
     type Error = BodyError;
     async fn write(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), BodyError> {

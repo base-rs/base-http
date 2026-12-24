@@ -5,7 +5,7 @@ use crate::{Error, Options, wire};
 use base_endpoint::stream::ReadableStream;
 use base_http::{
     Fields, Method, Request, RequestMetadata, Version,
-    body::{BodyBuffer, Read, ReadableBody},
+    body::{BufferList, Read, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use std::{
@@ -731,7 +731,7 @@ impl BodyState {
     pub(crate) async fn read<R: ReadableStream>(
         &mut self,
         input: &mut RequestReader<R>,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, Error> {
@@ -771,7 +771,7 @@ impl BodyState {
     pub(crate) fn try_read<R: ReadableStream>(
         &mut self,
         input: &mut RequestReader<R>,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
     ) -> Result<Option<Read>, Error> {
         if input.poisoned {
@@ -847,7 +847,7 @@ impl BodyState {
     async fn read_inner<R: ReadableStream>(
         &mut self,
         input: &mut RequestReader<R>,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Progress, Error> {
@@ -1009,7 +1009,7 @@ pub(crate) enum Progress {
 
 impl Progress {
     /// Record the read in `buffer`, returning what it read.
-    pub(crate) fn apply(self, buffer: &mut BodyBuffer) -> Read {
+    pub(crate) fn apply(self, buffer: &mut BufferList) -> Read {
         match self {
             Self::Data(n, end) => {
                 buffer.filled(n);
@@ -1040,7 +1040,7 @@ impl<R: ReadableStream + Send> ReadableBody for IncomingBody<'_, R> {
     }
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, Error> {
@@ -1049,7 +1049,7 @@ impl<R: ReadableStream + Send> ReadableBody for IncomingBody<'_, R> {
             .read(self.input, buffer, limit, cancellation)
             .await
     }
-    fn try_read(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Result<Option<Read>, Error> {
+    fn try_read(&mut self, buffer: &mut BufferList, limit: usize) -> Result<Option<Read>, Error> {
         self.state.try_read(self.input, buffer, limit)
     }
 }

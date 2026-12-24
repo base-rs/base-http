@@ -1,0 +1,7 @@
+# started on Thu Dec 24 15:31:05 2026
+
+2066433677,,cycles,512443519,100.00,,
+6644234234,,instructions,512443519,100.00,,
+1424810172,,mem_inst_retired.all_stores,512443519,100.00,,
+58416,,mem_load_retired.l1_miss,512443519,100.00,,
+7108,,offcore_requests_buffer.sq_full,512443519,100.00,,

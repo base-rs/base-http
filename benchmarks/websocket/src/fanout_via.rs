@@ -7,11 +7,14 @@
 //! or, for `copy`, the header and a copy of the payload, as `main`'s
 //! applications do; [`main.patch`](../main.patch) replaces this file with
 //! `main`'s way, a header and a copy of the payload in a vector for each
-//! connection.
+//! connection. Frames are gathered for one vectored write, or sent through
+//! base-http1's writer, as [`fanout_http1`](crate::fanout_http1) does.
 
 use std::{hint::black_box, io::IoSlice, os::fd::AsRawFd};
 
-use base_http::body::BodyBuffer;
+use base_http::body::BufferList;
+use base_http1::RequestWriter;
+
 use base_http_websocket::{
     session,
     wire::{Decoder, Encoder, Message, MessageKind, OwnedMessage, Role, apply_mask},
@@ -27,7 +30,9 @@ pub fn supports(mode: &str) -> bool {
 
 /// A server's connections, each with its encoder and its buffer.
 pub struct Connections {
-    connections: Vec<(Encoder, BodyBuffer)>,
+    connections: Vec<(Encoder, BufferList)>,
+    // Each connection's base-http1 writer, when frames go through one.
+    writers: Vec<RequestWriter<crate::fanout_http1::Sink>>,
     // Where frames are written, with `writev`, when they are.
     sink: Option<std::fs::File>,
     // The message sent, kept once, as a server keeps what one client sent.
@@ -36,13 +41,26 @@ pub struct Connections {
 
 impl Connections {
     pub fn new(recipients: usize, write: bool) -> Self {
-        Self {
+        let mut connections = Self {
             connections: (0..recipients)
-                .map(|_| (Encoder::new(Role::Server), BodyBuffer::new()))
+                .map(|_| (Encoder::new(Role::Server), BufferList::new()))
                 .collect(),
+            writers: crate::fanout_http1::writers(recipients, write),
             sink: write.then(|| std::fs::File::create("/dev/null").expect("/dev/null")),
             message: None,
+        };
+        // With `FANOUT_SHIFT=n`, n bytes are taken from the heap and kept,
+        // and then every connection's storage, so that each case can be
+        // measured with its buffers at several places in memory: where a
+        // buffer's first bytes lie, as whether a small frame crosses a page,
+        // moves a send's time by more than most changes to the code do.
+        if let Ok(shift) = std::env::var("FANOUT_SHIFT") {
+            std::mem::forget(vec![0u8; shift.parse().expect("a shift in bytes")]);
+            for (_, buffer) in &mut connections.connections {
+                buffer.spare_up_to(1);
+            }
         }
+        connections
     }
 
     /// Send `payload`, as a binary message, to every connection, returning
@@ -58,6 +76,7 @@ impl Connections {
         }
         let message = self.message.as_ref();
         let mut sent = 0;
+        let mut writers = self.writers.iter_mut();
         for (encoder, buffer) in &mut self.connections {
             if direct && let Some(message) = message {
                 let kind = message.kind().expect("a data message");
@@ -72,7 +91,10 @@ impl Connections {
                 buffer.extend(header.as_ref());
                 buffer.extend(payload);
             }
-            sent += flush(buffer, self.sink.as_ref());
+            sent += match writers.next() {
+                Some(writer) => crate::fanout_http1::send(writer, buffer),
+                None => flush(buffer, self.sink.as_ref()),
+            };
         }
         sent
     }
@@ -84,9 +106,7 @@ fn received(payload: &[u8], assembled: bool) -> OwnedMessage {
     const KEY: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
     let mut encoder = Encoder::new(Role::Client);
     // Assembled, in four fragments, which the decoder gathers at the input's
-    // front, with nothing consumed before them, so that there is no room
-    // before the message for the header a server sends it with, and one of
-    // more than 1 KiB is sent after the block kept apart.
+    // front, with nothing consumed before them.
     let pieces: Vec<&[u8]> = if assembled {
         payload.chunks(payload.len().div_ceil(4).max(1)).collect()
     } else {
@@ -113,7 +133,7 @@ fn received(payload: &[u8], assembled: bool) -> OwnedMessage {
 // Gather the buffer's frame for one vectored write, write it when there is
 // a sink, and clear the buffer, returning its length.
 #[inline]
-fn flush(buffer: &mut BodyBuffer, sink: Option<&std::fs::File>) -> usize {
+fn flush(buffer: &mut BufferList, sink: Option<&std::fs::File>) -> usize {
     let mut slices = [IoSlice::new(&[]); 4];
     let mut count = 0;
     let mut length = 0;

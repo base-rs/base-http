@@ -4,7 +4,7 @@
 use crate::{ReadError, ReadErrorKind, UploadStore};
 use base_http::{
     Fields, Request,
-    body::{BodyBuffer, ReadableBody},
+    body::{BufferList, ReadableBody},
 };
 use base_scheduler::Cancellation;
 use base_web_content::{
@@ -154,7 +154,7 @@ fn content<B, S>(_: ContentError) -> Stop<B, S> {
 
 /// The buffer's data in one piece: where it is when it is one segment, and
 /// otherwise gathered into the buffer's own storage.
-fn contiguous(buffer: &mut BodyBuffer) -> &[u8] {
+fn contiguous(buffer: &mut BufferList) -> &[u8] {
     if buffer.data().len() == buffer.len() {
         return buffer.data();
     }
@@ -182,7 +182,7 @@ impl<T, S: UploadStore> Reader<'_, T, S> {
         body: &mut B,
         cancellation: &Cancellation,
     ) -> Result<(), Stop<B::Error, S::Error>> {
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         loop {
             let before = buffer.len();
             let next = match body.try_read(&mut buffer, usize::MAX).map_err(Stop::Body)? {

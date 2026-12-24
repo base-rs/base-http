@@ -4,7 +4,7 @@
 use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
     Fields,
-    body::{BodyBuffer, End, ReadableBody},
+    body::{BufferList, End, ReadableBody},
 };
 use base_http1::{Error, Exchange, RequestReader, ResponseWriter};
 use base_scheduler::{Cancellation, OperationResult};
@@ -211,7 +211,7 @@ pub struct Collected {
 /// reports, within the limit, and adds data or ends.
 pub async fn collect_into<B: ReadableBody>(
     body: &mut B,
-    buffer: &mut BodyBuffer,
+    buffer: &mut BufferList,
     limit: usize,
     cancellation: &Cancellation,
 ) -> Result<Collected, B::Error> {
@@ -249,5 +249,5 @@ pub async fn collect<B: ReadableBody>(
     body: &mut B,
     cancellation: &Cancellation,
 ) -> Result<Collected, B::Error> {
-    collect_into(body, &mut BodyBuffer::new(), usize::MAX, cancellation).await
+    collect_into(body, &mut BufferList::new(), usize::MAX, cancellation).await
 }

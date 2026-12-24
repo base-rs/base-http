@@ -1,0 +1,7 @@
+# started on Thu Dec 24 21:56:26 2026
+
+2206347673,,cycles,545298997,100.00,,
+7015160593,,instructions,545298997,100.00,,
+84455392,,resource_stalls.sb,545298997,100.00,,
+78304922,,cycle_activity.stalls_mem_any,545298997,100.00,,
+1529645607,,mem_inst_retired.all_stores,545298997,100.00,,

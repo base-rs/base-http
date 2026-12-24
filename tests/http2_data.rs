@@ -5,7 +5,7 @@
 //! fits: a stream's body is read with the flow-control window as the limit,
 //! its data framed as DATA frames of at most the peer's frame size, with each
 //! 9-byte frame header written into a `StreamBuffer` and each payload kept in
-//! a `SharedBytesList` without a copy, the last DATA frame carrying
+//! a `BufferList` without a copy, the last DATA frame carrying
 //! END_STREAM from the read's `End` when there are no trailers, and every
 //! frame sent in one vectored write. Payloads move without a copy from 1 KiB
 //! up: the body buffer copies given pieces of at most 1 KiB into its own
@@ -14,10 +14,7 @@
 
 use base_http::{
     Fields,
-    body::{
-        BodyBuffer, BodyReader, BufferedBody, ReadableBody, SharedBytes, SharedBytesList,
-        StreamBuffer,
-    },
+    body::{BodyReader, BufferList, BufferedBody, ReadableBody, SharedBuffer, StreamBuffer},
 };
 use base_scheduler::Cancellation;
 use futures_lite::future::block_on;
@@ -31,16 +28,16 @@ const HEADER: usize = 9;
 // payload of each in `payloads`, an empty payload being an empty segment.
 struct Frames {
     headers: StreamBuffer,
-    payloads: Vec<SharedBytes>,
+    payloads: Vec<SharedBuffer>,
 }
 
 // One stream's outgoing DATA frames.
 struct DataWriter {
     stream: u32,
     frame_size_limit: usize,
-    buffer: BodyBuffer,
+    buffer: BufferList,
     // Payload read but not yet framed, which a window too small left behind.
-    pending: SharedBytesList,
+    pending: BufferList,
     ended: bool,
     trailers: Option<Fields>,
     // Whether END_STREAM was sent.
@@ -52,8 +49,8 @@ impl DataWriter {
         Self {
             stream,
             frame_size_limit,
-            buffer: BodyBuffer::new(),
-            pending: SharedBytesList::new(),
+            buffer: BufferList::new(),
+            pending: BufferList::new(),
             ended: false,
             trailers: None,
             finished: false,
@@ -110,7 +107,7 @@ impl DataWriter {
             && self.trailers.is_none()
         {
             self.header(&mut frames, 0, true);
-            frames.payloads.push(SharedBytes::default());
+            frames.payloads.push(SharedBuffer::default());
             sent_end = true;
         }
         self.finished |= sent_end;
@@ -239,7 +236,7 @@ fn data_frames_follow_the_window_and_end_the_stream_with_the_last() {
 
 #[test]
 fn payloads_are_sent_from_where_the_body_holds_them() {
-    let data: SharedBytes = bytes(40_000).into();
+    let data: SharedBuffer = bytes(40_000).into();
     let mut body = BufferedBody::from(data.clone());
     let mut writer = DataWriter::new(1, 16_384);
     let mut window = 65_535;
@@ -266,7 +263,7 @@ fn an_end_alone_or_with_trailers_frames_as_http2_does() {
     let (body, mut producer) = BodyReader::bounded(1 << 20, 8);
     let trailers = Fields::try_from_pairs([("x-digest", "1")]).unwrap();
     block_on(producer.write(
-        &mut BodyBuffer::from(bytes(10)),
+        &mut BufferList::from(bytes(10)),
         Some(base_http::body::End::with_trailers(trailers.clone())),
         &Cancellation::never(),
     ))

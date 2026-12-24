@@ -3,7 +3,7 @@
 
 use base_http::{
     Request, Response, Status,
-    body::{self, BodyBuffer, BufferedBody, ReadableBody},
+    body::{self, BufferList, BufferedBody, ReadableBody},
 };
 use base_http_server::{Handler, Options, ServerContext};
 use base_scheduler::{Cancellation, SocketAccept, SocketClose};
@@ -230,7 +230,7 @@ impl ReadableBody for Short {
     fn close(&mut self, _: Option<io::Error>) {}
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<body::Read, io::Error> {

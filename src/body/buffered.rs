@@ -3,12 +3,12 @@
 // Copyright, 2020, by Bryan Powell.
 // Copyright, 2025, by William T. Nelson.
 
-use super::{BodyBuffer, BodyError, Read, ReadableBody, SharedBytes};
+use super::{BodyError, BufferList, Read, ReadableBody, SharedBuffer};
 use base_scheduler::{Cancellation, Cancelled};
 
 /// An in-memory, replayable sequence of chunks.
 ///
-/// Reads give each chunk to the reader's buffer as [`SharedBytes`], following
+/// Reads give each chunk to the reader's buffer as [`SharedBuffer`], following
 /// Socketry's buffered body, so a cached or static body is written from where
 /// it is, and closing preserves the chunks for rewinding. A read with a limit
 /// shorter than the chunk gives the chunk's front, without a copy, and the
@@ -32,12 +32,12 @@ pub struct BufferedBody {
 #[derive(Clone, Debug)]
 enum Chunks {
     Empty,
-    One(SharedBytes),
-    Many(Vec<SharedBytes>),
+    One(SharedBuffer),
+    Many(Vec<SharedBuffer>),
 }
 
 impl Chunks {
-    fn as_slice(&self) -> &[SharedBytes] {
+    fn as_slice(&self) -> &[SharedBuffer] {
         match self {
             Self::Empty => &[],
             Self::One(chunk) => std::slice::from_ref(chunk),
@@ -45,7 +45,7 @@ impl Chunks {
         }
     }
 
-    fn push(&mut self, chunk: SharedBytes) {
+    fn push(&mut self, chunk: SharedBuffer) {
         match self {
             Self::Empty => *self = Self::One(chunk),
             Self::Many(chunks) => chunks.push(chunk),
@@ -60,7 +60,7 @@ impl Chunks {
 }
 
 impl BufferedBody {
-    pub fn new<C: Into<SharedBytes>>(chunks: impl IntoIterator<Item = C>) -> Self {
+    pub fn new<C: Into<SharedBuffer>>(chunks: impl IntoIterator<Item = C>) -> Self {
         let mut iter = chunks.into_iter().map(Into::into);
         let chunks = match iter.next() {
             None => Chunks::Empty,
@@ -89,7 +89,7 @@ impl BufferedBody {
 
     // A body of one chunk, built without walking an iterator.
     #[inline]
-    fn one(chunk: SharedBytes) -> Self {
+    fn one(chunk: SharedBuffer) -> Self {
         let length = u64::try_from(chunk.len()).ok();
         Self {
             chunks: Chunks::One(chunk),
@@ -101,13 +101,13 @@ impl BufferedBody {
     }
 
     /// All original chunks, including data already read.
-    pub fn chunks(&self) -> &[SharedBytes] {
+    pub fn chunks(&self) -> &[SharedBuffer] {
         self.chunks.as_slice()
     }
 
     /// Read immediately available memory without scheduling an operation:
     /// the rest of the next chunk.
-    pub fn read_chunk(&mut self) -> Option<SharedBytes> {
+    pub fn read_chunk(&mut self) -> Option<SharedBuffer> {
         let chunk = self.chunks.as_slice().get(self.index)?.range(self.offset..);
         self.index += 1;
         self.offset = 0;
@@ -129,7 +129,7 @@ impl BufferedBody {
     /// read has reported the end or the body was closed, after which the
     /// chunk is refused with [`BodyError::Closed`], since a body's end is
     /// final; rewinding or clearing the body allows writes again.
-    pub fn write(&mut self, chunk: impl Into<SharedBytes>) -> Result<(), BodyError> {
+    pub fn write(&mut self, chunk: impl Into<SharedBuffer>) -> Result<(), BodyError> {
         if self.ended {
             return Err(BodyError::Closed);
         }
@@ -164,7 +164,7 @@ impl BufferedBody {
     // Give up to `limit` bytes of the next nonempty chunk to the buffer,
     // reporting the end with the last, as every read does.
     #[inline]
-    fn fill(&mut self, buffer: &mut BodyBuffer, limit: usize) -> Read {
+    fn fill(&mut self, buffer: &mut BufferList, limit: usize) -> Read {
         if self.ended {
             return Read::ended();
         }
@@ -221,7 +221,7 @@ macro_rules! from_chunk {
     };
 }
 
-from_chunk!(SharedBytes, Vec<u8>, String, &'static [u8], &'static str);
+from_chunk!(SharedBuffer, Vec<u8>, String, &'static [u8], &'static str);
 
 impl<const N: usize> From<&'static [u8; N]> for BufferedBody {
     #[inline]
@@ -264,7 +264,7 @@ impl ReadableBody for BufferedBody {
 
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<Read, Cancelled> {
@@ -274,7 +274,7 @@ impl ReadableBody for BufferedBody {
 
     fn try_read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         limit: usize,
     ) -> Result<Option<Read>, Cancelled> {
         Ok(Some(self.fill(buffer, limit)))

@@ -25,7 +25,7 @@ use std::{
     str,
 };
 
-use base_http::body::{BodyBuffer, Read as BodyRead, ReadableBody, StreamBuffer};
+use base_http::body::{BufferList, Read as BodyRead, ReadableBody, StreamBuffer};
 use base_scheduler::Cancellation;
 use tungstenite::protocol::{Role as TheirRole, WebSocket, WebSocketConfig};
 
@@ -59,11 +59,9 @@ fn close(close: Option<&CloseFrame<'_>>) -> Seen {
 struct Kept(Vec<(OwnedMessage, Option<Vec<u8>>)>);
 
 thread_local! {
-    // Messages kept by sharing their payload where it arrived: with no
-    // header before it, short enough to be copied when sent; with the header
-    // written before it; sent after the header and first bytes kept apart;
-    // and, never, both.
-    static SHARED: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+    // Messages kept by sharing their payload where it arrived: short enough
+    // to be copied when sent, and given after the header when sent.
+    static SHARED: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
 impl Kept {
@@ -76,8 +74,7 @@ impl Kept {
         assert_eq!(owned, message);
         sent(&owned, message);
         // Built again from its own bytes, as an application builds what it
-        // broadcasts: equal, received as it was, and, large, held with the
-        // header a server sends it with, so that it is sent as one piece.
+        // broadcasts: equal, and received as it was.
         if let Some(bytes) = &payload {
             let built = match message {
                 Message::Text(_) => Message::Text(Text::from(utf8(
@@ -91,42 +88,38 @@ impl Kept {
             let built = built.into_owned();
             assert_eq!(built, message);
             sent(&built, message);
-            // And adopted, as an application adopts its own buffer.
+            // And adopted, as an application adopts its own buffer: without
+            // a copy from 512 bytes, and copied below.
+            let own = bytes.clone();
+            let at = own.as_ptr();
             let adopted = match message {
                 Message::Text(_) => Some(OwnedMessage::text(
-                    String::from_utf8(bytes.clone()).expect("checked text"),
+                    String::from_utf8(own).expect("checked text"),
                 )),
-                Message::Binary(_) => Some(OwnedMessage::binary(bytes.clone())),
+                Message::Binary(_) => Some(OwnedMessage::binary(own)),
                 _ => None,
             };
             if let Some(adopted) = adopted {
                 assert_eq!(adopted, message);
                 sent(&adopted, message);
-                let kind = adopted.kind().expect("a data message");
                 assert_eq!(
-                    adopted.apart(kind).is_some(),
-                    bytes.len() > crate::session::GIVEN_COPIED
+                    adopted.payload().map(<[u8]>::as_ptr) == Some(at),
+                    bytes.len() >= 512
                 );
             }
-            let framed = built.shared().1 != 0;
-            assert_eq!(
-                framed,
-                built.kind().is_some() && bytes.len() > crate::session::GIVEN_COPIED
-            );
         }
-        // Counted when shared where it arrived, with the header before it
-        // or kept apart, so that tests can tell the oracle reached sharing.
+        // Counted when shared where it arrived, short or given after the
+        // header when sent, so that tests can tell the oracle reached sharing.
         let at = |payload: Option<&[u8]>| {
             payload
                 .filter(|bytes| !bytes.is_empty())
                 .map(<[u8]>::as_ptr)
         };
         if at(owned.payload()).is_some() && at(owned.payload()) == at(message.payload()) {
-            let (_, framed) = owned.shared();
-            let apart = owned.kind().and_then(|kind| owned.apart(kind)).is_some();
+            let given = owned.shared().len() > crate::session::GIVEN_COPIED;
             SHARED.with(|shared| {
                 let mut counts = shared.get();
-                counts[usize::from(framed != 0) + 2 * usize::from(apart)] += 1;
+                counts[usize::from(given)] += 1;
                 shared.set(counts);
             });
         }
@@ -163,8 +156,19 @@ fn sent(message: &impl Sendable, borrowed: Message<'_>) {
         (Role::Server, Role::Client, None),
         (Role::Client, Role::Server, Some([7, 1, 8, 2])),
     ] {
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         session::write_message(&mut Encoder::new(from), message, mask, &mut buffer);
+        // A server gives a large owned payload where the message holds it,
+        // after the header, without a copy.
+        if let Some(owned) = message.owned(crate::wire::message::Token(()))
+            && mask.is_none()
+            && owned.kind().is_some()
+            && owned.shared().len() > crate::session::GIVEN_COPIED
+        {
+            let at = owned.shared().as_ptr();
+            assert_eq!(buffer.segments().count(), 2);
+            assert_eq!(buffer.segments().nth(1).map(<[u8]>::as_ptr), Some(at));
+        }
         let wire: Vec<u8> = buffer.segments().flatten().copied().collect();
         let mut decoder = Decoder::new(to)
             .with_message_size_limit(usize::MAX)
@@ -278,7 +282,7 @@ enum Harm {
 }
 
 impl Fed {
-    fn fill(&mut self, buffer: &mut BodyBuffer) -> BodyRead {
+    fn fill(&mut self, buffer: &mut BufferList) -> BodyRead {
         let bytes = std::mem::take(&mut self.bytes);
         let size = bytes.len();
         if self.gives {
@@ -313,7 +317,7 @@ impl ReadableBody for Fed {
 
     async fn read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _: usize,
         _: &Cancellation,
     ) -> Result<BodyRead, io::Error> {
@@ -333,7 +337,7 @@ impl ReadableBody for Fed {
 
     fn try_read(
         &mut self,
-        buffer: &mut BodyBuffer,
+        buffer: &mut BufferList,
         _: usize,
     ) -> Result<Option<BodyRead>, io::Error> {
         Ok(Some(self.fill(buffer)))
@@ -1228,9 +1232,8 @@ mod tests {
     #[test]
     fn a_large_message_assembled_at_the_front_is_kept_and_sent() {
         // In fragments with nothing before them, so that kept, its payload is
-        // shared without a header before it, and sent with its header and
-        // first bytes kept apart; then again after a message, which leaves
-        // room for the header before it.
+        // shared at the input's front, and sent after its header; then again
+        // after a message.
         let payload: Vec<u8> = (0..2048).map(|index| (index % 251) as u8).collect();
         let pieces: Vec<&[u8]> = payload.chunks(512).collect();
         let fragments = [
@@ -1256,12 +1259,10 @@ mod tests {
 
     #[test]
     fn the_decoders_agree_on_large_messages_and_share_them() {
-        // The oracle reaches every way of sharing a kept message: without the
-        // header before it, as a message assembled at the input's front is,
-        // and short enough to be copied when sent; with the header written
-        // before it; and sent after a block of the header and first bytes
-        // kept apart, which a message of up to 2049 bytes is whole in.
-        SHARED.with(|shared| shared.set([0; 4]));
+        // The oracle reaches both ways of sending a message kept by sharing
+        // it: short enough to be copied when sent, and given after the
+        // header.
+        SHARED.with(|shared| shared.set([0; 2]));
         // Messages large enough to be fenced, and so shared where they
         // arrived when kept: in one frame, and in fragments with a ping
         // between them and a character split between two.
@@ -1297,11 +1298,7 @@ mod tests {
         }
         a_large_message_assembled_at_the_front_is_kept_and_sent();
         let counts = SHARED.with(|shared| shared.get());
-        assert!(
-            counts[0] > 0 && counts[1] > 0 && counts[2] > 0,
-            "{counts:?}"
-        );
-        assert_eq!(counts[3], 0);
+        assert!(counts[0] > 0 && counts[1] > 0, "{counts:?}");
     }
 
     #[test]
@@ -1309,49 +1306,48 @@ mod tests {
         // The hostile target's seeds that turn checking on during a message
         // and keep messages large enough to be shared, as the fuzzer starts:
         // what arrived unchecked stays so, what follows is checked, failing
-        // on text that is not UTF-8, and large messages kept are shared with
-        // the header before them, or after the block kept apart.
+        // on text that is not UTF-8, and large messages kept are shared.
         use crate::wire::CloseCode;
-        let seeds: [(&[u8], Option<CloseCode>, bool, usize); 5] = [
+        let seeds: [(&[u8], Option<CloseCode>, bool, bool); 5] = [
             (
                 include_bytes!("../fuzz/seeds/hostile/checking-turned-on-during-a-message"),
                 Some(CloseCode::INVALID_DATA),
                 false,
-                4,
+                false,
             ),
             (
                 include_bytes!("../fuzz/seeds/hostile/checking-turned-on-after-batches"),
                 Some(CloseCode::INVALID_DATA),
                 false,
-                4,
+                false,
             ),
             (
                 include_bytes!("../fuzz/seeds/hostile/large-kept-checking-turned-on"),
                 None,
                 true,
-                1,
+                true,
             ),
             (
                 include_bytes!("../fuzz/seeds/hostile/large-kept"),
                 None,
                 true,
-                1,
+                true,
             ),
             (
                 include_bytes!("../fuzz/seeds/hostile/large-kept-at-the-front"),
                 None,
                 false,
-                2,
+                true,
             ),
         ];
         for (seed, failed, checked, shared) in seeds {
-            SHARED.with(|counts| counts.set([0; 4]));
+            SHARED.with(|counts| counts.set([0; 2]));
             let run = hostile(seed);
             let counts = SHARED.with(|counts| counts.get());
             assert_eq!(run.failed, failed, "{run:?}");
             assert_eq!(run.checked > 0, checked, "{run:?}");
-            if shared < 4 {
-                assert!(counts[shared] > 0, "{counts:?}");
+            if shared {
+                assert!(counts[1] > 0, "{counts:?}");
             }
         }
     }

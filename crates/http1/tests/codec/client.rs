@@ -8,7 +8,7 @@ use crate::{
 use base_http::{
     Fields, InterimResponses, Method, Protocol, Request, RequestMetadata, ResponseMetadata,
     Version,
-    body::{BodyBuffer, BodyReader, BufferedBody, End, Read, ReadableBody},
+    body::{BodyReader, BufferList, BufferedBody, End, Read, ReadableBody},
 };
 use base_http1::{Error, Options, RequestWriter, ResponseReader};
 use base_scheduler::{
@@ -158,8 +158,8 @@ fn not_active(result: Result<(), Error>) -> bool {
 }
 
 // A buffer holding `bytes`, as a producer writes data.
-fn data(bytes: &[u8]) -> BodyBuffer {
-    BodyBuffer::from(bytes.to_vec())
+fn data(bytes: &[u8]) -> BufferList {
+    BufferList::from(bytes.to_vec())
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn the_body_length_overrides_a_contradicted_typed_declaration() {
             .await
             .unwrap();
         producer
-            .write(&mut BodyBuffer::new(), trailer(), &Cancellation::never())
+            .write(&mut BufferList::new(), trailer(), &Cancellation::never())
             .await
             .unwrap();
         let mut post = Request::new(Method::POST, "/", body);
@@ -413,7 +413,7 @@ fn imperative_writes_send_from_the_buffer_when_nothing_is_batched() {
         let (mut writer, output) = request_writer();
         writer.begin_request(&metadata, &never).await.unwrap();
         let (head, writes) = (output.bytes(), output.writes());
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         buffer.extend(b"hello");
         writer.write(&mut buffer, None, &never).await.unwrap();
         assert!(buffer.is_empty());
@@ -421,10 +421,10 @@ fn imperative_writes_send_from_the_buffer_when_nothing_is_batched() {
             .write(&mut data(b"given"), None, &never)
             .await
             .unwrap();
-        let mut plain = BodyBuffer::new();
+        let mut plain = BufferList::new();
         plain.extend(b"plain");
         writer.write(&mut plain, None, &never).await.unwrap();
-        let mut last = BodyBuffer::new();
+        let mut last = BufferList::new();
         last.extend(b"last");
         writer
             .write(&mut last, Some(End::default()), &never)
@@ -445,7 +445,7 @@ fn imperative_writes_send_from_the_buffer_when_nothing_is_batched() {
             .write(&mut data(b"given"), None, &never)
             .await
             .unwrap();
-        let mut owned = BodyBuffer::new();
+        let mut owned = BufferList::new();
         owned.extend(b"owned");
         writer
             .write(&mut owned, Some(End::default()), &never)
@@ -457,7 +457,7 @@ fn imperative_writes_send_from_the_buffer_when_nothing_is_batched() {
 
         // Its end is checked once its last data is sent.
         writer.begin_request(&metadata, &never).await.unwrap();
-        let mut short = BodyBuffer::new();
+        let mut short = BufferList::new();
         short.extend(b"short");
         assert!(matches!(
             writer.write(&mut short, Some(End::default()), &never).await,
@@ -474,7 +474,7 @@ fn http_10_requests_send_known_length_bodies_and_drop_their_trailers() {
         let (body, mut producer) = BodyReader::with_length(64, 4, 2);
         producer.write_all(b"hi", &never).await.unwrap();
         producer
-            .write(&mut BodyBuffer::new(), trailer(), &never)
+            .write(&mut BufferList::new(), trailer(), &never)
             .await
             .unwrap();
         assert!(body.may_have_trailers());
@@ -518,7 +518,7 @@ fn http_10_requests_send_known_length_bodies_and_drop_their_trailers() {
         writer.begin_request(&metadata, &never).await.unwrap();
         writer.write(&mut data(b"hi"), None, &never).await.unwrap();
         writer
-            .write(&mut BodyBuffer::new(), trailer(), &never)
+            .write(&mut BufferList::new(), trailer(), &never)
             .await
             .unwrap();
         assert_eq!(
@@ -537,7 +537,7 @@ fn http_11_requests_of_known_length_drop_their_trailers() {
         let (body, mut producer) = BodyReader::with_length(64, 4, 2);
         producer.write_all(b"hi", &never).await.unwrap();
         producer
-            .write(&mut BodyBuffer::new(), trailer(), &never)
+            .write(&mut BufferList::new(), trailer(), &never)
             .await
             .unwrap();
         let mut post = Request::new(Method::POST, "/", body);
@@ -559,7 +559,7 @@ fn http_11_requests_of_known_length_drop_their_trailers() {
         writer.begin_request(&metadata, &never).await.unwrap();
         writer.write(&mut data(b"hi"), None, &never).await.unwrap();
         writer
-            .write(&mut BodyBuffer::new(), trailer(), &never)
+            .write(&mut BufferList::new(), trailer(), &never)
             .await
             .unwrap();
         assert_eq!(
@@ -582,7 +582,7 @@ fn http_11_requests_of_known_length_drop_their_trailers() {
         let forbidden = Some(End::with_trailers(fields(&[("content-length", b"2")])));
         assert!(
             writer
-                .write(&mut BodyBuffer::new(), forbidden, &never)
+                .write(&mut BufferList::new(), forbidden, &never)
                 .await
                 .is_err()
         );
@@ -594,7 +594,7 @@ fn http_11_requests_of_known_length_drop_their_trailers() {
         writer.begin_request(&metadata, &never).await.unwrap();
         writer.write(&mut data(b"hi"), None, &never).await.unwrap();
         writer
-            .write(&mut BodyBuffer::new(), trailer(), &never)
+            .write(&mut BufferList::new(), trailer(), &never)
             .await
             .unwrap();
         assert!(
@@ -816,7 +816,7 @@ fn failed_request_heads_never_accept_body_writes() {
         assert!(not_active(
             writer
                 .write(
-                    &mut BodyBuffer::new(),
+                    &mut BufferList::new(),
                     Some(End::default()),
                     &Cancellation::never()
                 )
@@ -887,7 +887,7 @@ fn imperative_request_writes_require_an_active_flushed_body() {
         assert!(not_active(
             writer
                 .write(
-                    &mut BodyBuffer::new(),
+                    &mut BufferList::new(),
                     Some(End::default()),
                     &Cancellation::never()
                 )
@@ -1116,7 +1116,7 @@ fn input_failures_are_reported_for_heads_and_tunnels() {
             .read_response(&connect, &mut observer(), &never)
             .await
             .unwrap();
-        let mut buffer = BodyBuffer::new();
+        let mut buffer = BufferList::new();
         let next = response
             .body
             .read(&mut buffer, usize::MAX, &never)
@@ -1266,7 +1266,7 @@ fn detached_response_bodies_read_through_their_reader() {
             assert_eq!(body.length(), length);
             assert_eq!(body.may_have_trailers(), trailers);
             assert!(!body.is_empty());
-            let mut buffer = BodyBuffer::new();
+            let mut buffer = BufferList::new();
             // A cancelled read takes nothing.
             let cancelled = Cancellation::new();
             cancelled.cancel();
@@ -1309,7 +1309,7 @@ fn detached_bodies_read_with_another_reader_panic() {
             .await
             .unwrap();
         let mut other = response_reader(response);
-        let _ = other.try_read_body(&mut body, &mut BodyBuffer::new(), usize::MAX);
+        let _ = other.try_read_body(&mut body, &mut BufferList::new(), usize::MAX);
     });
 }
 
@@ -1326,7 +1326,7 @@ fn unfinished_detached_response_bodies_abandon_their_exchange() {
                 .unwrap();
             if close {
                 body.close();
-                let mut buffer = BodyBuffer::new();
+                let mut buffer = BufferList::new();
                 let next = reader
                     .read_body(&mut body, &mut buffer, usize::MAX, &never)
                     .await

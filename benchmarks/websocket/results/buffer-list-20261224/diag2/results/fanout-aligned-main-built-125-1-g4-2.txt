@@ -1,0 +1,7 @@
+# started on Thu Dec 24 15:28:32 2026
+
+2067893188,,cycles,511697969,100.00,,
+7440408146,,instructions,511697969,100.00,,
+3863562,,rs_events.empty_cycles,511697969,100.00,,
+1679514247,,uops_dispatched_port.port_4,511697969,100.00,,
+553,,mem_inst_retired.stlb_miss_stores,511697969,100.00,,
