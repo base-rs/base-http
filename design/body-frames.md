@@ -21,7 +21,7 @@ In plain terms: a body used to hand out data as owned chunks, and a consumer tha
 
 ## Requirement
 
-The interface below is as it was decided on 2026-12-09 to 2026-12-14, with base-http's `BodyBuffer` and base-buffer's `SharedBytes` and `SharedBytesList`, which keep their names in this note's dated sections; since 2026-12-24 the buffer is base-buffer's `BufferList`, which keeps own data anywhere among the shared data rather than always after it, with `SharedBuffer` for `SharedBytes`, as [`BufferList`, own data anywhere](#bufferlist-own-data-anywhere) records.
+The interface below is as it was decided on 2026-12-09 to 2026-12-14, with base-http's `BodyBuffer` and base-buffer's `SharedBytes` and `SharedBytesList`, which keep their names in this note's dated sections; since 2026-12-24 the buffer is base-buffer's `BufferList`, which keeps own data anywhere among the shared data rather than always after it, with `SharedBuffer` for `SharedBytes`, as [`BufferList`, own data anywhere](#bufferlist-own-data-anywhere) records. Since 2026-12-25, the buffer model's step 2, pooled storage is taken with `with_provider(impl Provider)` in place of `with_pool(HeapBufferPool)`, base-scheduler's `HeapBufferPool` being one provider.
 
 ### The body buffer
 
