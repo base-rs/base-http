@@ -1481,7 +1481,7 @@ mod tests {
         let waker = std::task::Waker::noop();
         let mut context = std::task::Context::from_waker(waker);
         {
-            let mut read = Box::pin(session::read(&mut decoder, &mut body, &never));
+            let mut read = std::pin::pin!(session::read(&mut decoder, &mut body, &never));
             assert!(read.as_mut().poll(&mut context).is_pending());
             assert!(read.as_mut().poll(&mut context).is_ready());
         }
@@ -1492,7 +1492,7 @@ mod tests {
         // Read again, without waiting.
         body.bytes = frame(Role::Client, 0x81, b"again");
         {
-            let mut read = Box::pin(session::read(&mut decoder, &mut body, &never));
+            let mut read = std::pin::pin!(session::read(&mut decoder, &mut body, &never));
             assert!(read.as_mut().poll(&mut context).is_ready());
         }
         assert_eq!(
