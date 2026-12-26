@@ -4,6 +4,10 @@
 // The client ends its output within its close time whenever it closes a
 // connection, over plain TCP and TLS, so a server that has stopped reading
 // cannot hold the close, and a server that reads still sees the end.
+//
+// The tests bound how long a close takes by the wall clock, so they are their
+// own target, apart from the client suite's other tests, which would otherwise
+// run beside them and could delay them past the bounds.
 use base_http::{Method, Request, Status, body::EmptyBody};
 use base_http_client::{Client, Endpoint, Options};
 use base_http_fixtures::body::payload;

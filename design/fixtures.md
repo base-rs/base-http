@@ -36,7 +36,7 @@ Rust has no asynchronous destructor, so a fixture which leaves teardown to the t
 
 ### Validation
 
-`crates/fixtures/tests/context.rs` exercises a test panic, a test timeout, a forced teardown, a server failure and a raw peer panic, and checks each is reported.
+`crates/fixtures/tests/fixtures/context.rs` exercises a test panic, a test timeout, a forced teardown, a server failure and a raw peer panic, and checks each is reported.
 
 ## Spawned connection context
 
@@ -54,7 +54,7 @@ The roadmap's M6 requires the same scenarios to pass in the spawned mode as in t
 
 ### Validation
 
-Run the client's protocol suites in their `*_scope` modules. `crates/client/tests/placement.rs` checks that the spawned mode's connections progress on more than one worker on each side, that a panicking connection is counted as failed, and that `Server::run` returns only after a held connection has retired.
+Run the client's protocol suites in their `*_scope` modules. `crates/client/tests/client/placement.rs` checks that the spawned mode's connections progress on more than one worker on each side, that a panicking connection is counted as failed, and that `Server::run` returns only after a held connection has retired.
 
 ## Spawned server context
 
@@ -74,7 +74,7 @@ Run the client's protocol suites in their `*_scope` modules. `crates/client/test
 
 ### Validation
 
-Inspect the private spawn: its task calls only `Server::run`, and the change leaves `crates/server/src` untouched. Check that `crates/fixtures/src/lib.rs` exports no `Arc`-based or spawned-server type. `crates/fixtures/tests/spawned.rs` covers the following, and checks how each is reported:
+Inspect the private spawn: its task calls only `Server::run`, and the change leaves `crates/server/src` untouched. Check that `crates/fixtures/src/lib.rs` exports no `Arc`-based or spawned-server type. `crates/fixtures/tests/fixtures/spawned.rs` covers the following, and checks how each is reported:
 
 - a spawned server serving a client and a raw peer;
 - an application shared with the server;
@@ -101,7 +101,7 @@ Peers that share the implementation's codec can hide a shared bug. Unbounded blo
 
 ### Validation
 
-Inspect peer construction for timeouts and the explicit blocking reset. Search tests built on the fixtures for `thread::sleep`. `crates/fixtures/tests/acknowledgement.rs` shows, on Linux and macOS, that a bounded wait expires while a peer leaves data unread, and that `wait_acknowledged` returns once the peer reads the data and the FIN. A loopback peer acknowledges a FIN as soon as it arrives, so no test can hold the window in which only the FIN is unacknowledged. Linux counts the FIN in the same queue as the data, but the separate connection-state check macOS needs is justified by inspection, not by a test. `crates/fixtures/tests/raw.rs` streams `DUPLEX_BODY` up and down at the same time through a split peer. It also shows that a sequential upload on one thread stalls until its write timeout; that upload declares 1 GiB, far more than any socket buffers, so the stall does not depend on the host's buffer sizes.
+Inspect peer construction for timeouts and the explicit blocking reset. Search tests built on the fixtures for `thread::sleep`. `crates/fixtures/tests/fixtures/acknowledgement.rs` shows, on Linux and macOS, that a bounded wait expires while a peer leaves data unread, and that `wait_acknowledged` returns once the peer reads the data and the FIN. A loopback peer acknowledges a FIN as soon as it arrives, so no test can hold the window in which only the FIN is unacknowledged. Linux counts the FIN in the same queue as the data, but the separate connection-state check macOS needs is justified by inspection, not by a test. `crates/fixtures/tests/fixtures/raw.rs` streams `DUPLEX_BODY` up and down at the same time through a split peer. It also shows that a sequential upload on one thread stalls until its write timeout; that upload declares 1 GiB, far more than any socket buffers, so the stall does not depend on the host's buffer sizes.
 
 ## Behaviour suites
 
@@ -115,8 +115,8 @@ Each new engine or body type should be checked against one shared definition of 
 
 ### Scope
 
-`crates/fixtures/src/protocol.rs`, `crates/fixtures/src/body.rs`, `crates/client/tests/protocol.rs` and `tests/body/contract.rs`.
+`crates/fixtures/src/protocol.rs`, `crates/fixtures/src/body.rs`, `crates/client/tests/client/protocol.rs` and `tests/body/contract.rs`.
 
 ### Validation
 
-Check that the suites are applied as stated. `crates/fixtures/tests/protocol.rs` runs every protocol case against an application sabotaged on that case's route and requires the failure message of the assertion the case exists for, and runs the trailer cases over HTTP/1.0 against an application which reports a dropped request trailer or sends the response trailer as data. The sabotaged `/duplex-chunked` route echoes with the request's length, so `duplex_chunked_stream` fails on the echo's framing over HTTP/1.1 and, in `duplex_chunked_stream_http10`, over HTTP/1.0. `duplex_stream_reframed` and `duplex_stream_reframed_http10` answer `/duplex` with an echo of unknown length which may have trailers, and `duplex_stream` fails on the echo's framing over each version. `crates/fixtures/tests/body.rs` runs every body assertion against a body with the corresponding fault and requires the expected failure. `the_duplex_stream_stalls_against_a_buffering_server` in `crates/fixtures/tests/protocol.rs` shows that `duplex_stream` cannot pass against a server which reads the whole request before replying; `duplex_chunked_stream` shares its windowed exchange. `a_sequential_duplex_stream_stalls` shows that a client which uploads a 1 GiB request before reading the echo stalls: it samples the bytes written 250 ms and 500 ms after the call starts and requires that the upload made no progress between them, so the window is not what makes a sequential exchange fail, and a client which keeps uploading does not pass.
+Check that the suites are applied as stated. `crates/fixtures/tests/fixtures/protocol.rs` runs every protocol case against an application sabotaged on that case's route and requires the failure message of the assertion the case exists for, and runs the trailer cases over HTTP/1.0 against an application which reports a dropped request trailer or sends the response trailer as data. The sabotaged `/duplex-chunked` route echoes with the request's length, so `duplex_chunked_stream` fails on the echo's framing over HTTP/1.1 and, in `duplex_chunked_stream_http10`, over HTTP/1.0. `duplex_stream_reframed` and `duplex_stream_reframed_http10` answer `/duplex` with an echo of unknown length which may have trailers, and `duplex_stream` fails on the echo's framing over each version. `crates/fixtures/tests/fixtures/body.rs` runs every body assertion against a body with the corresponding fault and requires the expected failure. `the_duplex_stream_stalls_against_a_buffering_server` in `crates/fixtures/tests/fixtures/protocol.rs` shows that `duplex_stream` cannot pass against a server which reads the whole request before replying; `duplex_chunked_stream` shares its windowed exchange. `a_sequential_duplex_stream_stalls` shows that a client which uploads a 1 GiB request before reading the echo stalls: it samples the bytes written 250 ms and 500 ms after the call starts and requires that the upload made no progress between them, so the window is not what makes a sequential exchange fail, and a client which keeps uploading does not pass.

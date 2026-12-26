@@ -3,7 +3,10 @@
 
 use crate::{
     observer,
-    support::{Input, Segments, collect, failing_input, input, is_invalid, is_io},
+    support::{
+        Input, Segments, collect, failing_input, input, is_invalid, is_io, response_reader,
+        unsupported,
+    },
 };
 use base_http::{
     Fields, InterimResponses, Method, Protocol, Request, RequestMetadata, ResponseMetadata,
@@ -19,10 +22,6 @@ use std::{
     io::{self, IoSlice},
     sync::{Arc, Mutex},
 };
-
-fn unsupported<T>() -> OperationResult<T> {
-    Err(io::Error::from(io::ErrorKind::Unsupported).into())
-}
 
 fn broken<T>() -> OperationResult<T> {
     Err(io::Error::from(io::ErrorKind::BrokenPipe).into())
@@ -897,12 +896,8 @@ fn imperative_request_writes_require_an_active_flushed_body() {
     });
 }
 
-fn response_reader(bytes: &'static [u8]) -> ResponseReader<Input> {
-    ResponseReader::new(input(bytes, usize::MAX), Options::default()).unwrap()
-}
-
 async fn read_error(bytes: &'static [u8], request: &RequestMetadata) -> Error {
-    let mut reader = response_reader(bytes);
+    let mut reader = response_reader(bytes, usize::MAX);
     let error = match reader
         .read_response(request, &mut observer(), &Cancellation::never())
         .await
@@ -939,7 +934,10 @@ fn invalid_response_connection_options_and_interim_failures_are_errors() {
                 Error::Invalid("invalid connection option")
             ));
         }
-        let mut reader = response_reader(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n");
+        let mut reader = response_reader(
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+            usize::MAX,
+        );
         let mut interim = InterimResponses::new(|_: ResponseMetadata| {
             std::future::ready(Err::<(), _>(io::Error::other("interim handler failed")))
         });
@@ -995,6 +993,7 @@ fn switching_protocols_responses_must_select_an_offered_token() {
         offer.fields = fields(&[("Connection", b"upgrade"), ("Upgrade", b"h2c, h2c/1")]);
         let mut reader = response_reader(
             b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: H2C\r\n\r\nraw",
+            usize::MAX,
         );
         let response = reader
             .read_response(&offer, &mut observer(), &Cancellation::never())
@@ -1159,12 +1158,12 @@ fn idle_probes_keep_waiting_input_and_reject_anything_else() {
         segments.push(b"HTTP/1.1 408 Request Timeout\r\n\r\n");
         assert!(!reader.probe_viable());
         assert!(!reader.is_reusable());
-        let mut reader = response_reader(b"HTTP/1.1 204 No Content\r\n\r\nX");
+        let mut reader = response_reader(b"HTTP/1.1 204 No Content\r\n\r\nX", usize::MAX);
         complete(&mut reader).await;
         assert!(!reader.probe_viable());
 
         // A peer close or a failed read ends reuse.
-        let mut reader = response_reader(b"HTTP/1.1 204 No Content\r\n\r\n");
+        let mut reader = response_reader(b"HTTP/1.1 204 No Content\r\n\r\n", usize::MAX);
         complete(&mut reader).await;
         assert!(!reader.probe_viable());
         let mut reader = ResponseReader::new(
@@ -1176,11 +1175,15 @@ fn idle_probes_keep_waiting_input_and_reject_anything_else() {
         assert!(!reader.probe_viable());
 
         // Inputs that already prohibit reuse are not viable.
-        let mut reader = response_reader(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+        let mut reader = response_reader(
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+            usize::MAX,
+        );
         complete(&mut reader).await;
         assert!(!reader.probe_viable());
         let get = RequestMetadata::new(Method::GET);
-        let mut reader = response_reader(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n");
+        let mut reader =
+            response_reader(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n", usize::MAX);
         let response = reader
             .read_response(&get, &mut observer(), &Cancellation::never())
             .await
@@ -1211,7 +1214,7 @@ fn only_chunked_response_bodies_may_have_trailers() {
                 true,
             ),
         ] {
-            let mut reader = response_reader(bytes);
+            let mut reader = response_reader(bytes, usize::MAX);
             let mut response = reader
                 .read_response(&get(), &mut observer(), &never)
                 .await
@@ -1232,7 +1235,7 @@ fn closing_either_client_lane_ends_its_use() {
         let (mut writer, _) = request_writer();
         writer.close().await.unwrap();
         assert!(!writer.is_reusable());
-        let mut reader = response_reader(b"HTTP/1.1 204 No Content\r\n\r\n");
+        let mut reader = response_reader(b"HTTP/1.1 204 No Content\r\n\r\n", usize::MAX);
         reader.close().await.unwrap();
         assert!(!reader.is_reusable());
     });
@@ -1257,7 +1260,7 @@ fn detached_response_bodies_read_through_their_reader() {
             ),
         ] {
             let bytes: &'static [u8] = Box::leak(bytes.to_vec().into_boxed_slice());
-            let mut reader = response_reader(bytes);
+            let mut reader = response_reader(bytes, usize::MAX);
             let (metadata, mut body) = reader
                 .read_response_detached(&get(), &mut observer(), &never)
                 .await
@@ -1303,12 +1306,12 @@ fn detached_bodies_read_with_another_reader_panic() {
     block_on(async {
         let never = Cancellation::never();
         let response = &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"[..];
-        let mut reader = response_reader(response);
+        let mut reader = response_reader(response, usize::MAX);
         let (_, mut body) = reader
             .read_response_detached(&get(), &mut observer(), &never)
             .await
             .unwrap();
-        let mut other = response_reader(response);
+        let mut other = response_reader(response, usize::MAX);
         let _ = other.try_read_body(&mut body, &mut BufferList::new(), usize::MAX);
     });
 }
@@ -1319,7 +1322,10 @@ fn unfinished_detached_response_bodies_abandon_their_exchange() {
     block_on(async {
         let never = Cancellation::never();
         for close in [false, true] {
-            let mut reader = response_reader(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe");
+            let mut reader = response_reader(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe",
+                usize::MAX,
+            );
             let (_, mut body) = reader
                 .read_response_detached(&get(), &mut observer(), &never)
                 .await

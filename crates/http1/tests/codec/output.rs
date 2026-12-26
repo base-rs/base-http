@@ -1,7 +1,9 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::support::{exchange, failing_output, is_invalid, is_io, output, unflushable_output};
+use crate::support::{
+    GET, HEAD, exchange, failing_output, is_invalid, is_io, output, unflushable_output,
+};
 use base_http::{
     Fields, InterimHandler, Protocol, Response, ResponseMetadata, Status, Version,
     body::{BufferList, BufferedBody, Read, ReadableBody},
@@ -11,7 +13,6 @@ use base_scheduler::Cancellation;
 use futures_lite::future::{block_on, yield_now};
 use std::{collections::VecDeque, io};
 
-const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
 const GET_10: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
 const UPGRADE: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n";
 
@@ -456,7 +457,6 @@ fn invalid_interim_responses_are_rejected_before_any_output() {
 // HEAD, 204 and 304 responses never carry a body, so a body that may have trailers leaves them without framing.
 #[test]
 fn bodyless_responses_skip_the_trailer_rule() {
-    const HEAD: &[u8] = b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n";
     for (request, status, expected) in [
         (HEAD, Status::OK, "HTTP/1.1 200 OK\r\n\r\n"),
         (GET, Status::NO_CONTENT, "HTTP/1.1 204 No Content\r\n\r\n"),

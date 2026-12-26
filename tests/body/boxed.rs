@@ -1,6 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+use super::support::require_send;
 use base_http::body::{
     BoxedBody, BufferList, BufferedBody, DynReadableBody, End, Read, ReadableBody,
 };
@@ -64,9 +65,6 @@ fn a_borrowed_erased_body_reads_as_the_body_it_hides() {
 
 #[test]
 fn an_erased_read_is_boxed_and_sendable() {
-    fn require_send<T: Send>(value: T) -> T {
-        value
-    }
     let mut body = hello();
     let body: &mut dyn DynReadableBody<Error = Cancelled> = &mut body;
     let mut buffer = BufferList::new();

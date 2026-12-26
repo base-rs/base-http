@@ -37,7 +37,7 @@ time = 2018-11-15T14:29:16+13:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "tests/method.rs"
+path = "tests/messages/method.rs"
 time = 2018-11-15T14:29:16+13:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
@@ -64,17 +64,17 @@ time = 2019-05-22T16:25:48+12:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "tests/messages.rs"
+path = "tests/messages/main.rs"
 time = 2019-05-22T16:25:48+12:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "tests/request.rs"
+path = "tests/messages/request.rs"
 time = 2019-05-22T16:25:48+12:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "tests/status.rs"
+path = "tests/messages/status.rs"
 time = 2019-05-22T16:25:48+12:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
@@ -1414,161 +1414,161 @@ time = 2024-03-10T12:33:00+13:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "crates/hpack/tests/rfc7541.rs"
+path = "crates/hpack/tests/hpack/rfc7541.rs"
 time = 2018-07-27T11:04:44+09:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "crates/hpack/tests/rfc7541.rs"
+path = "crates/hpack/tests/hpack/rfc7541.rs"
 time = 2024-03-10T12:33:00+13:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "crates/hpack/tests/rfc7541.rs"
+path = "crates/hpack/tests/hpack/rfc7541.rs"
 time = 2024-03-11T19:15:32-07:00
 author = { name = "Maruth Goyal", email = "111023001+maruth-stripe@users.noreply.github.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/hpack_test_case.rs"
+path = "crates/hpack/tests/hpack/hpack_test_case.rs"
 time = 2014-09-22T17:42:22+09:00
 author = { name = "Kaoru Maeda", email = "maeda@lepidum.co.jp" }
 
 [[contribution]]
-path = "crates/hpack/tests/hpack_test_case.rs"
+path = "crates/hpack/tests/hpack/hpack_test_case.rs"
 time = 2014-10-22T07:43:01-07:00
 author = { name = "Ilya Grigorik", email = "ilya@igvita.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/hpack_test_case.rs"
+path = "crates/hpack/tests/hpack/hpack_test_case.rs"
 time = 2015-03-09T09:56:02-07:00
 author = { name = "Tamir Duberstein", email = "tamird@gmail.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/hpack_test_case.rs"
+path = "crates/hpack/tests/hpack/hpack_test_case.rs"
 time = 2016-02-27T10:39:27+07:00
 author = { name = "Kien Nguyen Trung", email = "trungkien2288@gmail.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/hpack_test_case.rs"
+path = "crates/hpack/tests/hpack/hpack_test_case.rs"
 time = 2016-02-27T16:48:16-08:00
 author = { name = "Ilya Grigorik", email = "ilya@igvita.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/hpack_test_case.rs"
+path = "crates/hpack/tests/hpack/hpack_test_case.rs"
 time = 2018-07-27T11:04:44+09:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "crates/hpack/tests/hpack_test_case.rs"
+path = "crates/hpack/tests/hpack/hpack_test_case.rs"
 time = 2024-03-10T12:33:00+13:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "crates/hpack/tests/encoder.rs"
+path = "crates/hpack/tests/hpack/encoder.rs"
 time = 2013-08-04T11:12:06-07:00
 author = { name = "Ilya Grigorik", email = "ilya@igvita.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/encoder.rs"
+path = "crates/hpack/tests/hpack/encoder.rs"
 time = 2014-09-22T17:42:22+09:00
 author = { name = "Kaoru Maeda", email = "maeda@lepidum.co.jp" }
 
 [[contribution]]
-path = "crates/hpack/tests/encoder.rs"
+path = "crates/hpack/tests/hpack/encoder.rs"
 time = 2015-03-09T08:58:31-07:00
 author = { name = "Tamir Duberstein", email = "tamird@gmail.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/encoder.rs"
+path = "crates/hpack/tests/hpack/encoder.rs"
 time = 2015-04-07T20:11:51-07:00
 author = { name = "Ilya Grigorik", email = "ilya@igvita.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/encoder.rs"
+path = "crates/hpack/tests/hpack/encoder.rs"
 time = 2018-01-11T05:51:19+00:00
 author = { name = "Tiago Cardoso", email = "cardoso_tiago@hotmail.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/encoder.rs"
+path = "crates/hpack/tests/hpack/encoder.rs"
 time = 2018-07-23T12:42:28-07:00
 author = { name = "Byron Formwalt", email = "byronformwalt@users.noreply.github.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/encoder.rs"
+path = "crates/hpack/tests/hpack/encoder.rs"
 time = 2018-07-27T11:04:44+09:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "crates/hpack/tests/encoder.rs"
+path = "crates/hpack/tests/hpack/encoder.rs"
 time = 2018-08-15T12:55:21-07:00
 author = { name = "Kenichi Nakamura", email = "kenichi.nakamura@gmail.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/encoder.rs"
+path = "crates/hpack/tests/hpack/encoder.rs"
 time = 2019-03-04T22:05:20-08:00
 author = { name = "Jingyi Chen", email = "chejingy@amazon.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/encoder.rs"
+path = "crates/hpack/tests/hpack/encoder.rs"
 time = 2024-03-10T12:33:00+13:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "crates/hpack/tests/decoder.rs"
+path = "crates/hpack/tests/hpack/decoder.rs"
 time = 2018-07-27T11:04:44+09:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "crates/hpack/tests/decoder.rs"
+path = "crates/hpack/tests/hpack/decoder.rs"
 time = 2024-03-10T12:33:00+13:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "crates/hpack/tests/round_trip.rs"
+path = "crates/hpack/tests/hpack/round_trip.rs"
 time = 2013-08-04T11:12:06-07:00
 author = { name = "Ilya Grigorik", email = "ilya@igvita.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/round_trip.rs"
+path = "crates/hpack/tests/hpack/round_trip.rs"
 time = 2014-09-22T17:42:22+09:00
 author = { name = "Kaoru Maeda", email = "maeda@lepidum.co.jp" }
 
 [[contribution]]
-path = "crates/hpack/tests/round_trip.rs"
+path = "crates/hpack/tests/hpack/round_trip.rs"
 time = 2015-03-09T08:58:31-07:00
 author = { name = "Tamir Duberstein", email = "tamird@gmail.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/round_trip.rs"
+path = "crates/hpack/tests/hpack/round_trip.rs"
 time = 2015-04-07T20:11:51-07:00
 author = { name = "Ilya Grigorik", email = "ilya@igvita.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/round_trip.rs"
+path = "crates/hpack/tests/hpack/round_trip.rs"
 time = 2018-01-11T05:51:19+00:00
 author = { name = "Tiago Cardoso", email = "cardoso_tiago@hotmail.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/round_trip.rs"
+path = "crates/hpack/tests/hpack/round_trip.rs"
 time = 2018-07-23T12:42:28-07:00
 author = { name = "Byron Formwalt", email = "byronformwalt@users.noreply.github.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/round_trip.rs"
+path = "crates/hpack/tests/hpack/round_trip.rs"
 time = 2018-07-27T11:04:44+09:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
 
 [[contribution]]
-path = "crates/hpack/tests/round_trip.rs"
+path = "crates/hpack/tests/hpack/round_trip.rs"
 time = 2018-08-15T12:55:21-07:00
 author = { name = "Kenichi Nakamura", email = "kenichi.nakamura@gmail.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/round_trip.rs"
+path = "crates/hpack/tests/hpack/round_trip.rs"
 time = 2019-03-04T22:05:20-08:00
 author = { name = "Jingyi Chen", email = "chejingy@amazon.com" }
 
 [[contribution]]
-path = "crates/hpack/tests/round_trip.rs"
+path = "crates/hpack/tests/hpack/round_trip.rs"
 time = 2024-03-10T12:33:00+13:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }

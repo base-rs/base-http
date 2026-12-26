@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-#![allow(dead_code)]
+#![allow(dead_code, reason = "the closing target uses only part of it")]
 use base_http_fixtures::raw;
 use base_http_server::{Error, Handler, ServerContext};
 use base_scheduler::{

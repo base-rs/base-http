@@ -111,7 +111,7 @@ The proxy handler and its integration with `base-http-client` and `base-http-ser
 
 ### Validation
 
-Port the [three-party proxy tests](../crates/client/tests/proxy.rs) to every pair of downstream and upstream versions. The tests cover:
+Port the [three-party proxy tests](../crates/client/tests/client/proxy.rs) to every pair of downstream and upstream versions. The tests cover:
 
 - slow response consumption with ongoing upload, and early responses;
 - trailers and interim responses across versions; `Expect: 100-continue`, with the upstream's 100 relayed, no 100 downstream when the upstream sends none, and a request the policy object answers directly receiving its final response without 100;

@@ -1,0 +1,166 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+use base_http_client::{Client, Endpoint, Options};
+use base_scheduler::{Cancellation, Clock};
+use base_scheduler_native::NativeScheduler;
+use futures_lite::future::{block_on, zip};
+use std::{
+    io::{BufRead, BufReader, Read},
+    net::{SocketAddr, TcpListener, TcpStream},
+    thread,
+    time::Duration,
+};
+
+pub fn peer(
+    work: impl FnOnce(TcpListener) + Send + 'static,
+) -> (SocketAddr, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    (address, thread::spawn(move || work(listener)))
+}
+
+pub fn head(stream: &mut impl BufRead) -> String {
+    let mut fields = String::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(
+            stream.read_line(&mut line).unwrap(),
+            0,
+            "EOF before request fields"
+        );
+        fields.push_str(&line);
+        if line == "\r\n" {
+            return fields;
+        }
+    }
+}
+
+/// Accept the client's connection, failing after 10 s rather than waiting for
+/// one that never comes.
+pub fn accept(listener: &TcpListener) -> BufReader<TcpStream> {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out accepting client"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("accept: {error}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    BufReader::new(stream)
+}
+
+/// Read until the client closes its side of the connection.
+pub fn remainder(stream: &mut impl Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+pub use base_http_fixtures::{body::payload, error_chain as chain};
+
+/// Keep polling `work`, such as a call, which makes progress only while it is
+/// polled, until `point` is reached, such as the peer receiving its request.
+/// Panics if `work` finishes first.
+pub async fn drive_until<W, T>(work: &mut W, point: impl std::future::Future<Output = T>) -> T
+where
+    W: std::future::Future + Unpin,
+{
+    let mut point = std::pin::pin!(point);
+    std::future::poll_fn(|cx| {
+        if std::pin::Pin::new(&mut *work).poll(cx).is_ready() {
+            panic!("the work finished before the point was reached");
+        }
+        point.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// Run a client with a single pooled connection beside its driver, then require that every connection was retired.
+pub fn run_endpoint(
+    endpoint: Endpoint,
+    options: Options,
+    application: impl for<'scope> AsyncFnOnce(Client<'scope>),
+) {
+    let scheduler = NativeScheduler::new().unwrap();
+    block_on(async {
+        let lifetime = Cancellation::new();
+        let options = Options {
+            pool: base_pool::Options {
+                resource_count_limit: 1,
+                ..Default::default()
+            },
+            ..options
+        };
+        let (client, driver) = Client::new(&scheduler, endpoint, options).unwrap();
+        let stats = client.clone();
+        // Bound a broken test: on expiry the driver and the application are dropped, closing their connections, and the scheduler still shuts down before the test fails.
+        let finished = scheduler
+            .timeout_local(
+                Duration::from_secs(15),
+                zip(driver.run(&scheduler, &lifetime), application(client)),
+            )
+            .await;
+        scheduler.shutdown().await;
+        let (driven, ()) = finished.expect("the client and its driver did not finish within 15 s");
+        driven.unwrap();
+        assert_eq!(stats.pool_stats().total(), 0);
+    });
+}
+
+/// Run a client that never dials. Its driver is dropped without being polled.
+pub fn unconnected(application: impl for<'scope> AsyncFnOnce(Client<'scope>)) {
+    let scheduler = NativeScheduler::new().unwrap();
+    block_on(async {
+        let endpoint = Endpoint::new("127.0.0.1:1".parse().unwrap());
+        let (client, driver) = Client::new(&scheduler, endpoint, Options::default()).unwrap();
+        application(client).await;
+        drop(driver);
+        scheduler.shutdown().await;
+    });
+}
+
+// A client and a server TLS configuration for `localhost` that only negotiate
+// TLS 1.2 (when `tls12` is true) or TLS 1.3.
+#[cfg(feature = "rustls")]
+pub fn configs(
+    tls12: bool,
+) -> (
+    std::sync::Arc<rustls::ClientConfig>,
+    std::sync::Arc<rustls::ServerConfig>,
+) {
+    use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
+    use std::sync::Arc;
+    let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert = identity.cert.der().clone();
+    let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+    let versions = if tls12 {
+        &[&rustls::version::TLS12][..]
+    } else {
+        &[&rustls::version::TLS13][..]
+    };
+    let client = ClientConfig::builder_with_protocol_versions(versions)
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server = ServerConfig::builder_with_protocol_versions(versions)
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key.into())
+        .unwrap();
+    (Arc::new(client), Arc::new(server))
+}

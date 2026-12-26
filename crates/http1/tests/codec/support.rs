@@ -6,7 +6,7 @@ use base_http::{
     Fields,
     body::{BufferList, End, ReadableBody},
 };
-use base_http1::{Error, Exchange, RequestReader, ResponseWriter};
+use base_http1::{Error, Exchange, RequestReader, ResponseReader, ResponseWriter};
 use base_scheduler::{Cancellation, OperationResult};
 use futures_lite::future::block_on;
 use std::{
@@ -16,6 +16,9 @@ use std::{
     sync::{Arc, Mutex},
     task::Poll,
 };
+
+pub const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+pub const HEAD: &[u8] = b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n";
 
 /// Delivers `bytes` in reads of at most `step` bytes, then ends cleanly or, when `fail` is set, fails.
 pub struct Input {
@@ -154,6 +157,10 @@ pub fn reader(bytes: &'static [u8], step: usize) -> RequestReader<Input> {
     RequestReader::new(input(bytes, step), Default::default()).unwrap()
 }
 
+pub fn response_reader(bytes: &'static [u8], step: usize) -> ResponseReader<Input> {
+    ResponseReader::new(input(bytes, step), Default::default()).unwrap()
+}
+
 pub fn exchange(bytes: &'static [u8]) -> Exchange {
     block_on(reader(bytes, usize::MAX).read_request(&Cancellation::never()))
         .unwrap()
@@ -187,6 +194,10 @@ pub fn unflushable_output() -> (ResponseWriter<Output>, Arc<Mutex<Vec<u8>>>) {
         fail_flush: true,
     });
     (writer, bytes)
+}
+
+pub fn unsupported<T>() -> OperationResult<T> {
+    Err(io::Error::from(io::ErrorKind::Unsupported).into())
 }
 
 pub fn is_io(result: Result<impl Sized, Error>, kind: io::ErrorKind) -> bool {
