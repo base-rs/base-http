@@ -13,18 +13,17 @@ use base_http::{
     Response, ResponseMetadata, Status, Version,
     body::{BodyReader, BufferList, BufferedBody, End, Read, ReadableBody},
 };
-use base_http1::{Error, Exchange, RequestReader, RequestWriter, ResponseReader, ResponseWriter};
+use base_http1::{Error, RequestReader, RequestWriter, ResponseReader, ResponseWriter};
 use base_scheduler::{
-    BufferLease, Cancellation, IoBufSequence, IoBufSequenceMut, OperationResult,
-    SocketReceiveFlags, SocketReceiveResult, SocketSendFlags, SocketStreamReader,
-    SocketStreamWriter,
+    Cancellation, IoBufSequence, OperationResult, SocketSendFlags, SocketStreamWriter,
 };
 use futures_lite::future::{block_on, poll_once};
 use std::{
-    io::{self, IoSlice, IoSliceMut},
+    io::{self, IoSlice},
     pin::pin,
     sync::{Arc, Mutex},
 };
+use support::{GET, exchange, input, reader, response_reader, unsupported};
 
 // Explicit collection belongs to the caller; production message reads return
 // owned trailers without mutating the initial fields. A read's data is returned
@@ -61,60 +60,6 @@ async fn read_trailers<B: ReadableBody<Error = Error>>(
     next.end
         .and_then(End::into_trailers)
         .expect("expected trailers")
-}
-
-struct Input {
-    bytes: &'static [u8],
-    step: usize,
-}
-fn unsupported<T>() -> OperationResult<T> {
-    Err(io::Error::from(io::ErrorKind::Unsupported).into())
-}
-impl SocketStreamReader for Input {
-    type Buffer = BufferLease;
-    async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<BufferLease>> {
-        unsupported()
-    }
-    async fn read_into(
-        &mut self,
-        buffer: &mut [u8],
-        cancellation: &Cancellation,
-    ) -> OperationResult<usize> {
-        cancellation.check()?;
-        Ok(self.try_read_into(buffer)?)
-    }
-    fn try_read_into(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let n = self.bytes.len().min(buffer.len()).min(self.step);
-        buffer[..n].copy_from_slice(&self.bytes[..n]);
-        self.bytes = &self.bytes[n..];
-        Ok(n)
-    }
-    async fn read_vectored(
-        &mut self,
-        _: &mut [IoSliceMut<'_>],
-        _: &Cancellation,
-    ) -> OperationResult<usize> {
-        unsupported()
-    }
-    async fn read_vectored_with_flags(
-        &mut self,
-        _: &mut [IoSliceMut<'_>],
-        _: SocketReceiveFlags,
-        _: &Cancellation,
-    ) -> OperationResult<SocketReceiveResult> {
-        unsupported()
-    }
-    async fn read_owned_vectored<B: IoBufSequenceMut>(
-        &mut self,
-        buffers: B,
-        _: SocketReceiveFlags,
-        _: &Cancellation,
-    ) -> (OperationResult<SocketReceiveResult>, B) {
-        (unsupported(), buffers)
-    }
-    async fn close(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -199,20 +144,6 @@ impl SocketStreamWriter for Output {
         }
         Ok(())
     }
-}
-
-fn reader(bytes: &'static [u8], step: usize) -> RequestReader<Input> {
-    RequestReader::new(Input { bytes, step }, Default::default()).unwrap()
-}
-fn exchange() -> Exchange {
-    exchange_from(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-}
-fn exchange_from(bytes: &'static [u8]) -> Exchange {
-    let mut input = reader(bytes, 1);
-    block_on(input.read_request(&Cancellation::never()))
-        .unwrap()
-        .unwrap()
-        .1
 }
 
 #[test]
@@ -300,7 +231,7 @@ fn upgrade_selection_uses_original_wire_offers_after_application_mutation() {
 #[test]
 fn switching_with_expect_sends_continue_before_101() {
     block_on(async {
-        let exchange = exchange_from(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: echo\r\nExpect: 100-continue\r\n\r\n");
+        let exchange = exchange(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: echo\r\nExpect: 100-continue\r\n\r\n");
         let (mut output, bytes) = output(3);
         let mut response = Response::empty(Status::SWITCHING_PROTOCOLS);
         response.protocol = Some(base_http::Protocol::new("echo").unwrap());
@@ -324,7 +255,7 @@ fn upgrade_advertisement_can_appear_in_a_normal_response() {
         let mut response = Response::empty(Status::new(426).unwrap());
         response.fields.add("Upgrade", "HTTP/2.0").unwrap();
         output
-            .write_response(&exchange(), &mut response, &Cancellation::never())
+            .write_response(&exchange(GET), &mut response, &Cancellation::never())
             .await
             .unwrap();
         let bytes = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
@@ -343,7 +274,7 @@ fn reset_content_never_emits_nonempty_data_even_with_unknown_length() {
         );
         assert!(
             output
-                .write_response(&exchange(), &mut response, &Cancellation::never())
+                .write_response(&exchange(GET), &mut response, &Cancellation::never())
                 .await
                 .is_err()
         );
@@ -356,8 +287,7 @@ fn reset_content_never_emits_nonempty_data_even_with_unknown_length() {
 fn every_successful_connect_uses_raw_framing_including_204_and_205() {
     block_on(async {
         for status in [200, 201, 204, 205, 299] {
-            let exchange =
-                exchange_from(b"CONNECT example:443 HTTP/1.1\r\nHost: example:443\r\n\r\n");
+            let exchange = exchange(b"CONNECT example:443 HTTP/1.1\r\nHost: example:443\r\n\r\n");
             let (mut output, bytes) = output(3);
             let mut response = Response::new(
                 Status::new(status).unwrap(),
@@ -401,7 +331,7 @@ fn output_cancels_an_uncooperative_body_and_closes_it() {
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut response = Response::new(Status::OK, PendingBody(closed.clone()));
         let cancellation = Cancellation::new();
-        let exchange = exchange();
+        let exchange = exchange(GET);
         {
             let mut send = pin!(output.write_response(&exchange, &mut response, &cancellation));
             assert!(poll_once(send.as_mut()).await.is_none());
@@ -433,7 +363,7 @@ fn every_short_write_is_retried_in_order() {
         let mut response = Response::new(Status::OK, BufferedBody::from(b"hello".to_vec()));
         assert!(
             output
-                .write_response(&exchange(), &mut response, &Cancellation::never())
+                .write_response(&exchange(GET), &mut response, &Cancellation::never())
                 .await
                 .unwrap()
         );
@@ -475,11 +405,7 @@ fn generated_framing_does_not_mutate_the_semantic_head_or_truncate_large_lengths
             response.fields.add("X-Keep", "original").unwrap();
             let fields = response.fields.pairs().to_vec();
             output
-                .write_response(
-                    &exchange_from(request),
-                    &mut response,
-                    &Cancellation::never(),
-                )
+                .write_response(&exchange(request), &mut response, &Cancellation::never())
                 .await
                 .unwrap();
             assert_eq!(response.fields.pairs(), fields);
@@ -506,7 +432,7 @@ fn known_length_body_trailers_select_chunked_framing_and_stay_out_of_metadata() 
         response.fields.add("Content-Type", "text/plain").unwrap();
         assert!(
             output
-                .write_response(&exchange(), &mut response, &Cancellation::never())
+                .write_response(&exchange(GET), &mut response, &Cancellation::never())
                 .await
                 .unwrap()
         );
@@ -545,7 +471,7 @@ fn too_short_and_too_long_bodies_poison_output() {
             response.fields.add("Content-Length", "3").unwrap();
             assert!(matches!(
                 output
-                    .write_response(&exchange(), &mut response, &Cancellation::never())
+                    .write_response(&exchange(GET), &mut response, &Cancellation::never())
                     .await,
                 Err(Error::LengthMismatch)
             ));
@@ -562,7 +488,7 @@ fn conflicting_declared_length_is_rejected_before_any_wire_output() {
         response.fields.add("Content-Length", "3").unwrap();
         assert!(matches!(
             output
-                .write_response(&exchange(), &mut response, &Cancellation::never())
+                .write_response(&exchange(GET), &mut response, &Cancellation::never())
                 .await,
             Err(Error::LengthMismatch)
         ));
@@ -576,7 +502,7 @@ fn zero_write_progress_is_an_error() {
         let (mut output, _) = output(0);
         let mut response = Response::empty(Status::OK);
         assert!(
-            matches!(output.write_response(&exchange(),&mut response,&Cancellation::never()).await,Err(Error::Io(e)) if e.kind() == io::ErrorKind::WriteZero)
+            matches!(output.write_response(&exchange(GET),&mut response,&Cancellation::never()).await,Err(Error::Io(e)) if e.kind() == io::ErrorKind::WriteZero)
         );
         assert!(!output.is_usable());
     });
@@ -588,7 +514,7 @@ fn abandoning_started_output_prevents_further_responses() {
         let (mut output, _) = output(2);
         let (body, _writer) = BodyReader::bounded(16, 1);
         let mut response = Response::new(Status::OK, body);
-        let exchange = exchange();
+        let exchange = exchange(GET);
         let never = Cancellation::never();
         {
             let mut send = pin!(output.write_response(&exchange, &mut response, &never));
@@ -654,7 +580,7 @@ fn outcomes(bytes: &'static [u8], step: usize, head_size_limit: usize) -> Vec<St
         read_size: 4096,
         ..Default::default()
     };
-    let mut input = RequestReader::new(Input { bytes, step }, options).unwrap();
+    let mut input = RequestReader::new(input(bytes, step), options).unwrap();
     let mut outcomes = Vec::new();
     block_on(async {
         for _ in 0..3 {
@@ -845,7 +771,7 @@ fn custom_field_policy_cannot_allow_framing_fields_in_wire_trailers() {
         let (mut output, bytes) = output(10);
         assert!(
             output
-                .write_response(&exchange(), &mut response, &Cancellation::never())
+                .write_response(&exchange(GET), &mut response, &Cancellation::never())
                 .await
                 .is_err()
         );
@@ -866,10 +792,6 @@ fn client_output(step: usize) -> (RequestWriter<Output>, Arc<Mutex<Vec<u8>>>) {
         }),
         bytes,
     )
-}
-
-fn response_reader(bytes: &'static [u8], step: usize) -> ResponseReader<Input> {
-    ResponseReader::new(Input { bytes, step }, Default::default()).unwrap()
 }
 
 fn observer() -> InterimResponses<impl InterimHandler> {
@@ -1400,7 +1322,7 @@ fn static_response_head_and_body_share_one_transport_write() {
             let mut response = Response::new(Status::OK, BufferedBody::from(&b"hello"[..]));
             assert!(
                 output
-                    .write_response(&exchange(), &mut response, &Cancellation::never())
+                    .write_response(&exchange(GET), &mut response, &Cancellation::never())
                     .await
                     .unwrap()
             );
@@ -1477,7 +1399,7 @@ fn actual_body_suspension_flushes_ready_data_and_keeps_the_started_read() {
                 completed_waits: waits.clone(),
             },
         );
-        let exchange = exchange();
+        let exchange = exchange(GET);
         let never = Cancellation::never();
         {
             let mut send = pin!(output.write_response(&exchange, &mut response, &never));
@@ -1509,14 +1431,14 @@ fn failed_batched_write_is_never_replayed_on_close_or_next_response() {
         });
         let mut response = Response::new(Status::OK, BufferedBody::from(&b"hello"[..]));
         assert!(
-            matches!(output.write_response(&exchange(), &mut response, &Cancellation::never()).await,
+            matches!(output.write_response(&exchange(GET), &mut response, &Cancellation::never()).await,
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe)
         );
         assert!(!output.is_usable());
         assert!(
             output
                 .write_response(
-                    &exchange(),
+                    &exchange(GET),
                     &mut Response::empty(Status::OK),
                     &Cancellation::never()
                 )
@@ -1542,7 +1464,7 @@ fn large_heads_chunks_and_trailers_preserve_every_byte_across_batch_boundaries()
         response.fields.add("X-Large", vec![b'h'; 40_000]).unwrap();
         let (mut output, bytes) = output(1031);
         output
-            .write_response(&exchange(), &mut response, &Cancellation::never())
+            .write_response(&exchange(GET), &mut response, &Cancellation::never())
             .await
             .unwrap();
         let mut expected = b"HTTP/1.1 200 OK\r\nX-Large: ".to_vec();
@@ -1580,28 +1502,16 @@ fn configured_field_limits_work_below_and_above_stack_capacity_in_both_direction
                     field_count_limit,
                     ..Default::default()
                 };
-                let mut input = RequestReader::new(
-                    Input {
-                        bytes: request,
-                        step: usize::MAX,
-                    },
-                    options.clone(),
-                )
-                .unwrap();
+                let mut input =
+                    RequestReader::new(input(request, usize::MAX), options.clone()).unwrap();
                 let result = input.read_request(&Cancellation::never()).await;
                 if field_count_limit == count {
                     assert_eq!(result.unwrap().unwrap().0.fields.len(), count - 1);
                 } else {
                     assert!(matches!(result, Err(Error::Limit("field count"))));
                 }
-                let mut input = ResponseReader::new(
-                    Input {
-                        bytes: response,
-                        step: usize::MAX,
-                    },
-                    options,
-                )
-                .unwrap();
+                let mut input =
+                    ResponseReader::new(support::input(response, usize::MAX), options).unwrap();
                 let result = input
                     .read_response(
                         &RequestMetadata::new(Method::GET),
@@ -1743,7 +1653,7 @@ fn many_ready_chunks_are_sent_in_bounded_batches_before_body_completion() {
                 closed: false,
             },
         );
-        let exchange = exchange();
+        let exchange = exchange(GET);
         let cancellation = Cancellation::new();
         {
             let mut send = pin!(output.write_response(&exchange, &mut response, &cancellation));
@@ -1959,7 +1869,7 @@ fn client_get_responses_still_track_live_input_and_abandonment() {
 #[test]
 fn response_fact_scan_preserves_upgrade_singletons_and_repeated_connection_tokens() {
     block_on(async {
-        let exchange = exchange_from(
+        let exchange = exchange(
             b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: first, second\r\n\r\n",
         );
         let (mut output, bytes) = output(usize::MAX);
@@ -1975,7 +1885,7 @@ fn response_fact_scan_preserves_upgrade_singletons_and_repeated_connection_token
         ));
         assert!(bytes.lock().unwrap().is_empty());
 
-        let exchange = exchange_from(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+        let exchange = support::exchange(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
         let (mut output, bytes) = self::output(usize::MAX);
         let mut response = Response::empty(Status::OK);
         response.fields.add("Connection", "KEEP-ALIVE").unwrap();
@@ -2272,7 +2182,7 @@ fn completed_body_read_future_is_dropped_before_output_writes_its_chunk() {
         );
         assert!(
             output
-                .write_response(&exchange(), &mut response, &Cancellation::never())
+                .write_response(&exchange(GET), &mut response, &Cancellation::never())
                 .await
                 .unwrap()
         );
@@ -2547,7 +2457,7 @@ fn a_read_that_waits_after_a_sent_chunk_flushes_first() {
         let body = ReadyThenWaiting(Some(vec![b'v'; 16 * 1024]));
         let mut response = Response::new(Status::OK, body);
         let result =
-            block_on(output.write_response(&exchange(), &mut response, &Cancellation::never()));
+            block_on(output.write_response(&exchange(GET), &mut response, &Cancellation::never()));
         assert!(
             matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe),
             "{writes}"
@@ -2602,7 +2512,7 @@ fn a_ready_end_after_batched_output_writes_the_last_chunk_in_place() {
             let (mut output, bytes) = output(usize::MAX);
             let mut response = Response::new(Status::OK, ReadyPieces(pieces.into()));
             output
-                .write_response(&exchange(), &mut response, &Cancellation::never())
+                .write_response(&exchange(GET), &mut response, &Cancellation::never())
                 .await
                 .unwrap();
             let mut expected = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
@@ -2626,7 +2536,7 @@ fn a_full_batch_and_the_last_chunk_go_out_in_one_write() {
         });
         let pieces = vec![Piece::last(&[b'v'; 20_000], end.clone())];
         let mut response = Response::new(Status::OK, ReadyPieces(pieces.into()));
-        block_on(counted.write_response(&exchange(), &mut response, &Cancellation::never()))
+        block_on(counted.write_response(&exchange(GET), &mut response, &Cancellation::never()))
             .unwrap();
         assert!(counted.is_complete());
         // The same response, recorded: one chunk of the data, the last
@@ -2634,7 +2544,7 @@ fn a_full_batch_and_the_last_chunk_go_out_in_one_write() {
         let (mut output, bytes) = output(usize::MAX);
         let pieces = vec![Piece::last(&[b'v'; 20_000], end.clone())];
         let mut response = Response::new(Status::OK, ReadyPieces(pieces.into()));
-        block_on(output.write_response(&exchange(), &mut response, &Cancellation::never()))
+        block_on(output.write_response(&exchange(GET), &mut response, &Cancellation::never()))
             .unwrap();
         let bytes = bytes.lock().unwrap();
         let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
@@ -2689,7 +2599,7 @@ fn short_writes_send_chunks_split_across_own_and_given_segments() {
         ];
         let (mut output, bytes) = output(step);
         let mut response = Response::new(Status::OK, ReadyPieces(pieces.into()));
-        block_on(output.write_response(&exchange(), &mut response, &Cancellation::never()))
+        block_on(output.write_response(&exchange(GET), &mut response, &Cancellation::never()))
             .unwrap();
         let bytes = bytes.lock().unwrap();
         let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
@@ -2715,7 +2625,7 @@ fn final_data_finishes_fixed_and_chunked_output_without_an_extra_read() {
                 },
             );
             output
-                .write_response(&exchange(), &mut response, &Cancellation::never())
+                .write_response(&exchange(GET), &mut response, &Cancellation::never())
                 .await
                 .unwrap();
             assert_eq!(response.body.reads, 1);
@@ -2740,7 +2650,7 @@ fn final_data_finishes_fixed_and_chunked_output_without_an_extra_read() {
         );
         assert!(matches!(
             output
-                .write_response(&exchange(), &mut response, &Cancellation::never())
+                .write_response(&exchange(GET), &mut response, &Cancellation::never())
                 .await,
             Err(Error::LengthMismatch)
         ));
@@ -2770,7 +2680,7 @@ fn output_serializes_owned_trailers_with_the_last_data_or_after_it() {
             );
 
             output
-                .write_response(&exchange(), &mut response, &Cancellation::never())
+                .write_response(&exchange(GET), &mut response, &Cancellation::never())
                 .await
                 .unwrap();
             assert_eq!(response.body.reads, if separate { 2 } else { 1 });
@@ -2801,7 +2711,7 @@ fn forbidden_trailers_poison_output() {
         );
         assert!(matches!(
             output
-                .write_response(&exchange(), &mut response, &Cancellation::never())
+                .write_response(&exchange(GET), &mut response, &Cancellation::never())
                 .await,
             Err(Error::Body(_))
         ));
@@ -2988,7 +2898,7 @@ fn typed_controls_are_serialized_without_mutating_application_fields() {
         response.fields.add("X-Keep", "yes").unwrap();
         assert!(
             !output
-                .write_response(&exchange(), &mut response, &cancellation)
+                .write_response(&exchange(GET), &mut response, &cancellation)
                 .await
                 .unwrap()
         );
@@ -3020,7 +2930,7 @@ fn typed_length_conflicts_and_trailer_lengths_are_validated() {
         response.fields.add("Content-Length", "4").unwrap();
         assert!(
             output
-                .write_response(&exchange(), &mut response, &cancellation)
+                .write_response(&exchange(GET), &mut response, &cancellation)
                 .await
                 .is_err()
         );
@@ -3047,7 +2957,7 @@ fn typed_length_conflicts_and_trailer_lengths_are_validated() {
             let mut response = Response::new(Status::OK, body);
             response.content_length = Some(expected);
             let result = output
-                .write_response(&exchange(), &mut response, &cancellation)
+                .write_response(&exchange(GET), &mut response, &cancellation)
                 .await;
             if expected == 5 {
                 assert!(result.unwrap());
@@ -3083,7 +2993,7 @@ fn typed_zero_length_and_bodyless_representation_lengths_reach_the_wire() {
             let mut response = Response::empty(status);
             response.content_length = Some(123);
             writer
-                .write_response(&exchange_from(request), &mut response, &cancellation)
+                .write_response(&exchange(request), &mut response, &cancellation)
                 .await
                 .unwrap();
             assert!(
@@ -3394,11 +3304,7 @@ fn the_body_length_overrides_a_typed_declaration_when_data_is_sent() {
         let send = |request: &'static [u8], mut response: Response<BufferedBody>| async move {
             let (mut writer, bytes) = output(64);
             writer
-                .write_response(
-                    &exchange_from(request),
-                    &mut response,
-                    &Cancellation::never(),
-                )
+                .write_response(&exchange(request), &mut response, &Cancellation::never())
                 .await
                 .unwrap();
             let bytes = bytes.lock().unwrap().clone();
@@ -3454,7 +3360,7 @@ fn the_body_length_overrides_a_typed_declaration_when_data_is_sent() {
         let (mut output, _) = output(64);
         assert!(matches!(
             output
-                .write_response(&exchange(), &mut response, &Cancellation::never())
+                .write_response(&exchange(GET), &mut response, &Cancellation::never())
                 .await,
             Err(Error::LengthMismatch)
         ));
@@ -3487,7 +3393,7 @@ fn refused_responses_write_nothing_and_leave_output_usable() {
             let (mut writer, bytes) = output(2);
             assert!(
                 writer
-                    .write_response(&exchange(), &mut response, &Cancellation::never())
+                    .write_response(&exchange(GET), &mut response, &Cancellation::never())
                     .await
                     .is_err()
             );
@@ -3508,7 +3414,7 @@ fn values_that_would_change_http1_framing_are_never_sent() {
             response.fields = fields();
             assert!(
                 writer
-                    .write_response(&exchange(), &mut response, &Cancellation::never())
+                    .write_response(&exchange(GET), &mut response, &Cancellation::never())
                     .await
                     .is_err()
             );
@@ -3531,7 +3437,7 @@ fn values_that_would_change_http1_framing_are_never_sent() {
             let mut response = Response::new(Status::OK, trailing_body([], fields()));
             assert!(
                 writer
-                    .write_response(&exchange(), &mut response, &Cancellation::never())
+                    .write_response(&exchange(GET), &mut response, &Cancellation::never())
                     .await
                     .is_err()
             );
@@ -3566,7 +3472,7 @@ fn values_that_would_change_http1_framing_are_never_sent() {
         let mut response = Response::empty(Status::OK);
         response.fields.add("x-value", b"a\x01\x7f\xffb").unwrap();
         writer
-            .write_response(&exchange(), &mut response, &Cancellation::never())
+            .write_response(&exchange(GET), &mut response, &Cancellation::never())
             .await
             .unwrap();
         assert!(

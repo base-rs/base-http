@@ -48,7 +48,7 @@ The public interface of `base-http-hpack`.
 
 ### Validation
 
-Inspect the public interface for upstream types and for allocation-owning field types. `tests/decoder.rs` decodes blocks split once at every position, a block split at every pair of positions into three fragments, and blocks one byte at a time, and `tests/round_trip.rs` decodes random blocks in random fragments and arbitrary input whole and in fragments, requiring identical fields, outcomes and tables. Tests check the static index and indexing reported for each representation, and that never-indexed fields stay never-indexed through the encoder. Those tests check results, which copying the whole next fragment would also produce; what shows that only a split field's bytes are copied are the decoder's unit tests, which require a 16 KiB fragment after a split field to leave only the next field's start kept, and a 128 KiB field fed in 16 KiB fragments, and a Huffman coded field, to leave their buffers' capacity within the representation and its decoding bound.
+Inspect the public interface for upstream types and for allocation-owning field types. `tests/hpack/decoder.rs` decodes blocks split once at every position, a block split at every pair of positions into three fragments, and blocks one byte at a time, and `tests/hpack/round_trip.rs` decodes random blocks in random fragments and arbitrary input whole and in fragments, requiring identical fields, outcomes and tables. Tests check the static index and indexing reported for each representation, and that never-indexed fields stay never-indexed through the encoder. Those tests check results, which copying the whole next fragment would also produce; what shows that only a split field's bytes are copied are the decoder's unit tests, which require a 16 KiB fragment after a split field to leave only the next field's start kept, and a 128 KiB field fed in 16 KiB fragments, and a Huffman coded field, to leave their buffers' capacity within the representation and its decoding bound.
 
 ## Bounds and errors
 
@@ -72,7 +72,7 @@ Each field costs at least 32 bytes of the section size, so the default `section_
 
 ### Validation
 
-`tests/decoder.rs` produces each `DecodeError` variant, including every truncation of a block, integers over the bound, a string rejected from its length alone, and invalid Huffman strings, and checks that a section over each limit is decoded to its end and its dynamic table entries are usable by the next block. The [measurements](#measurements) record decoding time for maximum-size blocks.
+`tests/hpack/decoder.rs` produces each `DecodeError` variant, including every truncation of a block, integers over the bound, a string rejected from its length alone, and invalid Huffman strings, and checks that a section over each limit is decoded to its end and its dynamic table entries are usable by the next block. The [measurements](#measurements) record decoding time for maximum-size blocks.
 
 ## Dynamic table size signalling
 
@@ -92,7 +92,7 @@ RFC 7541 §4.2 and RFC 9113 §4.3.1. HTTP/2 applies a local limit only once the 
 
 ### Validation
 
-`tests/encoder.rs` checks the updates for an initial cap, a capped increase, one change, no change, and a decrease followed by an increase, and that oversized fields are not indexed. `tests/decoder.rs` checks misplaced, oversized, missing and sufficient updates, and blocks of only updates. `tests/round_trip.rs` changes both sides' limits between random blocks and checks that the tables and capacities agree after each.
+`tests/hpack/encoder.rs` checks the updates for an initial cap, a capped increase, one change, no change, and a decrease followed by an increase, and that oversized fields are not indexed. `tests/hpack/decoder.rs` checks misplaced, oversized, missing and sufficient updates, and blocks of only updates. `tests/hpack/round_trip.rs` changes both sides' limits between random blocks and checks that the tables and capacities agree after each.
 
 ## Storage and allocation
 

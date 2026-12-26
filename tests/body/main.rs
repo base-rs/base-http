@@ -3,10 +3,15 @@
 
 mod boxed;
 mod buffer;
+mod channel;
 mod contract;
 mod coverage;
 mod error;
+mod http2_data;
 mod readable;
+mod scheduler;
+mod streaming;
+mod support;
 mod writable;
 
 use base_http::body::{
@@ -15,24 +20,7 @@ use base_http::body::{
 use base_scheduler::{Cancellation, Cancelled};
 use futures_lite::future::block_on;
 use std::sync::Arc;
-
-// Read once, returning the data the read added and whether it marked the end.
-async fn next_chunk<B: ReadableBody>(
-    body: &mut B,
-    cancellation: &Cancellation,
-) -> Result<(Vec<u8>, bool), B::Error> {
-    let mut buffer = BufferList::new();
-    let next = body.read(&mut buffer, usize::MAX, cancellation).await?;
-    assert!(next.end.as_ref().is_none_or(|end| end.trailers().is_none()));
-    let mut data = Vec::new();
-    while !buffer.is_empty() {
-        let chunk = buffer.data();
-        data.extend_from_slice(chunk);
-        let n = chunk.len();
-        buffer.advance(n);
-    }
-    Ok((data, next.is_end()))
-}
+use support::{next_chunk, require_send};
 
 #[test]
 fn buffered_length_survives_consumption_close_and_rewind() {
@@ -243,9 +231,6 @@ fn unpolled_and_precancelled_reads_leave_the_body_unchanged() {
 
 #[test]
 fn memory_body_reads_need_only_cancellation_and_return_send_futures() {
-    fn require_send<T: Send>(future: T) -> T {
-        future
-    }
     let mut body = BufferedBody::from(&b"hello"[..]);
     let cancellation = Cancellation::never();
     let future = require_send(next_chunk(&mut body, &cancellation));

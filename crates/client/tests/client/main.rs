@@ -1,15 +1,19 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-#[path = "../support/mod.rs"]
-mod support;
-
 mod call;
 mod connection;
+mod error;
 mod graceful;
 mod handoff;
+mod https;
 mod idle;
 mod options;
+mod placement;
+mod protocol;
+mod proxy;
+mod support;
+mod writable;
 
 use base_http::{
     Method, Request,
@@ -20,38 +24,15 @@ use base_scheduler::{Cancellation, Clock};
 use base_scheduler_native::NativeScheduler;
 use futures_lite::future::{block_on, zip};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    io::{BufRead, Read, Write},
+    net::{SocketAddr, TcpListener},
     thread,
     time::Duration,
 };
-use support::{chain, drive_until, head, payload, peer, remainder, run_endpoint, unconnected};
+use support::{
+    accept, chain, drive_until, head, payload, peer, remainder, run_endpoint, unconnected,
+};
 
-fn accept(listener: &TcpListener) -> BufReader<TcpStream> {
-    listener.set_nonblocking(true).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let stream = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out accepting client"
-                );
-                thread::sleep(Duration::from_millis(1));
-            }
-            Err(error) => panic!("accept: {error}"),
-        }
-    };
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    BufReader::new(stream)
-}
 fn run<'scope>(
     scheduler: &'scope NativeScheduler,
     address: SocketAddr,

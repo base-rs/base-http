@@ -3,7 +3,10 @@
 
 //! The codec allocates nothing per frame in steady state: decoding pieces and
 //! whole messages, assembled or borrowed, and encoding headers and close
-//! payloads. Only the chunks the test itself builds allocate.
+//! payloads. Only the chunks the test itself builds allocate. The counting
+//! allocator is the whole process's, so this is its own target.
+mod support;
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -13,6 +16,7 @@ use base_http_websocket::wire::{
     CloseCode, ClosePayload, ControlKind, Decoder, Encoder, Event, Message, MessageKind, Role,
     apply_mask,
 };
+use support::{KEY, frame};
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
@@ -50,18 +54,6 @@ fn the_counter_counts() {
     let before = allocations();
     drop(std::hint::black_box(vec![0u8; 1]));
     assert_eq!(allocations(), before + 1);
-}
-
-const KEY: [u8; 4] = [9, 8, 7, 6];
-
-// A client's masked frame.
-fn frame(encoder: &mut Encoder, kind: MessageKind, last: bool, payload: &[u8]) -> Vec<u8> {
-    let header = encoder.data(kind, last, payload.len(), Some(KEY));
-    let mut frame = header.as_ref().to_vec();
-    let start = frame.len();
-    frame.extend_from_slice(payload);
-    apply_mask(&mut frame[start..], KEY, 0);
-    frame
 }
 
 // Chunks of single-frame messages, fragmented text and binary messages split

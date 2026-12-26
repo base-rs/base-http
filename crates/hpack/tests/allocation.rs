@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Once their tables and buffers have grown, encoding and decoding allocate nothing. This target has one test, so no other test allocates while it counts.
+//! Once their tables and buffers have grown, encoding and decoding allocate nothing. The global allocator counts every allocation in the process, so this is its own target, with one test, and no other test allocates while it counts.
 
 use base_http_hpack::{Decoder, Encoder, EncoderOptions, HuffmanUse, Indexing};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};

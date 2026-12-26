@@ -6,7 +6,7 @@
 //! and everything a body's reads added is on the wire before a read that may
 //! wait. Adapted from an independent review's checker.
 
-use crate::support::exchange;
+use crate::support::{GET, HEAD, exchange};
 use base_endpoint::stream::WritableStream;
 use base_http::{
     Fields, Response, Status,
@@ -21,9 +21,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
 const GET_10: &[u8] = b"GET / HTTP/1.0\r\nHost: x\r\n\r\n";
-const HEAD: &[u8] = b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n";
 const K: usize = 16 * 1024;
 
 // Takes at most `step` bytes a transfer.
