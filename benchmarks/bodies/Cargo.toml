@@ -9,22 +9,12 @@ license = "MIT"
 [workspace]
 
 [dependencies]
-base-endpoint = "0.5.0"
+base-endpoint = "0.6.0"
 base-http = { path = "../.." }
 base-http1 = { path = "../../crates/http1" }
-base-scheduler = "=0.7.0"
+base-scheduler = "=0.8.0"
 futures-lite = "2.6.1"
 libc = "0.2"
 
 [profile.release]
 debug = 1
-
-[patch.crates-io]
-base-buffer = { path = "../../../base-buffer-step2" }
-base-scheduler = { path = "../../../base-scheduler-step2" }
-base-scheduler-conformance = { path = "../../../base-scheduler-step2/crates/conformance" }
-base-scheduler-iouring = { path = "../../../base-scheduler-step2/crates/iouring" }
-base-scheduler-native = { path = "../../../base-scheduler-step2/crates/native" }
-base-scheduler-selector = { path = "../../../base-scheduler-step2/crates/selector" }
-base-scheduler-timers = { path = "../../../base-scheduler-step2/crates/timers" }
-base-scheduler-tokio = { path = "../../../base-scheduler-step2/crates/tokio" }

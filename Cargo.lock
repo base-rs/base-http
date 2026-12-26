@@ -239,7 +239,9 @@ dependencies = [
 
 [[package]]
 name = "base-buffer"
-version = "0.3.0"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49435df771fa692c39096c2291dafbca82c55fad0c31d8be4d4d19b2daef53bf"
 dependencies = [
  "event-listener",
 ]
@@ -265,9 +267,9 @@ checksum = "029955f4d9aaab2cddb9d338ff89e1e28526dbefea61837c1326dccaa36e57fb"
 
 [[package]]
 name = "base-endpoint"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71d3c3702516ec444a52dc48d0db9b173837b0081cdb90d69295d11e9cea8543"
+checksum = "521683227466900f995daeb6657a586a797a0020aee01465689d8df6c2cf742c"
 dependencies = [
  "base-scheduler",
  "event-listener",
@@ -446,9 +448,9 @@ dependencies = [
 
 [[package]]
 name = "base-pool"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c15819ae99179a895b5e8d1d063e7085f2c947063071ace118a6d11fbb3f91b"
+checksum = "0a981dd7107aa044f2afd4db159881f85dbdb88e22a94201ccd7f2935b0e6869"
 dependencies = [
  "base-scheduler",
  "event-listener",
@@ -476,7 +478,9 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler"
-version = "0.7.0"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9810bef86e85500bd36fdcf54f6c0d1fc03652cffd45e8625afd0ee1d0f9eadf"
 dependencies = [
  "base-buffer",
  "event-listener",
@@ -484,7 +488,9 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-native"
-version = "0.7.0"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4180c7b694ab72df6ebe754fa372a589793355d74add5bf69322cb264a71924e"
 dependencies = [
  "async-task",
  "base-scheduler",
@@ -496,7 +502,9 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-selector"
-version = "0.7.0"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22b0a0636f1ccdcd7747bfb16fa11dd23aa449280477067aa007e1ce4c202266"
 dependencies = [
  "async-io",
  "base-scheduler",
@@ -512,7 +520,9 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-timers"
-version = "0.7.0"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "649042215040dff5abbd241d22adb2b56cf059d0dea8e02ecc8a471550f29ff1"
 
 [[package]]
 name = "base-security"
@@ -2199,15 +2209,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "base-scheduler-conformance"
-version = "0.7.0"
-
-[[patch.unused]]
-name = "base-scheduler-iouring"
-version = "0.7.0"
-
-[[patch.unused]]
-name = "base-scheduler-tokio"
-version = "0.7.0"

@@ -17,10 +17,10 @@ publish = false
 [dependencies]
 # The decoder's input is a base-buffer `StreamBuffer`, and a message kept
 # beyond the next read is its `SharedBuffer`.
-base-buffer = "0.3"
+base-buffer = "0.4"
 # Sessions read Base HTTP bodies.
 base-http = { version = "0.5.0", path = "../.." }
-base-scheduler = "0.7.0"
+base-scheduler = "0.8.0"
 
 [dev-dependencies]
 futures-lite = "2.6.1"
