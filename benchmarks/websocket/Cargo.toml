@@ -24,7 +24,7 @@ path = "src/fanout.rs"
 base-endpoint = "0.6.0"
 base-http = { path = "../.." }
 base-http1 = { path = "../../crates/http1" }
-base-scheduler = "=0.8.0"
+base-scheduler = "=0.8.1"
 base-http-websocket = { path = "../../crates/websocket" }
 # Compared for decoding and unmasking, as servers receiving masked frames.
 fastwebsockets = { version = "=0.10.0", default-features = false }

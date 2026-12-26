@@ -10,7 +10,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "base-buffer"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "base-endpoint"
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base-buffer",
  "event-listener",
@@ -427,20 +427,20 @@ dependencies = [
 
 [[patch.unused]]
 name = "base-scheduler-iouring"
-version = "0.8.0"
+version = "0.8.1"
 
 [[patch.unused]]
 name = "base-scheduler-native"
-version = "0.8.0"
+version = "0.8.1"
 
 [[patch.unused]]
 name = "base-scheduler-selector"
-version = "0.8.0"
+version = "0.8.1"
 
 [[patch.unused]]
 name = "base-scheduler-timers"
-version = "0.8.0"
+version = "0.8.1"
 
 [[patch.unused]]
 name = "base-scheduler-tokio"
-version = "0.8.0"
+version = "0.8.1"
