@@ -170,3 +170,13 @@ invalid-responses = "responses_invalid"
 arguments = ["closed", "--address", "{server.address}", "--connections", "64", "--workers", "2", "--body", "Hello, world!", "--expect-header", "Content-Type: text/plain", "--expect-header", "Content-Length: 13"]
 smoke-arguments = ["--warmup", "100ms", "--duration", "200ms", "--fail-on", "invalid"]
 measure-arguments = ["--warmup", "2s", "--duration", "8s", "--window-lead", "500ms"]
+
+# Buffer model step 3, local only, for measurement.
+[patch.crates-io]
+base-buffer = { path = "../../../base-buffer-step3-impl" }
+base-scheduler = { path = "../../../base-scheduler-step3" }
+base-scheduler-native = { path = "../../../base-scheduler-step3/crates/native" }
+base-scheduler-selector = { path = "../../../base-scheduler-step3/crates/selector" }
+base-scheduler-timers = { path = "../../../base-scheduler-step3/crates/timers" }
+base-scheduler-tokio = { path = "../../../base-scheduler-step3/crates/tokio" }
+base-scheduler-iouring = { path = "../../../base-scheduler-step3/crates/iouring" }

@@ -53,11 +53,6 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "base-buffer"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49435df771fa692c39096c2291dafbca82c55fad0c31d8be4d4d19b2daef53bf"
-dependencies = [
- "event-listener",
-]
 
 [[package]]
 name = "base-endpoint"
@@ -137,8 +132,6 @@ dependencies = [
 [[package]]
 name = "base-scheduler"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9810bef86e85500bd36fdcf54f6c0d1fc03652cffd45e8625afd0ee1d0f9eadf"
 dependencies = [
  "base-buffer",
  "event-listener",
@@ -147,8 +140,6 @@ dependencies = [
 [[package]]
 name = "base-scheduler-iouring"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04783be88b187851c4c74cbe547a840f9eddd8c685a43f98bfae2d99a0b6c5c0"
 dependencies = [
  "atomic-waker",
  "base-scheduler",
@@ -163,8 +154,6 @@ dependencies = [
 [[package]]
 name = "base-scheduler-native"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4180c7b694ab72df6ebe754fa372a589793355d74add5bf69322cb264a71924e"
 dependencies = [
  "async-task",
  "base-scheduler",
@@ -177,8 +166,6 @@ dependencies = [
 [[package]]
 name = "base-scheduler-selector"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22b0a0636f1ccdcd7747bfb16fa11dd23aa449280477067aa007e1ce4c202266"
 dependencies = [
  "async-io",
  "base-scheduler",
@@ -195,14 +182,10 @@ dependencies = [
 [[package]]
 name = "base-scheduler-timers"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "649042215040dff5abbd241d22adb2b56cf059d0dea8e02ecc8a471550f29ff1"
 
 [[package]]
 name = "base-scheduler-tokio"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eab3f46909666b4be3600c2782477eec190233f64e53f1a72c5880482f3335cb"
 dependencies = [
  "async-io",
  "base-scheduler",

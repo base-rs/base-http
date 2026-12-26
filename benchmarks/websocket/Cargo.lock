@@ -11,11 +11,6 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 [[package]]
 name = "base-buffer"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49435df771fa692c39096c2291dafbca82c55fad0c31d8be4d4d19b2daef53bf"
-dependencies = [
- "event-listener",
-]
 
 [[package]]
 name = "base-endpoint"
@@ -78,8 +73,6 @@ dependencies = [
 [[package]]
 name = "base-scheduler"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9810bef86e85500bd36fdcf54f6c0d1fc03652cffd45e8625afd0ee1d0f9eadf"
 dependencies = [
  "base-buffer",
  "event-listener",
@@ -431,3 +424,23 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[patch.unused]]
+name = "base-scheduler-iouring"
+version = "0.8.0"
+
+[[patch.unused]]
+name = "base-scheduler-native"
+version = "0.8.0"
+
+[[patch.unused]]
+name = "base-scheduler-selector"
+version = "0.8.0"
+
+[[patch.unused]]
+name = "base-scheduler-timers"
+version = "0.8.0"
+
+[[patch.unused]]
+name = "base-scheduler-tokio"
+version = "0.8.0"

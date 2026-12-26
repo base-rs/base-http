@@ -45,3 +45,11 @@ futures-channel = "0.3.31"
 futures-lite = "2.6.1"
 futures-util = { version = "0.3.31", default-features = false, features = ["async-await-macro"] }
 tempfile = "3"
+
+# Buffer model step 3, local only, for measurement.
+[patch.crates-io]
+base-buffer = { path = "../base-buffer-step3-impl" }
+base-scheduler = { path = "../base-scheduler-step3" }
+base-scheduler-native = { path = "../base-scheduler-step3/crates/native" }
+base-scheduler-selector = { path = "../base-scheduler-step3/crates/selector" }
+base-scheduler-timers = { path = "../base-scheduler-step3/crates/timers" }

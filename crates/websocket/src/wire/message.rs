@@ -612,8 +612,8 @@ pub(crate) fn text(bytes: &[u8]) -> &str {
     // - The input, a `StreamBuffer` the decoder owns, is reached outside the
     //   decoder only through `Input`, which `input()` returns and which only
     //   adds data after the data, through the session layer's reads, which
-    //   lend a body only the input's spare room, as a `StreamBuffer` over a
-    //   `StreamBufferLoan`, whose storage is that room alone, and append
+    //   lend a body only the input's spare room, as a `StreamBuffer` over an
+    //   `OwnedBuffer`, whose window is that room alone, and append
     //   what the read left there, in place or copied, and through
     //   `StreamBuffer::share`, which only reads. Making room moves the data
     //   whole, preserving its bytes. A read leaked commits nothing. A
