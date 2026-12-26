@@ -169,14 +169,14 @@ Before every sample, an independent Python HTTP client checks body/status/fields
 
 | Mode | HTTP implementation | I/O and execution |
 | --- | --- | --- |
-| `base-native` | Base HTTP/1 and application handler | Published `base-scheduler-native` 0.7.0, worker-owned readiness selector (direct kqueue on macOS and epoll on Linux), one native task worker. |
+| `base-native` | Base HTTP/1 and application handler | Published `base-scheduler-native` 0.8.0, worker-owned readiness selector (direct kqueue on macOS and epoll on Linux), one native task worker. |
 | `base-native-spawned` | Same Base HTTP implementation | As `base-native`, but `Server::run` is given a scope of the scheduler's scoped spawn, so each connection runs as its own task. The accept loop runs as a task of the scope too, on the worker, so the process has `base-native`'s threads. |
 | `base-native-spawned-2` | Same Base HTTP implementation | As `base-native-spawned`, with two native task workers. |
-| `base-iouring` (Linux) | Same Base HTTP implementation | Published `base-scheduler-iouring` 0.7.0 with one Native task/ring worker and one readiness fallback worker. Default ring settings; borrowed payload buffers use nonblocking receive/send syscalls. |
+| `base-iouring` (Linux) | Same Base HTTP implementation | Published `base-scheduler-iouring` 0.8.0 with one Native task/ring worker and one readiness fallback worker. Default ring settings; borrowed payload buffers use nonblocking receive/send syscalls. |
 | `base-iouring-raw` (Linux) | One read then one fixed response write | Same released io_uring configuration. |
 | `base-iouring-owned-raw` (Linux) | Same raw loop | Uses `read_owned` with one reusable 16 KiB buffer; response writes remain borrowed. The borrowed Base raw controls use identical buffer storage. |
 | `base-native-background` | Same Base HTTP implementation | Published Native executor with the standalone `async-io` readiness selector, preserving the previous reactor handoff for comparison. |
-| `base-tokio` | Same Base HTTP implementation | Published `base-scheduler-tokio` 0.7.0 on a current-thread Tokio runtime. |
+| `base-tokio` | Same Base HTTP implementation | Published `base-scheduler-tokio` 0.8.0 on a current-thread Tokio runtime. |
 | `hyper-tokio` | Hyper HTTP/1 and `Full<Bytes>` body | Tokio TCP stream through `hyper-util::rt::TokioIo`, current-thread runtime. |
 | `hyper-task-tokio` | Same Hyper HTTP implementation | Connection supervisor runs in one spawned task on the current-thread Tokio runtime, matching Base's spawned supervisor context. |
 | `base-native-raw` | One read then one fixed response write | Native bound reader/writer, one native worker. |
@@ -184,7 +184,7 @@ Before every sample, an independent Python HTTP client checks body/status/fields
 | `tokio-raw` | Same raw loop | Direct Tokio TCP, supervisor in the `block_on` root. |
 | `tokio-task-raw` | Same raw loop | Direct Tokio TCP, supervisor spawned as one task. |
 
-The benchmark pins the interface and Native, Selector, Tokio and Linux io_uring packages to registry release 0.7.0, the release the HTTP libraries use; its lockfile fixes the transitive timer crate to the same release. Native runs with stall rescue, the default, set explicitly as `stall_rescue: true` so the benchmark measures what users get. base-scheduler's documentation suggests disabling it for benchmarks, but here it had no measurable cost: over about 1.1 million requests, the rescue monitor thread used no CPU ticks. Scheduler 0.5 removed the Direct backend, so the `base-direct` mode is gone; recorded results that include it were measured with earlier releases. Historical local-patch, 0.1.0, 0.1.2 and 0.3.0 results retain their original provenance. Libraries in the parent directories retain their own development patches, which do not override this benchmark package's dependency resolution. The lockfile pins Hyper 1.12.0 and Tokio 1.54.1. Base/Tokio is a useful control, but a comparison against Hyper still includes differences in HTTP handling, I/O bindings, allocation and write batching. It does not isolate the semantic message model's cost.
+The benchmark pins the interface and Native, Selector, Tokio and Linux io_uring packages to registry release 0.8.0, the release the HTTP libraries use; its lockfile fixes the transitive timer crate to the same release. Native runs with stall rescue, the default, set explicitly as `stall_rescue: true` so the benchmark measures what users get. base-scheduler's documentation suggests disabling it for benchmarks, but here it had no measurable cost: over about 1.1 million requests, the rescue monitor thread used no CPU ticks. Scheduler 0.5 removed the Direct backend, so the `base-direct` mode is gone; recorded results that include it were measured with earlier releases. Historical local-patch, 0.1.0, 0.1.2 and 0.3.0 results retain their original provenance. Libraries in the parent directories retain their own development patches, which do not override this benchmark package's dependency resolution. The lockfile pins Hyper 1.12.0 and Tokio 1.54.1. Base/Tokio is a useful control, but a comparison against Hyper still includes differences in HTTP handling, I/O bindings, allocation and write batching. It does not isolate the semantic message model's cost.
 
 ## Interpretation
 
