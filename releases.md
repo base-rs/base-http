@@ -1,6 +1,6 @@
 # Releases
 
-## Unreleased
+## v0.6.0
 
 **Breaking changes**
 
@@ -8,6 +8,13 @@
 - `body::BodyBuffer` is removed: `ReadableBody::read` and `try_read`, `WritableBody::write`, and every interface in base-http1 and base-http-client that took `&mut BodyBuffer` take base-buffer's `BufferList`, re-exported as `body::BufferList`, with the same constructors and methods except `with_pool(pool)`, which is `with_provider(pool)`; `segments` returns `BufferListIter`, and `own_mut` moves own data written before or between given data into the list before handing out the storage. Rename `BodyBuffer` to `BufferList`, and `.with_pool(pool)` to `.with_provider(pool)`, which takes base-scheduler 0.8's `HeapBufferPool` or any other `Provider`. ([#135](https://github.com/base-rs/base-http/pull/135), [#137](https://github.com/base-rs/base-http/pull/137))
 - `body` re-exports base-buffer 0.4's names: `SharedBytes` is now `SharedBuffer`, with the same methods, converting from base-scheduler 0.8's `SharedLease`, or a `BufferSlice` of one, in place of 0.7's `FrozenBuffer`, and `SharedBytesList` is replaced by `BufferList`, with `BufferListIter`; `BufferedBody::new`, `chunks` and `read_chunk`, and `BodyWriter::write` take or return `SharedBuffer`. Rename `SharedBytes` to `SharedBuffer`. `SharedBytesList` is not a plain rename: `BufferList` is not `Clone`, its inherent `extend` copies bytes, so add shared buffers with `push` or `Extend::extend(&mut list, segments)`, and `iter` and `front` yield `&[u8]` rather than handles, so keep `SharedBuffer` handles that must outlive the list elsewhere; base-buffer 0.3's release notes describe the list in full. ([#135](https://github.com/base-rs/base-http/pull/135), [#137](https://github.com/base-rs/base-http/pull/137))
 - `body::StreamBuffer` is base-buffer 0.4's: `with_pool(pool)` is `with_provider(pool)`, taking base-scheduler 0.8's `HeapBufferPool` or any other `Provider`; `take_front` returns `SharedBuffer` and `share` `Option<SharedBuffer>`; and `fence(piece, prefix)` is `fence(piece)`, which writes no prefix and returns whether it fenced the piece rather than an `Option<usize>`, so drop the prefix argument and write any header as own data before the piece. ([#135](https://github.com/base-rs/base-http/pull/135), [#137](https://github.com/base-rs/base-http/pull/137))
+
+**Changes**
+
+- Curate 0.6's breaking changes in one list that describes the release as it ships against 0.5. ([#138](https://github.com/base-rs/base-http/pull/138))
+- Take a body's pooled storage through with_provider on base-buffer 0.4 and base-scheduler 0.8, and require base-endpoint 0.6 and base-pool 0.8, which move to base-scheduler 0.8 with them. ([#137](https://github.com/base-rs/base-http/pull/137))
+- Pin the WebSocket oracle's reads on the stack, as Rust 1.101's Clippy asks. ([#136](https://github.com/base-rs/base-http/pull/136))
+- Read and write bodies through base-buffer's BufferList, which keeps a writer's own data anywhere among shared buffers, in place of BodyBuffer, and send WebSocket messages without the header machinery it made necessary. ([#135](https://github.com/base-rs/base-http/pull/135))
 
 ## v0.5.0
 

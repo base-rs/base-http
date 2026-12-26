@@ -19,7 +19,7 @@ publish = false
 # beyond the next read is its `SharedBuffer`.
 base-buffer = "0.4"
 # Sessions read Base HTTP bodies.
-base-http = { version = "0.5.0", path = "../.." }
+base-http = { version = "0.6.0", path = "../.." }
 base-scheduler = "0.8.0"
 
 [dev-dependencies]
