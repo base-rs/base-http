@@ -32,15 +32,15 @@ set_max_message_size = "fastwebsockets' `WebSocket` method, which the WebSocket 
 
 [dependencies]
 arrayvec = "0.7.6"
-base-buffer = "0.3"
-base-scheduler = "0.7.0"
+base-buffer = "0.4"
+base-scheduler = "0.8.0"
 event-listener = "5.4.2"
 smallvec = "1.15.1"
 
 [dev-dependencies]
 # Unpublished test fixtures; a path-only development dependency is omitted from the published manifest.
 base-http-fixtures = { path = "crates/fixtures" }
-base-scheduler-native = "0.7.0"
+base-scheduler-native = "0.8.0"
 futures-channel = "0.3.31"
 futures-lite = "2.6.1"
 futures-util = { version = "0.3.31", default-features = false, features = ["async-await-macro"] }

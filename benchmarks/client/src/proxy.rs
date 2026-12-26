@@ -151,7 +151,7 @@ where
         let (mut upstream, response) = client.open_request(metadata, lifetime).await?.split();
         let send = async {
             let mut buffer = match &pool {
-                Some(pool) => BufferList::new().with_pool(pool.clone()),
+                Some(pool) => BufferList::new().with_provider(pool.clone()),
                 None => BufferList::new(),
             };
             loop {

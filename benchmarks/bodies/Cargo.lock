@@ -10,18 +10,18 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "base-buffer"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb36933daf15b8c2737fa34fc65fd4bb172b7595bbf035f7d10b5a32207a5663"
+checksum = "49435df771fa692c39096c2291dafbca82c55fad0c31d8be4d4d19b2daef53bf"
 dependencies = [
- "base-scheduler",
+ "event-listener",
 ]
 
 [[package]]
 name = "base-endpoint"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71d3c3702516ec444a52dc48d0db9b173837b0081cdb90d69295d11e9cea8543"
+checksum = "521683227466900f995daeb6657a586a797a0020aee01465689d8df6c2cf742c"
 dependencies = [
  "base-scheduler",
 ]
@@ -63,10 +63,11 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "080d248acc48e37aef9b05ab3ba4da9071f1d2246674ed64e72df8bc93a18c89"
+checksum = "9810bef86e85500bd36fdcf54f6c0d1fc03652cffd45e8625afd0ee1d0f9eadf"
 dependencies = [
+ "base-buffer",
  "event-listener",
 ]
 
