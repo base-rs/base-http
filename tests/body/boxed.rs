@@ -21,10 +21,13 @@ fn exercise<B: ReadableBody<Error = Cancelled> + ?Sized>(body: &mut B) {
         body.try_read(&mut buffer, usize::MAX).unwrap(),
         Some(Read::more(5))
     );
-    assert_eq!(buffer.data(), b"hello");
+    assert_eq!(buffer.front().unwrap_or_default(), b"hello");
     buffer.advance(5);
     let read = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
-    assert_eq!((buffer.data(), read), (&b"world"[..], Read::last(5, None)));
+    assert_eq!(
+        (buffer.front().unwrap_or_default(), read),
+        (&b"world"[..], Read::last(5, None))
+    );
     // A read with a limit of 0 after the end reports the end again.
     assert_eq!(body.try_read(&mut buffer, 0).unwrap(), Some(Read::ended()));
     assert!(body.is_empty());
@@ -71,7 +74,7 @@ fn an_erased_read_is_boxed_and_sendable() {
     let never = Cancellation::never();
     let read = require_send(body.dyn_read(&mut buffer, usize::MAX, &never));
     block_on(read).unwrap();
-    assert_eq!(buffer.data(), b"hello");
+    assert_eq!(buffer.front().unwrap_or_default(), b"hello");
 }
 
 // A body whose buffered input is invalid.

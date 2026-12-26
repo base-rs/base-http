@@ -125,8 +125,9 @@ fn batch_slices<'a>(
             slices.push(IoSlice::new(chunk_line(body.len(), line)));
         }
         // Usually one segment, pushed without walking the segments.
-        let front = body.data();
-        if front.len() == body.len() {
+        if let Some(front) = body.front()
+            && front.len() == body.len()
+        {
             slices.push(IoSlice::new(front));
         } else {
             for segment in body.segments() {

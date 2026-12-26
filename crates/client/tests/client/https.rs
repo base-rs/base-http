@@ -32,7 +32,7 @@ async fn payload(body: &mut impl ReadableBody) -> Vec<u8> {
             .await
             .unwrap();
         while !buffer.is_empty() {
-            let data = buffer.data();
+            let data = buffer.front().unwrap_or_default();
             output.extend_from_slice(data);
             buffer.advance(data.len());
         }

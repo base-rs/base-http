@@ -30,7 +30,7 @@ fn a_reused_buffer_reads_several_bodies_in_turn() {
                 block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
             assert_eq!(read.size, buffer.len());
             while !buffer.is_empty() {
-                let chunk = buffer.data();
+                let chunk = buffer.front().unwrap_or_default();
                 data.extend_from_slice(chunk);
                 let n = chunk.len();
                 buffer.advance(n);
@@ -60,7 +60,7 @@ fn data_is_kept_beyond_the_buffer() {
     buffer.own_mut().spare_up_to(3)[..3].copy_from_slice(b"new");
     buffer.filled(3);
     assert_eq!(kept, b"kept");
-    assert_eq!(buffer.data(), b"new");
+    assert_eq!(buffer.front().unwrap_or_default(), b"new");
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn a_body_gives_its_shared_chunks_to_the_buffer_without_copying() {
     let mut body = BufferedBody::from(SharedBuffer::from(vector));
     let mut buffer = BufferList::new();
     let read = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
-    assert_eq!(buffer.data().as_ptr(), address);
+    assert_eq!(buffer.front().unwrap_or_default().as_ptr(), address);
     assert_eq!(read, Read::last(StreamBuffer::READ_SIZE, None));
     // A given segment taken whole is handed back without a copy.
     let taken = buffer.take_front(usize::MAX).expect("the given segment");
@@ -82,7 +82,7 @@ fn a_pooled_buffer_reads_into_the_pool() {
     let pool = base_scheduler::HeapBufferPool::new(2, 64).unwrap();
     let mut buffer = BufferList::with_read_size(64).with_provider(pool);
     buffer.extend(b"pooled");
-    assert_eq!(buffer.data(), b"pooled");
+    assert_eq!(buffer.front().unwrap_or_default(), b"pooled");
 }
 
 #[test]
@@ -107,8 +107,11 @@ fn gathering_leaves_no_reservation_and_keeps_the_pool() {
     let mut buffer = BufferList::with_read_size(1024);
     buffer.give(vec![1u8; 1 << 20]);
     buffer.extend(b"!");
-    assert_eq!(buffer.data_mut().len(), (1 << 20) + 1);
-    assert_eq!(&buffer.data()[(1 << 20) - 1..], b"\x01!");
+    assert_eq!(buffer.make_contiguous().len(), (1 << 20) + 1);
+    assert_eq!(
+        &buffer.front().unwrap_or_default()[(1 << 20) - 1..],
+        b"\x01!"
+    );
     buffer.advance(buffer.len());
     assert_eq!(buffer.spare_up_to(usize::MAX).len(), 1024);
     // A pooled buffer gathers into its pool's slot.
@@ -116,7 +119,7 @@ fn gathering_leaves_no_reservation_and_keeps_the_pool() {
     let mut buffer = BufferList::with_read_size(2048).with_provider(pool.clone());
     buffer.give(SharedBuffer::from_static(b"given"));
     buffer.extend(b" own");
-    buffer.data_mut().make_ascii_uppercase();
+    buffer.make_contiguous().make_ascii_uppercase();
     assert_eq!(segments(&buffer), [b"GIVEN OWN".to_vec()]);
     assert_eq!(buffer.own_mut().capacity(), 2048);
     assert!(pool.try_acquire().is_none());

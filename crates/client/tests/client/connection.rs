@@ -9,8 +9,8 @@ use base_http::{
 };
 use base_http_client::{Client, Endpoint, Error, Options};
 use base_scheduler::{
-    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, Cancelled, Clock, IoBuf,
-    IoBufSequence, IoBufSequenceMut, OperationError, OperationResult, SocketAddress, SocketClose,
+    BufferPoolOptions, BufferPooling, Cancellation, Cancelled, Clock, IoBuf, IoBufSequence,
+    IoBufSequenceMut, OperationError, OperationResult, OwnedBuffer, SocketAddress, SocketClose,
     SocketConnect, SocketDomain, SocketGetOption, SocketOpen, SocketOperation, SocketProtocol,
     SocketReceiveFlags, SocketReceiveResult, SocketSendFlags, SocketSetOption, SocketStreamReader,
     SocketStreamReading, SocketStreamWriter, SocketStreamWriting, SocketType, TcpNoDelay,
@@ -283,11 +283,7 @@ impl<'a> SocketStreamReading for Faults<'a> {
     fn socket_stream_reader<'scheduler>(
         &'scheduler self,
         socket: &NativeSocket,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, 'a>,
-    > {
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler, 'a>> {
         if self.plan.reader.load(Ordering::SeqCst) {
             return Err(injected("reader"));
         }
@@ -300,11 +296,7 @@ impl<'a> SocketStreamReading for Faults<'a> {
         &'scheduler self,
         socket: &NativeSocket,
         pool: Self::Pool,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, 'a>,
-    > {
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler, 'a>> {
         Ok(FaultReader {
             inner: self.inner.socket_stream_reader_with_pool(socket, pool)?,
             plan: self.plan.clone(),
@@ -315,11 +307,8 @@ impl<'a> SocketStreamWriting for Faults<'a> {
     fn socket_stream_writer<'scheduler>(
         &'scheduler self,
         socket: &NativeSocket,
-    ) -> io::Result<
-        impl SocketStreamWriter<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, 'a>,
-    > {
+    ) -> io::Result<impl SocketStreamWriter<Buffer = OwnedBuffer> + 'scheduler + use<'scheduler, 'a>>
+    {
         if self.plan.writer.load(Ordering::SeqCst) {
             return Err(injected("writer"));
         }
@@ -343,11 +332,10 @@ struct FaultReader<R> {
     plan: Arc<Plan>,
 }
 impl<R: SocketStreamReader> SocketStreamReader for FaultReader<R> {
-    type Buffer = R::Buffer;
     fn read(
         &mut self,
         cancellation: &Cancellation,
-    ) -> impl Future<Output = OperationResult<Option<Self::Buffer>>> + Send {
+    ) -> impl Future<Output = OperationResult<Option<OwnedBuffer>>> + Send {
         self.inner.read(cancellation)
     }
     async fn read_into(
@@ -402,6 +390,9 @@ struct FaultWriter<W> {
 }
 impl<W: SocketStreamWriter> SocketStreamWriter for FaultWriter<W> {
     type Buffer = W::Buffer;
+    fn reservation(&self) -> base_scheduler::Reservation {
+        self.inner.reservation()
+    }
     fn write(
         &mut self,
         buffer: &[u8],

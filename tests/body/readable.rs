@@ -69,7 +69,7 @@ fn borrowed_bodies_forward_reads_rewinding_and_closure() {
             read_rewind_and_close(&mut buffered, &never, None).await;
         assert!(rewindable && rewound);
         assert_eq!(read, Ok(Read::more(3)));
-        assert_eq!(buffer.data(), b"one");
+        assert_eq!(buffer.front().unwrap_or_default(), b"one");
         assert!(buffered.is_empty());
         assert!(buffered.rewind());
         assert_eq!(

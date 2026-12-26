@@ -10,8 +10,8 @@ use base_http::{
 use base_http_protocol::{HttpProtocols, NegotiationError};
 use base_http_server::{Error, Handler, Options, ServerContext};
 use base_scheduler::{
-    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, Clock, IoBuf, IoBufSequence,
-    OperationError, OperationResult, SocketAccept, SocketAddress, SocketClose, SocketLocalAddress,
+    BufferPoolOptions, BufferPooling, Cancellation, Clock, IoBuf, IoBufSequence, OperationError,
+    OperationResult, OwnedBuffer, SocketAccept, SocketAddress, SocketClose, SocketLocalAddress,
     SocketOperation, SocketPeerAddress, SocketSendFlags, SocketStreamReader, SocketStreamReading,
     SocketStreamWriter, SocketStreamWriting,
 };
@@ -496,6 +496,9 @@ async fn stalled(
 
 impl<W: SocketStreamWriter> SocketStreamWriter for StallingWriter<'_, W> {
     type Buffer = W::Buffer;
+    fn reservation(&self) -> base_scheduler::Reservation {
+        self.inner.reservation()
+    }
     async fn write(
         &mut self,
         buffer: &[u8],
@@ -605,22 +608,14 @@ impl<'a> SocketStreamReading for Stalling<'a> {
     fn socket_stream_reader<'scheduler>(
         &'scheduler self,
         socket: &NativeSocket,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, 'a>,
-    > {
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler, 'a>> {
         self.inner.socket_stream_reader(socket)
     }
     fn socket_stream_reader_with_pool<'scheduler>(
         &'scheduler self,
         socket: &NativeSocket,
         pool: Self::Pool,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, 'a>,
-    > {
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler, 'a>> {
         self.inner.socket_stream_reader_with_pool(socket, pool)
     }
 }
@@ -628,11 +623,8 @@ impl<'a> SocketStreamWriting for Stalling<'a> {
     fn socket_stream_writer<'scheduler>(
         &'scheduler self,
         socket: &NativeSocket,
-    ) -> io::Result<
-        impl SocketStreamWriter<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, 'a>,
-    > {
+    ) -> io::Result<impl SocketStreamWriter<Buffer = OwnedBuffer> + 'scheduler + use<'scheduler, 'a>>
+    {
         Ok(StallingWriter {
             inner: self.inner.socket_stream_writer(socket)?,
             clock: self.inner,

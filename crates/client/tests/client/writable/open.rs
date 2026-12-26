@@ -220,7 +220,7 @@ fn a_read_into_a_full_frame_takes_nothing_from_the_response() {
         let next = response.body.read(&mut full, 0, &never).await.unwrap();
         assert_eq!(next, base_http::body::Read::more(0));
         assert_eq!(response.body.try_read(&mut full, 0).unwrap(), None);
-        assert_eq!(full.data(), b"x");
+        assert_eq!(full.front().unwrap_or_default(), b"x");
         let mut received = Vec::new();
         let mut buffer = BufferList::new();
         loop {
@@ -229,7 +229,7 @@ fn a_read_into_a_full_frame_takes_nothing_from_the_response() {
                 .read(&mut buffer, usize::MAX, &never)
                 .await
                 .unwrap();
-            received.extend_from_slice(buffer.data());
+            received.extend_from_slice(buffer.front().unwrap_or_default());
             let n = buffer.len();
             buffer.advance(n);
             if next.is_end() {
@@ -289,7 +289,7 @@ fn reads_after_a_failed_response_read_report_closed() {
                 Ok(next) => {
                     assert!(!next.is_end());
                     while !buffer.is_empty() {
-                        let data = buffer.data();
+                        let data = buffer.front().unwrap_or_default();
                         received.extend_from_slice(data);
                         buffer.advance(data.len());
                     }

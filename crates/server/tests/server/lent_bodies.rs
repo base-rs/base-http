@@ -124,7 +124,7 @@ async fn read_all<B: ReadableBody>(body: &mut B, received: &AtomicUsize) -> Outc
         {
             Ok(next) => {
                 while !buffer.is_empty() {
-                    let chunk = buffer.data();
+                    let chunk = buffer.front().unwrap_or_default();
                     data.extend_from_slice(chunk);
                     let n = chunk.len();
                     received.fetch_add(n, Ordering::Release);

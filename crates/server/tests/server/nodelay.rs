@@ -4,7 +4,7 @@
 // Real TCP connections served through a scheduler that reads back each socket's TCP_NODELAY before closing it.
 use base_http_server::Options;
 use base_scheduler::{
-    BufferPool, BufferPoolOptions, BufferPooling, Cancellation, Clock, IoBuf, OperationResult,
+    BufferPoolOptions, BufferPooling, Cancellation, Clock, IoBuf, OperationResult, OwnedBuffer,
     SocketAccept, SocketAddress, SocketClose, SocketGetOption, SocketLocalAddress, SocketOperation,
     SocketPeerAddress, SocketSetOption, SocketStreamReader, SocketStreamReading,
     SocketStreamWriter, SocketStreamWriting, TcpNoDelay,
@@ -97,22 +97,14 @@ impl<'a> SocketStreamReading for Recording<'a> {
     fn socket_stream_reader<'scheduler>(
         &'scheduler self,
         socket: &NativeSocket,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, 'a>,
-    > {
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler, 'a>> {
         self.inner.socket_stream_reader(socket)
     }
     fn socket_stream_reader_with_pool<'scheduler>(
         &'scheduler self,
         socket: &NativeSocket,
         pool: Self::Pool,
-    ) -> io::Result<
-        impl SocketStreamReader<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, 'a>,
-    > {
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler, 'a>> {
         self.inner.socket_stream_reader_with_pool(socket, pool)
     }
 }
@@ -120,11 +112,8 @@ impl<'a> SocketStreamWriting for Recording<'a> {
     fn socket_stream_writer<'scheduler>(
         &'scheduler self,
         socket: &NativeSocket,
-    ) -> io::Result<
-        impl SocketStreamWriter<Buffer = <Self::Pool as BufferPool>::Buffer>
-        + 'scheduler
-        + use<'scheduler, 'a>,
-    > {
+    ) -> io::Result<impl SocketStreamWriter<Buffer = OwnedBuffer> + 'scheduler + use<'scheduler, 'a>>
+    {
         self.inner.socket_stream_writer(socket)
     }
     fn socket_stream_writer_with_buffer<'scheduler, B: IoBuf>(

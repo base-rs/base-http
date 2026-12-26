@@ -117,7 +117,7 @@ fn read_all<B: ReadableBody>(body: &mut B) -> Vec<u8> {
     while !next.is_end() {
         next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
         while !buffer.is_empty() {
-            let chunk = buffer.data();
+            let chunk = buffer.front().unwrap_or_default();
             data.extend_from_slice(chunk);
             let n = chunk.len();
             buffer.advance(n);

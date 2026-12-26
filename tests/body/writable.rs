@@ -40,10 +40,16 @@ fn borrowed_writers_forward_writes_flushes_and_closure() {
         // reads, so the second read marks the end.
         let mut buffer = BufferList::new();
         let next = body.read(&mut buffer, usize::MAX, &never).await.unwrap();
-        assert_eq!((buffer.data(), next.is_end()), (&b"one"[..], false));
+        assert_eq!(
+            (buffer.front().unwrap_or_default(), next.is_end()),
+            (&b"one"[..], false)
+        );
         buffer.advance(3);
         let next = body.read(&mut buffer, usize::MAX, &never).await.unwrap();
-        assert_eq!((buffer.data(), next.is_end()), (&b"two"[..], true));
+        assert_eq!(
+            (buffer.front().unwrap_or_default(), next.is_end()),
+            (&b"two"[..], true)
+        );
         assert!(matches!(
             writer.write_all(b"late", &never).await,
             Err(BodyError::Closed)
@@ -106,7 +112,7 @@ fn flushing_reports_cancellation_abandonment_and_reader_failure() {
     // Flushing does not consume or close the queue.
     let mut buffer = BufferList::new();
     let next = block_on(body.read(&mut buffer, usize::MAX, &never)).unwrap();
-    assert_eq!(buffer.data(), [1]);
+    assert_eq!(buffer.front().unwrap_or_default(), [1]);
     assert!(!next.is_end());
     body.close(None);
     assert!(matches!(

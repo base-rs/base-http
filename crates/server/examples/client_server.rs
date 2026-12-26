@@ -95,7 +95,7 @@ async fn client(
                 loop {
                     let next = response.read(&mut buffer, usize::MAX, cancellation).await?;
                     while !buffer.is_empty() {
-                        let data = buffer.data();
+                        let data = buffer.front().unwrap_or_default();
                         bytes.extend_from_slice(data);
                         buffer.advance(data.len());
                     }

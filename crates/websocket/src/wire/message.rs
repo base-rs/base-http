@@ -68,7 +68,7 @@ fn keep_large(bytes: &[u8], input: &StreamBuffer) -> Option<SharedBuffer> {
     if bytes.len() < input.fence_floor() {
         return None;
     }
-    input.share(bytes, 0)
+    input.share(bytes)
 }
 
 impl Deref for Bytes<'_> {

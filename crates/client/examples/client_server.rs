@@ -164,7 +164,7 @@ async fn print_response<B: ReadableBody>(
     loop {
         let next = response.read(&mut buffer, usize::MAX, cancellation).await?;
         while !buffer.is_empty() {
-            let data = buffer.data();
+            let data = buffer.front().unwrap_or_default();
             print!("{}", String::from_utf8_lossy(data));
             buffer.advance(data.len());
         }

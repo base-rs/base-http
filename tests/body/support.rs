@@ -15,7 +15,7 @@ pub async fn next_chunk<B: ReadableBody>(
     assert!(next.end.as_ref().is_none_or(|end| end.trailers().is_none()));
     let mut data = Vec::new();
     while !buffer.is_empty() {
-        let chunk = buffer.data();
+        let chunk = buffer.front().unwrap_or_default();
         data.extend_from_slice(chunk);
         buffer.advance(chunk.len());
     }

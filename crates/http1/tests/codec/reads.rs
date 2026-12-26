@@ -101,7 +101,7 @@ async fn read_checked<B: ReadableBody<Error = Error>>(
         if length != 0 {
             collected.reads += 1;
         }
-        collected.data.extend_from_slice(buffer.data_mut());
+        collected.data.extend_from_slice(buffer.make_contiguous());
         buffer.advance(length);
         if let Some(trailers) = next.end.map(End::into_trailers) {
             collected.trailers = trailers;
@@ -396,7 +396,7 @@ fn try_read_expecting_at<B: ReadableBody<Error = Error>>(
     match expected {
         Some((data, end)) => {
             let next = next.unwrap_or_else(|| panic!("expected {data:?}"));
-            assert_eq!(&buffer.data_mut()[before..], data);
+            assert_eq!(&buffer.make_contiguous()[before..], data);
             assert_eq!(next.size, data.len());
             assert_eq!(next.is_end(), end);
             let n = buffer.len();
@@ -440,7 +440,7 @@ fn fixed_input_is_read_synchronously_only_while_buffered() {
             read_once(&mut request.body, &mut buffer).await,
             Some(Ok(Read { size: 3, end: None }))
         ));
-        assert_eq!(buffer.data(), b"abc");
+        assert_eq!(buffer.front().unwrap_or_default(), b"abc");
         buffer.advance(3);
         try_read_expecting(&mut request.body, &mut buffer, None);
         assert!(!exchange.is_complete());
@@ -450,7 +450,10 @@ fn fixed_input_is_read_synchronously_only_while_buffered() {
             .read(&mut buffer, usize::MAX, &Cancellation::never())
             .await
             .unwrap();
-        assert_eq!((buffer.data(), next), (&b"defgh"[..], Read::last(5, None)));
+        assert_eq!(
+            (buffer.front().unwrap_or_default(), next),
+            (&b"defgh"[..], Read::last(5, None))
+        );
         assert!(exchange.is_complete());
     });
     assert!(input.is_reusable());
@@ -689,7 +692,10 @@ fn chunk_boundary_errors_found_synchronously_poison_the_input() {
                             .read(&mut buffer, usize::MAX, &never)
                             .await
                             .unwrap();
-                        assert_eq!((buffer.data(), next), (data, Read::more(data.len())));
+                        assert_eq!(
+                            (buffer.front().unwrap_or_default(), next),
+                            (data, Read::more(data.len()))
+                        );
                         buffer.advance(data.len());
                     }
                     request
@@ -788,7 +794,10 @@ fn a_buffer_limited_to_no_read_takes_nothing() {
                 .read(&mut buffer, 0, &Cancellation::never())
                 .await
                 .unwrap();
-            assert_eq!((buffer.data(), next), (&b"xyz"[..], Read::more(0)));
+            assert_eq!(
+                (buffer.front().unwrap_or_default(), next),
+                (&b"xyz"[..], Read::more(0))
+            );
             // Given data the buffer holds changes nothing.
             buffer.advance(3);
             buffer.give(b"given".to_vec());
@@ -798,7 +807,10 @@ fn a_buffer_limited_to_no_read_takes_nothing() {
                 .read(&mut buffer, 0, &Cancellation::never())
                 .await
                 .unwrap();
-            assert_eq!((buffer.data(), next), (&b"given"[..], Read::more(0)));
+            assert_eq!(
+                (buffer.front().unwrap_or_default(), next),
+                (&b"given"[..], Read::more(0))
+            );
             buffer.advance(5);
             let mut rest = Vec::new();
             loop {
@@ -807,7 +819,7 @@ fn a_buffer_limited_to_no_read_takes_nothing() {
                     .read(&mut buffer, usize::MAX, &Cancellation::never())
                     .await
                     .unwrap();
-                rest.extend_from_slice(buffer.data());
+                rest.extend_from_slice(buffer.front().unwrap_or_default());
                 let n = buffer.len();
                 buffer.advance(n);
                 if next.is_end() {
@@ -841,7 +853,10 @@ fn a_buffer_limited_to_no_read_takes_nothing() {
             .read(&mut buffer, 0, &Cancellation::never())
             .await
             .unwrap();
-        assert_eq!((buffer.data(), next), (&b".."[..], Read::more(0)));
+        assert_eq!(
+            (buffer.front().unwrap_or_default(), next),
+            (&b".."[..], Read::more(0))
+        );
     });
 }
 
@@ -893,7 +908,10 @@ fn raw_input_is_read_synchronously_only_while_buffered() {
             .read(&mut buffer, usize::MAX, &never)
             .await
             .unwrap();
-        assert_eq!((buffer.data(), next), (&b"raw"[..], Read::more(3)));
+        assert_eq!(
+            (buffer.front().unwrap_or_default(), next),
+            (&b"raw"[..], Read::more(3))
+        );
         buffer.advance(3);
         try_read_expecting(&mut request.body, &mut buffer, Some((b" mo", false)));
         try_read_expecting(&mut request.body, &mut buffer, Some((b"re", false)));
@@ -988,7 +1006,7 @@ fn a_dropped_read_leaves_the_buffers_data_unchanged() {
             expected.extend(vec![b'g'; 20000]);
             assert!(read_once(&mut request.body, &mut buffer).await.is_none());
             assert_eq!(buffer.len(), expected.len());
-            assert_eq!(buffer.data_mut(), expected);
+            assert_eq!(buffer.make_contiguous(), expected);
 
             // Cancelling the wait leaves it unchanged too.
             let cancellation = Cancellation::new();
@@ -1001,7 +1019,7 @@ fn a_dropped_read_leaves_the_buffers_data_unchanged() {
                     Some(Err(Error::Cancelled))
                 ));
             }
-            assert_eq!(buffer.data_mut(), expected);
+            assert_eq!(buffer.make_contiguous(), expected);
 
             // A later read adds after it.
             segments.push(b"de");
@@ -1011,7 +1029,7 @@ fn a_dropped_read_leaves_the_buffers_data_unchanged() {
                 .await
                 .unwrap();
             expected.extend_from_slice(b"de");
-            assert_eq!(buffer.data_mut(), expected);
+            assert_eq!(buffer.make_contiguous(), expected);
         });
         assert!(!input.is_poisoned());
     }
@@ -1028,12 +1046,12 @@ fn a_dropped_read_leaves_the_buffers_data_unchanged() {
         try_read_expecting(&mut request.body, &mut buffer, Some((b"ab", false)));
         buffer.extend(b"kept");
         assert!(read_once(&mut request.body, &mut buffer).await.is_none());
-        assert_eq!(buffer.data(), b"kept");
+        assert_eq!(buffer.front().unwrap_or_default(), b"kept");
         segments.push(b"cde\r\n0\r\n\r\n");
         assert!(matches!(
             read_once(&mut request.body, &mut buffer).await,
             Some(Ok(Read { size: 3, end: None }))
         ));
-        assert_eq!(buffer.data(), b"keptcde");
+        assert_eq!(buffer.front().unwrap_or_default(), b"keptcde");
     });
 }

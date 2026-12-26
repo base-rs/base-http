@@ -108,12 +108,12 @@ pub fn try_read<B: ReadableBody>(
 /// let mut buffer = BufferList::new();
 /// let message = Message::Binary((&[7; 3]).into());
 /// session::write_message(&mut Encoder::new(Role::Server), &message, None, &mut buffer);
-/// assert_eq!(buffer.data(), [0x82, 3, 7, 7, 7]);
+/// assert_eq!(buffer.front(), Some(&[0x82, 3, 7, 7, 7][..]));
 /// // Kept, it is sent as it was.
 /// let mut kept = BufferList::new();
 /// let owned = message.into_owned();
 /// session::write_message(&mut Encoder::new(Role::Server), &owned, None, &mut kept);
-/// assert_eq!(kept.data(), buffer.data());
+/// assert_eq!(kept.front(), buffer.front());
 /// ```
 ///
 /// # Panics
@@ -263,12 +263,11 @@ impl Drop for Lent<'_> {
         // Given data first, then what was read after it, which may lie in
         // the lent room, so it is copied aside before the room is given back.
         let rest = own.data().to_vec();
-        if !reads.gives
-            && let Some((loan, _)) = own.take_loan()
-        {
-            input.restore(loan, 0);
-        } else {
-            own.clear();
+        // Cleared, the own storage gives the lent room back, committing
+        // nothing; storage of its own is simply emptied.
+        own.clear();
+        if !reads.gives {
+            input.restore_from(own);
         }
         // Only the given data is left.
         for segment in buffer.segments() {

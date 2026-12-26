@@ -621,8 +621,8 @@ async fn duplex<S: Scheduler, H: Borrow<App>>(
             match response.body.read(&mut buffer, usize::MAX, &never()).await {
                 Ok(next) => {
                     while !buffer.is_empty() {
-                        echoed.extend_from_slice(buffer.data());
-                        let n = buffer.data().len();
+                        echoed.extend_from_slice(buffer.front().unwrap_or_default());
+                        let n = buffer.front().unwrap_or_default().len();
                         buffer.advance(n);
                     }
                     received.set(echoed.len() as u64);
@@ -830,7 +830,7 @@ pub async fn response_trailer<S: Scheduler, H: Borrow<App>>(context: &Context<'_
         .await
         .expect("read data");
     assert!(
-        buffer.data() == b"response trailer" && read == Read::more(16),
+        buffer.front().unwrap_or_default() == b"response trailer" && read == Read::more(16),
         "unexpected read: {buffer:?}, {read:?}"
     );
     app.release_response();

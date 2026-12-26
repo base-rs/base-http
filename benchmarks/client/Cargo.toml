@@ -39,10 +39,10 @@ debug = 0
 
 # Buffer model step 3, local only, for measurement.
 [patch.crates-io]
-base-buffer = { path = "../../../base-buffer-step3-impl" }
-base-scheduler = { path = "../../../base-scheduler-step3" }
-base-scheduler-native = { path = "../../../base-scheduler-step3/crates/native" }
-base-scheduler-selector = { path = "../../../base-scheduler-step3/crates/selector" }
-base-scheduler-timers = { path = "../../../base-scheduler-step3/crates/timers" }
-base-scheduler-tokio = { path = "../../../base-scheduler-step3/crates/tokio" }
-base-scheduler-iouring = { path = "../../../base-scheduler-step3/crates/iouring" }
+base-buffer = { path = "../../../base-buffer-simplify" }
+base-scheduler = { path = "../../../base-scheduler-simplify" }
+base-scheduler-native = { path = "../../../base-scheduler-simplify/crates/native" }
+base-scheduler-selector = { path = "../../../base-scheduler-simplify/crates/selector" }
+base-scheduler-timers = { path = "../../../base-scheduler-simplify/crates/timers" }
+base-scheduler-tokio = { path = "../../../base-scheduler-simplify/crates/tokio" }
+base-scheduler-iouring = { path = "../../../base-scheduler-simplify/crates/iouring" }

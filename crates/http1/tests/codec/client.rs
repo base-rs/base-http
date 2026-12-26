@@ -1121,7 +1121,10 @@ fn input_failures_are_reported_for_heads_and_tunnels() {
             .read(&mut buffer, usize::MAX, &never)
             .await
             .unwrap();
-        assert_eq!((buffer.data(), next), (&b"raw"[..], Read::more(3)));
+        assert_eq!(
+            (buffer.front().unwrap_or_default(), next),
+            (&b"raw"[..], Read::more(3))
+        );
         assert!(is_io(
             response.body.read(&mut buffer, usize::MAX, &never).await,
             io::ErrorKind::ConnectionReset
@@ -1284,7 +1287,7 @@ fn detached_response_bodies_read_through_their_reader() {
                     Some(next) => next,
                     None => reader.read_body(&mut body, &mut buffer, usize::MAX, &never).await.unwrap(),
                 };
-                received.extend_from_slice(buffer.data());
+                received.extend_from_slice(buffer.front().unwrap_or_default());
                 let n = buffer.len();
                 buffer.advance(n);
                 if next.is_end() {

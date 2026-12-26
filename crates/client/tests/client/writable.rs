@@ -150,7 +150,7 @@ fn sequential_writes_flush_without_reading_and_share_pool_with_call() {
                 .await
                 .unwrap();
             while !read.is_empty() {
-                let data = read.data();
+                let data = read.front().unwrap_or_default();
                 received.extend_from_slice(data);
                 read.advance(data.len());
             }
@@ -984,7 +984,7 @@ fn native_echo(tls: Option<bool>) {
                                     .await
                                     .unwrap();
                                 while !buffer.is_empty() {
-                                    let data = buffer.data();
+                                    let data = buffer.front().unwrap_or_default();
                                     assert!(data.iter().all(|byte| *byte == b'x'));
                                     length += data.len();
                                     buffer.advance(data.len());
