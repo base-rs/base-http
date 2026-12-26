@@ -21,7 +21,7 @@ use std::{
     collections::VecDeque,
     future::Future,
     io::{self, ErrorKind, Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -51,6 +51,8 @@ struct Scripted<'a> {
     sleeps: Mutex<Vec<bool>>,
     // Report a failure after closing the listener.
     fail_listener_close: bool,
+    // Set once the scheduler has closed the listener.
+    listener_closed: AtomicBool,
 }
 // The socket's native handle, which identifies it while it is open.
 #[cfg(unix)]
@@ -135,6 +137,9 @@ impl SocketClose for Scripted<'_> {
         let listener = closed == Closed::Listener;
         self.closed.lock().unwrap().push(closed);
         self.inner.socket_close(socket).await?;
+        if listener {
+            self.listener_closed.store(true, Ordering::SeqCst);
+        }
         if listener && self.fail_listener_close {
             return Err(io::Error::other("listener close failed"));
         }
@@ -242,8 +247,10 @@ struct Served<T> {
     peer: T,
     closed: Vec<Closed>,
     sleeps: Vec<bool>,
-    // Whether the port refused connections after serving.
-    refused: bool,
+    // Whether the scheduler closed the listener, which the tests check here
+    // rather than by connecting to its freed port, which another test may
+    // have bound since.
+    listener_closed: bool,
 }
 
 // Serve the listener through the script while `peer` runs on another thread with the server's address, its cancellation and a flag set once a backoff wait starts.
@@ -262,8 +269,9 @@ fn serve_scripted<T: Send + 'static>(
         sleeping: sleeping.clone(),
         sleeps: Mutex::default(),
         fail_listener_close,
+        listener_closed: AtomicBool::new(false),
     };
-    let (result, peer, refused) = block_on(async {
+    let (result, peer) = block_on(async {
         let (listener, address) = listener(&scheduler).await;
         *scripted.listener.lock().unwrap() = Some(handle(&listener));
         let cancellation = Cancellation::new();
@@ -285,9 +293,7 @@ fn serve_scripted<T: Send + 'static>(
         .run(&scripted, &cancellation)
         .await;
         let peer = peer.join().unwrap();
-        let refused = TcpStream::connect(address)
-            .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused);
-        (result, peer, refused)
+        (result, peer)
     });
     block_on(scheduler.shutdown());
     Served {
@@ -295,7 +301,7 @@ fn serve_scripted<T: Send + 'static>(
         peer,
         closed: scripted.closed.into_inner().unwrap(),
         sleeps: scripted.sleeps.into_inner().unwrap(),
-        refused,
+        listener_closed: scripted.listener_closed.into_inner(),
     }
 }
 
@@ -331,7 +337,7 @@ fn transient_accept_errors_are_survived_and_counted() {
     assert_eq!(served.sleeps, [false]);
     assert!(started.elapsed() >= Duration::from_millis(100));
     assert_eq!(served.closed, [Closed::Connection, Closed::Listener]);
-    assert!(served.refused);
+    assert!(served.listener_closed);
 }
 
 #[test]
@@ -357,7 +363,7 @@ fn connections_progress_during_an_accept_backoff() {
     assert!(statistics.accept_errors >= 1);
     // The connection completed before cancellation, so it closed first here.
     assert_eq!(served.closed, [Closed::Connection, Closed::Listener]);
-    assert!(served.refused);
+    assert!(served.listener_closed);
 }
 
 #[test]
@@ -377,7 +383,7 @@ fn cancellation_interrupts_an_accept_backoff() {
     // The wait in progress at cancellation ended early rather than expiring.
     assert_eq!(served.sleeps.last(), Some(&true));
     assert_eq!(served.closed, [Closed::Listener]);
-    assert!(served.refused);
+    assert!(served.listener_closed);
 }
 
 #[test]
@@ -399,7 +405,7 @@ fn a_fatal_accept_error_closes_the_listener_before_draining_connections() {
     assert_eq!(source.to_string(), "invalid input parameter");
     assert!(served.peer.is_empty());
     assert_eq!(served.closed, [Closed::Listener, Closed::Connection]);
-    assert!(served.refused);
+    assert!(served.listener_closed);
 }
 
 #[test]
@@ -413,7 +419,7 @@ fn a_fatal_accept_error_is_reported_in_preference_to_a_listener_close_failure() 
     let source = std::error::Error::source(&error).unwrap();
     assert_eq!(source.to_string(), "invalid input parameter");
     assert_eq!(served.closed, [Closed::Listener]);
-    assert!(served.refused);
+    assert!(served.listener_closed);
 }
 
 #[test]
@@ -423,5 +429,5 @@ fn a_listener_close_failure_is_reported_after_cancellation() {
     assert_eq!(error.to_string(), "HTTP server I/O failed");
     let source = std::error::Error::source(&error).unwrap();
     assert_eq!(source.to_string(), "listener close failed");
-    assert!(served.refused);
+    assert!(served.listener_closed);
 }
