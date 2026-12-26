@@ -199,7 +199,6 @@ name = "base-scheduler"
 version = "0.8.1"
 dependencies = [
  "base-buffer",
- "event-listener",
 ]
 
 [[package]]
