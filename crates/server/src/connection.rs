@@ -289,6 +289,8 @@ where
 {
     let Signals { stop, io } = signals;
     let relay = InterimRelay::new();
+    // One context serves every exchange, renewed for each.
+    let mut context = ServerContext::new(peer.clone(), relay.sender());
     loop {
         // A stop ends the wait for the next request, but not one the client has begun sending.
         let (mut request, exchange) = match input.read_request_with_idle(stop, io).await {
@@ -316,7 +318,7 @@ where
         progress.exchanging = true;
         request.scheme.get_or_insert_with(|| scheme.clone());
         let result = {
-            let mut context = ServerContext::new(peer.clone(), relay.sender());
+            context.renew(peer, &relay);
             let mut called = pin!(handler.call(request, &mut context, io));
             // Write each interim response the handler hands over while still
             // polling the handler, which waits for it. Each wait is cancellable

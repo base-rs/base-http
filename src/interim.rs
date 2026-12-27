@@ -110,6 +110,12 @@ impl<H> InterimResponses<H> {
     pub fn into_inner(self) -> H {
         self.handler
     }
+    /// Accept interim responses again, for another exchange, returning the
+    /// handler so that the caller can renew it for that exchange.
+    pub(crate) fn restart(&mut self) -> &mut H {
+        self.finished = false;
+        &mut self.handler
+    }
 }
 
 impl<H: InterimHandler> InterimResponses<H> {

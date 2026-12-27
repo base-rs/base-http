@@ -3,8 +3,9 @@
 
 //! Interim responses handed from a handler to the server that writes them.
 //!
-//! A server creates one [`InterimRelay`] per connection and gives each
-//! exchange's handler an [`InterimSender`]. A send hands its response head to
+//! A server creates one [`InterimRelay`] for each run of exchanges served one
+//! after another, one for each HTTP/1 connection or HTTP/2 worker, and gives
+//! each exchange's handler an [`InterimSender`]. A send hands its response head to
 //! the relay and waits until the server has written it. The server writes the
 //! head while it continues to poll the handler, so the handler's other work
 //! proceeds meanwhile. The sender borrows nothing from the server, so a context
@@ -61,7 +62,8 @@ fn take(slot: &mut Waker) -> Waker {
     std::mem::replace(slot, Waker::noop().clone())
 }
 
-/// The server's end of a connection's interim responses.
+/// The server's end of the interim responses of exchanges it serves one
+/// after another.
 pub struct InterimRelay {
     shared: Arc<Shared>,
 }
@@ -94,6 +96,18 @@ impl InterimRelay {
         InterimSender {
             shared: self.shared.clone(),
             exchange: self.shared.exchange.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Make `sender` this relay's sender for the current exchange: one of
+    /// this relay's is renewed in place, and any other replaced.
+    // Inlined with `ServerContext::renew` into the server's loops.
+    #[inline]
+    pub(crate) fn renew(&self, sender: &mut InterimSender) {
+        if Arc::ptr_eq(&sender.shared, &self.shared) {
+            sender.exchange = self.shared.exchange.load(Ordering::SeqCst);
+        } else {
+            *sender = self.sender();
         }
     }
 

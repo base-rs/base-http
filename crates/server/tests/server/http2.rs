@@ -30,6 +30,9 @@ use crate::support::{listener, scheduler};
 /// `release`. `/stream` streams a body longer than any window, and `/broken`
 /// sends some of its body and then fails; both report when dropped. `/keep`
 /// keeps its exchange's interim sender, which `/stale` then sends with.
+/// `/replace` replaces its whole context, `/swap` swaps it with one of its own
+/// and `/finish` finishes its interim responses; `/peer` sends a 103 and
+/// answers with the peer's address.
 #[derive(Clone)]
 struct Demo {
     cancelled: Arc<Mutex<Vec<String>>>,
@@ -114,6 +117,31 @@ impl<'h> Handler<'h, ServerContext> for Demo {
                 let hints = ResponseMetadata::new(Status::EARLY_HINTS);
                 let refused = kept.on_interim_response(hints, cancellation).await;
                 refused.unwrap_err().to_string().into_bytes()
+            }
+            "/replace" => {
+                let other = InterimRelay::new();
+                *context = ServerContext::new(Arc::default(), other.sender());
+                b"replaced".to_vec()
+            }
+            "/swap" => {
+                let other = InterimRelay::new();
+                let mut own = ServerContext::new(Arc::default(), other.sender());
+                std::mem::swap(context, &mut own);
+                b"swapped".to_vec()
+            }
+            "/finish" => {
+                context.interim().finish();
+                b"finished".to_vec()
+            }
+            "/peer" => {
+                let hints = ResponseMetadata::new(Status::EARLY_HINTS);
+                context
+                    .interim()
+                    .send_interim_response(hints, cancellation)
+                    .await
+                    .map_err(io::Error::other)?;
+                let address = context.peer().address().map(|address| address.to_string());
+                address.unwrap_or_default().into_bytes()
             }
             "/fail" => return Err(io::Error::other("failed")),
             "/wait" => {
@@ -511,6 +539,37 @@ fn interim_senders_kept_from_earlier_exchanges_send_nothing() {
         peer.closed();
     });
     assert_eq!(served.unwrap(), 4);
+}
+
+#[test]
+fn a_later_stream_sees_its_own_context_whatever_an_earlier_one_did_to_it() {
+    let (served, ()) = serve(Demo::new(), http2(Plaintext::Http2), |socket, _| {
+        let address = socket.local_addr().unwrap().to_string().into_bytes();
+        let mut peer = Peer::new(socket);
+        // One at a time, each exchange runs in the same worker, so it reuses
+        // the context that the exchange before it changed. This relies on
+        // `Exchanges::accept` handing sequential streams to the same idle
+        // worker, last in, first out; if worker selection changed, this would
+        // stop testing reuse.
+        for (path, body) in [
+            ("/replace", &b"replaced"[..]),
+            ("/swap", b"swapped"),
+            ("/finish", b"finished"),
+        ] {
+            let changed = peer.open(path, None);
+            assert_eq!(peer.response(changed), (Status::OK, body.to_vec()));
+            let next = peer.open("/peer", None);
+            assert_eq!(peer.response(next), (Status::OK, address.clone()));
+            let hinted = peer.events.iter().any(|event| matches!(
+                event,
+                Event::Interim { stream, head } if *stream == next && head.status == Status::EARLY_HINTS
+            ));
+            assert!(hinted, "no 103 after {path}");
+        }
+        peer.socket.shutdown(Shutdown::Write).unwrap();
+        peer.closed();
+    });
+    assert_eq!(served.unwrap(), 6);
 }
 
 #[test]

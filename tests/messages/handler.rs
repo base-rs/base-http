@@ -5,15 +5,17 @@
 //! server's handler and a client's alike.
 
 use base_http::{
-    ClientContext, Fields, Handler, HandlerContext, InterimRelay, Method, Peer, Request,
-    RequestOptions, Response, ResponseMetadata, ServerContext, Status,
+    ClientContext, Fields, Handler, HandlerContext, InterimHandler, InterimRelay,
+    InterimRelayError, Method, Peer, Request, RequestOptions, Response, ResponseMetadata,
+    ServerContext, Status,
     body::{BufferList, BufferedBody, Read, ReadableBody},
 };
 use base_scheduler::Cancellation;
-use futures_lite::future::{block_on, zip};
+use futures_lite::future::{block_on, poll_once, zip};
 use std::{
     convert::Infallible,
     io,
+    pin::pin,
     sync::{Arc, Mutex},
 };
 
@@ -328,4 +330,75 @@ fn a_server_middleware_reads_the_peer() {
     assert!(!plain.is_encrypted());
     assert_eq!(plain.application_protocol(), None);
     assert_eq!(plain, Peer::default());
+}
+
+/// Hand `context` an early hint and report whether `relay` receives it,
+/// completing its write when it does.
+fn relays_hint(context: &mut ServerContext, relay: &InterimRelay) -> bool {
+    let never = Cancellation::never();
+    let hint = ResponseMetadata::new(Status::EARLY_HINTS);
+    let mut sending = pin!(context.interim().send_interim_response(hint, &never));
+    assert!(block_on(poll_once(sending.as_mut())).is_none());
+    let Some(written) = block_on(poll_once(pin!(relay.next()))) else {
+        return false;
+    };
+    assert_eq!(written.status, Status::EARLY_HINTS);
+    relay.complete(Ok::<_, Infallible>(()));
+    block_on(sending).unwrap();
+    true
+}
+
+#[test]
+fn renewing_restores_a_peer_that_differs_by_pointer_even_with_equal_contents() {
+    let peer = Arc::new(Peer::default());
+    let relay = InterimRelay::new();
+    let mut context = ServerContext::new(peer.clone(), relay.sender());
+    context.renew(&peer, &relay);
+    assert!(Arc::ptr_eq(context.peer(), &peer));
+    assert_eq!(Arc::strong_count(&peer), 2);
+    // An equal peer in another allocation is a different connection's.
+    let other = Arc::new(Peer::default());
+    context.renew(&other, &relay);
+    assert!(Arc::ptr_eq(context.peer(), &other));
+    assert_eq!(Arc::strong_count(&peer), 1);
+}
+
+#[test]
+fn renewing_replaces_a_sender_from_another_relay() {
+    let peer = Arc::new(Peer::default());
+    let foreign = InterimRelay::new();
+    let relay = InterimRelay::new();
+    let mut context = ServerContext::new(peer.clone(), foreign.sender());
+    context.renew(&peer, &relay);
+    assert!(relays_hint(&mut context, &relay));
+    assert!(block_on(poll_once(pin!(foreign.next()))).is_none());
+}
+
+#[test]
+fn renewing_lets_the_context_send_in_the_next_exchange_and_leaves_stale_senders_refused() {
+    let peer = Arc::new(Peer::default());
+    let relay = InterimRelay::new();
+    let mut context = ServerContext::new(peer.clone(), relay.sender());
+    let mut stale = relay.sender();
+    relay.finish();
+    context.renew(&peer, &relay);
+    assert!(relays_hint(&mut context, &relay));
+    let refused = block_on(stale.on_interim_response(
+        ResponseMetadata::new(Status::EARLY_HINTS),
+        &Cancellation::never(),
+    ));
+    assert!(matches!(refused, Err(InterimRelayError::Finished)));
+    assert!(block_on(poll_once(pin!(relay.next()))).is_none());
+}
+
+#[test]
+fn renewing_accepts_interim_responses_again_after_a_handler_finished_them() {
+    let peer = Arc::new(Peer::default());
+    let relay = InterimRelay::new();
+    let mut context = ServerContext::new(peer.clone(), relay.sender());
+    context.interim().finish();
+    relay.finish();
+    context.renew(&peer, &relay);
+    assert!(!context.interim().is_finished());
+    assert!(relays_hint(&mut context, &relay));
 }
