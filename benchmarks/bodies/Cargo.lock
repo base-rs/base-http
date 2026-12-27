@@ -10,13 +10,15 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "base-buffer"
-version = "0.4.1"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0cf188803ea46b30f4e13296a0227ac19306de0408089fe6c90f6dd38f48cdc9"
 
 [[package]]
 name = "base-endpoint"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521683227466900f995daeb6657a586a797a0020aee01465689d8df6c2cf742c"
+checksum = "6a39b48228387d98c73d0f12f8051086ae2224295fb0fce81a41ced566fa0ca9"
 dependencies = [
  "base-scheduler",
 ]
@@ -58,7 +60,9 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler"
-version = "0.8.1"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f44e0a8e07935a84a3a752cefdeffbceadf291367f42fa865975f6998e755fb"
 dependencies = [
  "base-buffer",
 ]
@@ -133,23 +137,3 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
-
-[[patch.unused]]
-name = "base-scheduler-iouring"
-version = "0.8.1"
-
-[[patch.unused]]
-name = "base-scheduler-native"
-version = "0.8.1"
-
-[[patch.unused]]
-name = "base-scheduler-selector"
-version = "0.8.1"
-
-[[patch.unused]]
-name = "base-scheduler-timers"
-version = "0.8.1"
-
-[[patch.unused]]
-name = "base-scheduler-tokio"
-version = "0.8.1"

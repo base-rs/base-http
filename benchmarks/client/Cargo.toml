@@ -13,11 +13,11 @@ count-allocations = []
 [dependencies]
 base-http = { path = "../.." }
 base-http1 = { path = "../../crates/http1" }
-base-endpoint = { version = "0.6.0", features = ["rustls"] }
+base-endpoint = { version = "0.7.0", features = ["rustls"] }
 base-http-client = { path = "../../crates/client", features = ["rustls"] }
-base-pool = "=0.8.0"
-base-scheduler = "=0.8.1"
-base-scheduler-native = "=0.8.1"
+base-pool = "=0.9.0"
+base-scheduler = "=0.9.0"
+base-scheduler-native = "=0.9.0"
 futures-lite = "2.6.1"
 futures-util = { version = "0.3.31", default-features = false, features = ["alloc", "async-await"] }
 hdrhistogram = { version = "7.5", default-features = false }
@@ -36,13 +36,3 @@ tracing-subscriber = { version = "=0.3.23", default-features = false, features =
 
 [profile.release]
 debug = 0
-
-# Buffer model step 3, local only, for measurement.
-[patch.crates-io]
-base-buffer = { path = "../../../base-buffer-simplify" }
-base-scheduler = { path = "../../../base-scheduler-simplify" }
-base-scheduler-native = { path = "../../../base-scheduler-simplify/crates/native" }
-base-scheduler-selector = { path = "../../../base-scheduler-simplify/crates/selector" }
-base-scheduler-timers = { path = "../../../base-scheduler-simplify/crates/timers" }
-base-scheduler-tokio = { path = "../../../base-scheduler-simplify/crates/tokio" }
-base-scheduler-iouring = { path = "../../../base-scheduler-simplify/crates/iouring" }

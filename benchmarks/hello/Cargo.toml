@@ -22,10 +22,10 @@ required-features = ["profile-tools"]
 base-http = { path = "../.." }
 base-http-server = { path = "../../crates/server" }
 base-http1 = { path = "../../crates/http1" }
-base-scheduler = "=0.8.1"
-base-scheduler-native = "=0.8.1"
-base-scheduler-selector = "=0.8.1"
-base-scheduler-tokio = "=0.8.1"
+base-scheduler = "=0.9.0"
+base-scheduler-native = "=0.9.0"
+base-scheduler-selector = "=0.9.0"
+base-scheduler-tokio = "=0.9.0"
 futures-lite = "2.6.1"
 futures-util = { version = "0.3.31", default-features = false, features = ["alloc", "async-await"] }
 http-body-util = "0.1.3"
@@ -36,7 +36,7 @@ allocation-counter = { version = "=0.8.1", optional = true }
 rustc-demangle = { version = "=0.1.28", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-base-scheduler-iouring = "=0.8.1"
+base-scheduler-iouring = "=0.9.0"
 
 [profile.release]
 debug = 1
@@ -170,13 +170,3 @@ invalid-responses = "responses_invalid"
 arguments = ["closed", "--address", "{server.address}", "--connections", "64", "--workers", "2", "--body", "Hello, world!", "--expect-header", "Content-Type: text/plain", "--expect-header", "Content-Length: 13"]
 smoke-arguments = ["--warmup", "100ms", "--duration", "200ms", "--fail-on", "invalid"]
 measure-arguments = ["--warmup", "2s", "--duration", "8s", "--window-lead", "500ms"]
-
-# Buffer model step 3, local only, for measurement.
-[patch.crates-io]
-base-buffer = { path = "../../../base-buffer-simplify" }
-base-scheduler = { path = "../../../base-scheduler-simplify" }
-base-scheduler-native = { path = "../../../base-scheduler-simplify/crates/native" }
-base-scheduler-selector = { path = "../../../base-scheduler-simplify/crates/selector" }
-base-scheduler-timers = { path = "../../../base-scheduler-simplify/crates/timers" }
-base-scheduler-tokio = { path = "../../../base-scheduler-simplify/crates/tokio" }
-base-scheduler-iouring = { path = "../../../base-scheduler-simplify/crates/iouring" }
