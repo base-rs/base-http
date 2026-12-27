@@ -6,7 +6,10 @@
 #![doc = include_str!("../readme.md")]
 #![forbid(unsafe_code)]
 
-use base_endpoint::stream::ReadableStream;
+use base_endpoint::{
+    stream::ReadableStream,
+    tls::{TlsAccept, TlsAlpn, TlsDuplex},
+};
 use base_http::Scheme;
 use base_http_protocol::ProtocolError;
 
@@ -103,6 +106,8 @@ pub enum Error {
     Spawn(SpawnError),
     /// A spawned connection panicked; it is counted as a failed connection.
     Panicked,
+    /// The TLS acceptor refused the ALPN identifiers of [`Options::protocols`]' enabled protocols, so the server did not start; the source is the acceptor's reason.
+    Alpn(std::io::Error),
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -115,6 +120,9 @@ impl fmt::Display for Error {
             Self::Negotiation(error) => error.fmt(f),
             Self::Spawn(_) => f.write_str("HTTP connection could not be spawned"),
             Self::Panicked => f.write_str("HTTP connection panicked"),
+            Self::Alpn(_) => {
+                f.write_str("the TLS acceptor refused the enabled protocols' ALPN identifiers")
+            }
         }
     }
 }
@@ -129,6 +137,7 @@ impl std::error::Error for Error {
             Self::Negotiation(error) => error.source(),
             Self::Spawn(error) => Some(error),
             Self::Panicked => None,
+            Self::Alpn(error) => Some(error),
         }
     }
 }
@@ -465,11 +474,20 @@ async fn accept<S: SocketAccept + Clock>(
     }
 }
 
-/// Where a [`Server`] accepts connections, and whether it encrypts them.
-pub struct Endpoint<Socket> {
+/// Where a [`Server`] accepts connections, and whether it encrypts them: [`Plaintext`] until [`with_tls`](Endpoint::with_tls) makes it [`Tls`].
+pub struct Endpoint<Socket, Security = Plaintext> {
     listener: Socket,
-    #[cfg(feature = "rustls")]
-    tls: Option<std::sync::Arc<rustls::ServerConfig>>,
+    security: Security,
+}
+
+/// An [`Endpoint`]'s security when it serves connections unencrypted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Plaintext;
+
+/// An [`Endpoint`]'s security when it encrypts every connection with its acceptor, such as base-endpoint's `tls::Acceptor`.
+#[derive(Clone, Debug)]
+pub struct Tls<A> {
+    acceptor: A,
 }
 
 /// The listen backlog [`Endpoint::bind`] requests.
@@ -480,8 +498,7 @@ impl<Socket> Endpoint<Socket> {
     pub fn new(listener: Socket) -> Self {
         Self {
             listener,
-            #[cfg(feature = "rustls")]
-            tls: None,
+            security: Plaintext,
         }
     }
 
@@ -510,19 +527,172 @@ impl<Socket> Endpoint<Socket> {
         Ok(Self::new(socket))
     }
 
+    /// Encrypt every accepted connection with `acceptor`, any implementation of base-endpoint's `TlsAccept` and `TlsAlpn`, such as its `tls::Acceptor`. The server replaces the acceptor's ALPN protocols with those of [`Options::protocols`], so the handshake selects an enabled engine, and [`Server::run`] fails with [`Error::Alpn`] if the acceptor refuses them; handshakes occupy connection slots and progress concurrently with acceptance.
+    pub fn with_tls<A>(self, acceptor: A) -> Endpoint<Socket, Tls<A>> {
+        Endpoint {
+            listener: self.listener,
+            security: Tls { acceptor },
+        }
+    }
+}
+
+impl<Socket, Sec> Endpoint<Socket, Sec> {
     /// The listening socket, for example to read the address it is bound to.
     pub fn listener(&self) -> &Socket {
         &self.listener
     }
+}
 
-    /// Encrypt every accepted connection with `config`. The server sets its
-    /// ALPN protocols from [`Options::protocols`], so the handshake selects an
-    /// enabled engine; handshakes occupy connection slots and progress
-    /// concurrently with acceptance.
-    #[cfg(feature = "rustls")]
-    pub fn with_tls(mut self, config: std::sync::Arc<rustls::ServerConfig>) -> Self {
-        self.tls = Some(config);
-        self
+// Generic over the scheduler and bounded as the implementations are, so that no other crate can implement `SecurityFor` for a `Tls` without overlapping this crate's implementation.
+mod sealed {
+    pub trait Sealed<S> {}
+}
+impl<S> sealed::Sealed<S> for Plaintext {}
+impl<S, A> sealed::Sealed<S> for Tls<A>
+where
+    S: SocketOperation,
+    A: TlsAccept<S, S::Socket> + TlsAlpn,
+    A::Connection: TlsDuplex<S, Transport = S::Socket> + 'static,
+{
+}
+
+/// How a [`Server`] serves the connections it accepts on scheduler `S`: [`Plaintext`], or [`Tls`] with an acceptor whose connections run their plaintext through base-endpoint's `TlsDuplex`. [`Server::run`] chooses between them once, before accepting.
+///
+/// Sealed: only [`Plaintext`] and [`Tls`] implement it; other crates can use it in bounds but not implement it.
+pub trait SecurityFor<S: SocketOperation>: sealed::Sealed<S> + Send {
+    #[doc(hidden)]
+    fn serve<'p, P, H>(
+        self,
+        parent: P,
+        listener: S::Socket,
+        handler: &'p H,
+        options: &'p Options,
+        cancellation: &Cancellation,
+    ) -> impl Future<Output = Result<Statistics, Error>> + Send
+    where
+        Self: 'p,
+        P: Parent<'p, Scheduler = S>,
+        S: SocketAccept
+            + Clock
+            + SocketSetOption<TcpNoDelay>
+            + SocketStreamReading
+            + SocketStreamWriting
+            + SocketClose
+            + SocketPeerAddress
+            + SocketLocalAddress
+            + Sync
+            + 'p,
+        S::Socket: Send + Sync + 'static,
+        H: Handler<'p, ServerContext> + Sync;
+}
+
+impl<S: SocketOperation> SecurityFor<S> for Plaintext {
+    async fn serve<'p, P, H>(
+        self,
+        parent: P,
+        listener: S::Socket,
+        handler: &'p H,
+        options: &'p Options,
+        cancellation: &Cancellation,
+    ) -> Result<Statistics, Error>
+    where
+        P: Parent<'p, Scheduler = S>,
+        S: SocketAccept
+            + Clock
+            + SocketSetOption<TcpNoDelay>
+            + SocketStreamReading
+            + SocketStreamWriting
+            + SocketClose
+            + SocketPeerAddress
+            + SocketLocalAddress
+            + Sync
+            + 'p,
+        S::Socket: Send + Sync + 'static,
+        H: Handler<'p, ServerContext> + Sync,
+    {
+        let scheduler = parent.scheduler();
+        serve_with(
+            parent,
+            listener,
+            options,
+            cancellation,
+            move |socket, stop, io| async move {
+                nodelay(scheduler, &socket, options, &stop).await;
+                connection_outcome(scheduler, socket, handler, options, &stop, &io).await
+            },
+        )
+        .await
+    }
+}
+
+impl<S, A> SecurityFor<S> for Tls<A>
+where
+    S: SocketOperation,
+    A: TlsAccept<S, S::Socket> + TlsAlpn,
+    A::Connection: TlsDuplex<S, Transport = S::Socket> + 'static,
+{
+    async fn serve<'p, P, H>(
+        self,
+        parent: P,
+        listener: S::Socket,
+        handler: &'p H,
+        options: &'p Options,
+        cancellation: &Cancellation,
+    ) -> Result<Statistics, Error>
+    where
+        Self: 'p,
+        P: Parent<'p, Scheduler = S>,
+        S: SocketAccept
+            + Clock
+            + SocketSetOption<TcpNoDelay>
+            + SocketStreamReading
+            + SocketStreamWriting
+            + SocketClose
+            + SocketPeerAddress
+            + SocketLocalAddress
+            + Sync
+            + 'p,
+        S::Socket: Send + Sync + 'static,
+        H: Handler<'p, ServerContext> + Sync,
+    {
+        let scheduler = parent.scheduler();
+        let protocols: Vec<&[u8]> = options
+            .protocols
+            .enabled
+            .iter()
+            .map(|protocol| protocol.alpn())
+            .collect();
+        // Shared by every connection, which a spawned connection cannot borrow from this future.
+        let acceptor = match self.acceptor.with_alpn_protocols(&protocols) {
+            Ok(acceptor) => Arc::new(acceptor),
+            Err(error) => {
+                // The refusal explains a consequent close failure.
+                let _ = scheduler.socket_close(listener).await;
+                return Err(Error::Alpn(error));
+            }
+        };
+        serve_with(
+            parent,
+            listener,
+            options,
+            cancellation,
+            move |socket, stop, io| {
+                let acceptor = Arc::clone(&acceptor);
+                async move {
+                    nodelay(scheduler, &socket, options, &stop).await;
+                    match acceptor.accept(scheduler, socket, &stop).await {
+                        Ok(connection) => {
+                            tls_connection_outcome(
+                                scheduler, connection, handler, options, &stop, &io,
+                            )
+                            .await
+                        }
+                        Err(error) => Outcome::failed(Err(error.into())),
+                    }
+                }
+            },
+        )
+        .await
     }
 }
 
@@ -544,14 +714,14 @@ impl<Socket> Endpoint<Socket> {
 ///     server.run(scope, &cancellation).await
 /// });
 /// ```
-pub struct Server<'h, H, Socket> {
+pub struct Server<'h, H, Socket, Security = Plaintext> {
     handler: &'h H,
-    endpoint: Endpoint<Socket>,
+    endpoint: Endpoint<Socket, Security>,
     options: &'h Options,
 }
 
-impl<'h, H, Socket> Server<'h, H, Socket> {
-    pub fn new(handler: &'h H, endpoint: Endpoint<Socket>, options: &'h Options) -> Self {
+impl<'h, H, Socket, Sec> Server<'h, H, Socket, Sec> {
+    pub fn new(handler: &'h H, endpoint: Endpoint<Socket, Sec>, options: &'h Options) -> Self {
         Self {
             handler,
             endpoint,
@@ -591,6 +761,8 @@ impl<'h, H, Socket> Server<'h, H, Socket> {
     /// including scheduler closure or a failed backoff wait, is returned after the
     /// same shutdown sequence, in preference to a listener close failure, as is a
     /// failure to spawn a connection.
+    ///
+    /// With [`Tls`], `run` first gives the acceptor the ALPN identifiers of the enabled protocols; if it refuses them, `run` closes the listener and returns [`Error::Alpn`] without accepting.
     pub fn run<'p, P, S>(
         self,
         parent: P,
@@ -611,6 +783,7 @@ impl<'h, H, Socket> Server<'h, H, Socket> {
             + 'p,
         Socket: Send + Sync + 'static,
         H: Handler<'p, ServerContext> + Sync,
+        Sec: SecurityFor<S> + 'p,
     {
         // Stating `Send` on the returned type proves it here, for every request
         // body lifetime, rather than in each caller's future.
@@ -618,8 +791,8 @@ impl<'h, H, Socket> Server<'h, H, Socket> {
     }
 }
 
-async fn run<'h, 'p, P, S, H, Socket>(
-    server: Server<'h, H, Socket>,
+async fn run<'h, 'p, P, S, H, Socket, Sec>(
+    server: Server<'h, H, Socket, Sec>,
     parent: P,
     cancellation: &Cancellation,
 ) -> Result<Statistics, Error>
@@ -638,55 +811,18 @@ where
         + 'p,
     Socket: Send + Sync + 'static,
     H: Handler<'p, ServerContext> + Sync,
+    Sec: SecurityFor<S> + 'p,
 {
     let Server {
         handler,
         endpoint,
         options,
     } = server;
-    let scheduler = parent.scheduler();
     // The endpoint's choice is made once, entering fully typed connection code.
-    #[cfg(feature = "rustls")]
-    if let Some(config) = endpoint.tls {
-        use base_endpoint::tls::{TlsAcceptor, rustls::RustlsAcceptor};
-        let mut config = (*config).clone();
-        config.alpn_protocols = options.protocols.alpn_protocols();
-        // Shared by every connection, which a spawned connection cannot borrow from this future.
-        let acceptor = Arc::new(RustlsAcceptor::new(Arc::new(config)));
-        return serve_with(
-            parent,
-            endpoint.listener,
-            options,
-            cancellation,
-            move |socket, stop, io| {
-                let acceptor = Arc::clone(&acceptor);
-                async move {
-                    nodelay(scheduler, &socket, options, &stop).await;
-                    match acceptor.accept(scheduler, socket, &stop).await {
-                        Ok(connection) => {
-                            tls_connection_outcome(
-                                scheduler, connection, handler, options, &stop, &io,
-                            )
-                            .await
-                        }
-                        Err(error) => Outcome::failed(Err(error.into())),
-                    }
-                }
-            },
-        )
-        .await;
-    }
-    serve_with(
-        parent,
-        endpoint.listener,
-        options,
-        cancellation,
-        move |socket, stop, io| async move {
-            nodelay(scheduler, &socket, options, &stop).await;
-            connection_outcome(scheduler, socket, handler, options, &stop, &io).await
-        },
-    )
-    .await
+    endpoint
+        .security
+        .serve(parent, endpoint.listener, handler, options, cancellation)
+        .await
 }
 
 // A latency hint only: the connection is served without it.
@@ -835,15 +971,10 @@ fn record(statistics: &mut Statistics, placed: Result<Outcome, TaskError>) {
     }
 }
 
-/// Serve HTTP/1 over an already authenticated TLS connection. ALPN is
-/// interpreted by HTTP before any request is admitted. A graceful stop behaves
-/// as for [`serve_connection`]. A connection the server closes cleanly sends
-/// `close_notify` within [`Options::close_time`], when the client reads it,
-/// and otherwise closes without it once that time passes.
-#[cfg(feature = "rustls")]
-pub fn serve_tls_connection<'scope, S, H>(
+/// Serve HTTP/1 over an already authenticated TLS connection. ALPN is interpreted by HTTP before any request is admitted, so the acceptor's ALPN protocols should be those of [`Options::protocols`]. A graceful stop behaves as for [`serve_connection`]. A connection the server closes cleanly sends `close_notify` within [`Options::close_time`], when the client reads it, and otherwise closes without it once that time passes. `connection` is any connection whose plaintext runs through base-endpoint's `TlsDuplex`, such as one its `tls::Acceptor` accepted.
+pub fn serve_tls_connection<'scope, S, H, C>(
     scheduler: &'scope S,
-    connection: base_endpoint::tls::rustls::RustlsConnection<S::Socket>,
+    connection: C,
     handler: &H,
     options: &Options,
     cancellation: &Cancellation,
@@ -859,16 +990,16 @@ where
     H: Handler<'scope, ServerContext>,
     S: Sync,
     S::Socket: Send,
+    C: TlsDuplex<S, Transport = S::Socket> + 'scope,
 {
     // Stating `Send` on the returned type proves it here, for every request
     // body lifetime, rather than in each caller's future.
     serve_tls_connection_inner(scheduler, connection, handler, options, cancellation)
 }
 
-#[cfg(feature = "rustls")]
-async fn serve_tls_connection_inner<'scope, S, H>(
+async fn serve_tls_connection_inner<'scope, S, H, C>(
     scheduler: &'scope S,
-    connection: base_endpoint::tls::rustls::RustlsConnection<S::Socket>,
+    connection: C,
     handler: &H,
     options: &Options,
     cancellation: &Cancellation,
@@ -882,6 +1013,7 @@ where
         + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
+    C: TlsDuplex<S, Transport = S::Socket> + 'scope,
 {
     let outcome = tls_connection_outcome(
         scheduler,
@@ -895,10 +1027,9 @@ where
     outcome.result.map(|()| outcome.requests)
 }
 
-#[cfg(feature = "rustls")]
-async fn tls_connection_outcome<'scope, S, H>(
+async fn tls_connection_outcome<'scope, S, H, C>(
     scheduler: &'scope S,
-    connection: base_endpoint::tls::rustls::RustlsConnection<S::Socket>,
+    connection: C,
     handler: &H,
     options: &Options,
     stop: &Cancellation,
@@ -913,15 +1044,15 @@ where
         + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
+    C: TlsDuplex<S, Transport = S::Socket> + 'scope,
 {
-    use base_endpoint::tls::TlsSession;
     // A stop ends the connection's wait for another request, while its I/O, a
     // deferred child of the stop, finishes the exchange in progress until the
     // stop is forced. Each is watched, so that its waits share one registration.
     let stop = &stop.watch();
     let io = &io.watch();
     let selected = connection.negotiated_protocol().map(<[u8]>::to_vec);
-    let socket = connection.socket();
+    let socket = connection.transport();
     let peer = Arc::new(
         Peer::new(
             scheduler.socket_peer_address(socket).ok(),

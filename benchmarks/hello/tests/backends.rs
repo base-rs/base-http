@@ -5,11 +5,12 @@
 //! does before each sample. Nothing here is timed: the watchdog only turns a
 //! hung backend into a failure that names it, instead of a stalled job.
 
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{Shutdown, TcpStream},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
     time::Duration,
 };
@@ -23,6 +24,8 @@ const HTTP: &[&str] = &[
     #[cfg(target_os = "linux")]
     "base-iouring",
 ];
+
+const HTTPS: &[&str] = &["base-native-tls", "hyper-tokio-tls"];
 
 const RAW: &[&str] = &[
     "base-native-raw",
@@ -111,7 +114,7 @@ impl Drop for Server {
 
 /// Write one request in a single write, so that a raw backend, which replies to
 /// every read, sees it as one read.
-fn request(backend: &str, step: &str, stream: &mut TcpStream, fields: &str) {
+fn request(backend: &str, step: &str, stream: &mut impl Write, fields: &str) {
     let request = format!("GET / HTTP/1.1\r\nHost: localhost\r\n{fields}\r\n");
     let written = stream.write(request.as_bytes()).unwrap_or_else(|error| {
         panic!(
@@ -127,7 +130,7 @@ fn request(backend: &str, step: &str, stream: &mut TcpStream, fields: &str) {
 }
 
 /// Read one complete response, returning its lowercase field lines and body.
-fn response(backend: &str, step: &str, stream: &mut TcpStream) -> (Vec<String>, Vec<u8>) {
+fn response(backend: &str, step: &str, stream: &mut impl Read) -> (Vec<String>, Vec<u8>) {
     let fail = |error: io::Error| -> ! {
         panic!(
             "{backend}: {step}: reading the response failed: {}",
@@ -183,7 +186,7 @@ fn check(backend: &str, step: &str, fields: &[String], body: &[u8]) {
 }
 
 /// Read until the server closes the connection, and require that it sent nothing more.
-fn expect_close(backend: &str, step: &str, stream: &mut TcpStream) {
+fn expect_close(backend: &str, step: &str, stream: &mut impl Read) {
     let mut rest = Vec::new();
     stream.read_to_end(&mut rest).unwrap_or_else(|error| {
         panic!(
@@ -203,18 +206,60 @@ fn expect_close(backend: &str, step: &str, stream: &mut TcpStream) {
 fn http_backends_reuse_and_close_connections() {
     for backend in HTTP {
         let (_server, mut stream) = Server::connect(backend);
-        for index in 1..=2 {
-            let step = format!("keep-alive request {index}");
-            request(backend, &step, &mut stream, "");
-            let (fields, body) = response(backend, &step, &mut stream);
-            check(backend, &step, &fields, &body);
-        }
-        let step = "closing request";
-        request(backend, step, &mut stream, "Connection: close\r\n");
-        let (fields, body) = response(backend, step, &mut stream);
-        check(backend, step, &fields, &body);
-        expect_close(backend, "after the closing request", &mut stream);
+        reuse_and_close(backend, &mut stream);
     }
+}
+
+/// The HTTPS backends behave as the HTTP ones, after a TLS 1.3 handshake that
+/// verifies the server's fixed `localhost` certificate and negotiates `http/1.1`.
+/// The end of the stream must follow the server's close notification.
+#[test]
+fn https_backends_reuse_and_close_connections() {
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in CertificateDer::pem_slice_iter(include_bytes!("../src/localhost.pem")) {
+        roots.add(certificate.unwrap()).unwrap();
+    }
+    // The servers' provider.
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let config = Arc::new(config);
+    for backend in HTTPS {
+        let (_server, stream) = Server::connect(backend);
+        let name = ServerName::try_from("localhost").unwrap();
+        let connection = rustls::ClientConnection::new(config.clone(), name).unwrap();
+        let mut stream = rustls::StreamOwned::new(connection, stream);
+        reuse_and_close(backend, &mut stream);
+        assert_eq!(
+            stream.conn.alpn_protocol(),
+            Some(&b"http/1.1"[..]),
+            "{backend}: the negotiated protocol"
+        );
+        assert_eq!(
+            stream.conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3),
+            "{backend}: the negotiated version"
+        );
+    }
+}
+
+/// Two keep-alive requests, then one that asks the server to close.
+fn reuse_and_close(backend: &str, stream: &mut (impl Read + Write)) {
+    for index in 1..=2 {
+        let step = format!("keep-alive request {index}");
+        request(backend, &step, stream, "");
+        let (fields, body) = response(backend, &step, stream);
+        check(backend, &step, &fields, &body);
+    }
+    let step = "closing request";
+    request(backend, step, stream, "Connection: close\r\n");
+    let (fields, body) = response(backend, step, stream);
+    check(backend, step, &fields, &body);
+    expect_close(backend, "after the closing request", stream);
 }
 
 /// A raw backend writes one fixed response for every read and closes when it

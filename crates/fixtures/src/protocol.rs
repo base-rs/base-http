@@ -732,7 +732,7 @@ pub async fn broken_server<S: Scheduler, H: Borrow<App>>(context: &Context<'_, S
 
 /// A response body shorter than its declared length fails the client's read.
 ///
-/// The server abandons the connection, so the cause depends on the transport: plaintext reports a truncated message, and TLS reports the missing `close_notify` instead.
+/// The server abandons the connection, so the cause depends on the transport: plaintext reports a truncated message, and TLS reports the missing close notification instead.
 pub async fn incorrect_length<S: Scheduler, H: Borrow<App>>(context: &Context<'_, S, H>) {
     let mut response = context
         .client()
@@ -751,7 +751,7 @@ pub async fn incorrect_length<S: Scheduler, H: Borrow<App>>(context: &Context<'_
     // The innermost cause each transport reports.
     const CAUSES: [(&str, &str); 2] = [
         ("http", "truncated HTTP/1 message"),
-        ("https", "close_notify"),
+        ("https", "TLS close notification"),
     ];
     let scheme = context.endpoint().scheme();
     let (_, expected) = CAUSES

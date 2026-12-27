@@ -899,16 +899,14 @@ fn native_echo(tls: Option<bool>) {
                     .unwrap()
                     .remove(0);
                 let address = scheduler.socket_local_address(&listener).unwrap();
-                let endpoint = Endpoint::new(address);
-                #[cfg(not(feature = "rustls"))]
-                assert!(tls.is_none());
-                #[cfg(feature = "rustls")]
-                let (endpoint, server_config) = if let Some(tls12) = tls {
-                    let (client, server) = crate::support::configs(tls12);
-                    (endpoint.with_tls(client, "localhost"), Some(server))
-                } else {
-                    (endpoint, None)
-                };
+                let (client_config, server_config) = tls.map(crate::support::configs).unzip();
+                let endpoint =
+                    Endpoint::new(address).with_optional_tls(client_config.map(|config| {
+                        base_http_client::Tls::new(
+                            base_endpoint::tls::Connector::from_rustls(config),
+                            "localhost",
+                        )
+                    }));
                 let stop = Cancellation::new();
                 let lifetime = Cancellation::new();
                 let (client, driver) = Client::new(
@@ -924,11 +922,11 @@ fn native_echo(tls: Option<bool>) {
                 )
                 .unwrap();
                 let server = async {
-                    #[cfg(feature = "rustls")]
                     if let Some(config) = server_config {
                         return base_http_server::Server::new(
                             &Echo,
-                            base_http_server::Endpoint::new(listener).with_tls(config),
+                            base_http_server::Endpoint::new(listener)
+                                .with_tls(base_endpoint::tls::Acceptor::from_rustls(config)),
                             &Default::default(),
                         )
                         .run(&scheduler, &stop)
@@ -1023,7 +1021,6 @@ fn native_echo(tls: Option<bool>) {
 fn direct_http_split_echo_under_backpressure() {
     native_echo(None);
 }
-#[cfg(feature = "rustls")]
 #[test]
 fn direct_https_split_echo_under_backpressure() {
     for tls12 in [false, true] {
@@ -1089,7 +1086,6 @@ fn direct_upload_progresses_while_response_consumption_is_paused() {
     });
     peer.join().unwrap();
 }
-#[cfg(feature = "rustls")]
 #[test]
 fn direct_https_upload_progresses_while_response_consumption_is_paused() {
     use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
@@ -1098,10 +1094,14 @@ fn direct_https_upload_progresses_while_response_consumption_is_paused() {
     let cert = identity.cert.der().clone();
     let mut roots = RootCertStore::empty();
     roots.add(cert.clone()).unwrap();
-    let client = ClientConfig::builder()
+    let client = ClientConfig::builder_with_provider(crate::support::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let server = ServerConfig::builder()
+    let server = ServerConfig::builder_with_provider(crate::support::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(
             vec![cert],
@@ -1118,7 +1118,10 @@ fn direct_https_upload_progresses_while_response_consumption_is_paused() {
         paused_input_peer(stream, uploaded);
     });
     run_endpoint(
-        Endpoint::new(address).with_tls(Arc::new(client), "localhost"),
+        Endpoint::new(address).with_tls(
+            base_endpoint::tls::Connector::from_rustls(Arc::new(client)),
+            "localhost",
+        ),
         Options::default(),
         async move |client| {
             paused_input_application(client, complete).await;

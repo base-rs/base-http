@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::{
-    Endpoint, Error, Options,
+    Endpoint, Error, Options, Plaintext, Security, Tls,
     driver::{Lifetime, Queue, checked, lock},
     writable::{
         COMPLETE, ExchangeCompletion, FINALIZE, Open, OpenFactory, Opening, Return, ReturnTo,
@@ -11,18 +11,21 @@ use crate::{
 use base_endpoint::{
     AddressEndpoint, ConnectEndpoint,
     stream::{ReadableStream, WritableStream},
+    tls::{TlsAlpn, TlsClientEndpoint, TlsConnect, TlsDuplex, TlsSession},
 };
 use base_http_protocol::HttpProtocol;
 use base_http1::{RequestWriter, ResponseReader};
 use base_pool::{Admission, MultiplexBuildPermit, MultiplexResource};
 use base_scheduler::{
     Cancellation, Clock, OperationError, OperationResult, SocketClose, SocketConnect, SocketOpen,
-    SocketSetOption, SocketStreamReading, SocketStreamWriting, TcpNoDelay,
+    SocketOperation, SocketSetOption, SocketStreamReading, SocketStreamWriting, TcpNoDelay,
 };
 use event_listener::Event;
 use futures_channel::oneshot;
 use futures_util::FutureExt;
 use std::{
+    io,
+    net::SocketAddr,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -121,9 +124,9 @@ impl Drop for Owner<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run<'scope, S>(
+pub(crate) async fn run<'scope, S, Sec>(
     scheduler: &'scope S,
-    endpoint: Endpoint,
+    endpoint: Endpoint<Sec>,
     options: Options,
     build: MultiplexBuildPermit<Connection<'scope>>,
     cancellation: Cancellation,
@@ -139,6 +142,7 @@ pub(crate) async fn run<'scope, S>(
         + SocketStreamWriting
         + Clock,
     S::Socket: 'static,
+    Sec: SecurityFor<S>,
 {
     // The connection's waits share one registration with each of its signals.
     // A stop ends its session once no exchange holds it.
@@ -160,73 +164,155 @@ pub(crate) async fn run<'scope, S>(
     let mut ready = Some(ready);
     let result = async {
         let address = endpoint.address;
-        let endpoint_transport = TcpEndpoint {
+        let transport = TcpEndpoint {
             address: AddressEndpoint::new(address),
             nodelay: options.tcp_nodelay,
         };
-        #[cfg(feature = "rustls")]
-        if let Some(tls) = endpoint.tls {
-            use base_endpoint::tls::{TlsClientEndpoint, TlsSession, rustls::RustlsConnector};
-            let mut config = (*tls.config).clone();
-            config.alpn_protocols = options.protocols.alpn_protocols();
-            let endpoint = TlsClientEndpoint::new(
-                endpoint_transport,
-                RustlsConnector::new(Arc::new(config)),
-                tls.server_name,
-            );
-            let transport = endpoint
-                .connect(scheduler, &cancellation)
-                .await
-                .map_err(|error| Error::connect(address, error))?;
-            let selected = transport.negotiated_protocol().map(<[u8]>::to_vec);
-            // The TLS lanes finish the exchange in progress under the deferred
-            // `io`; plain exchanges use their own signals, children of it.
-            let mut abrupt = false;
-            let result = transport
-                .with_duplex(scheduler, &io, |reader, writer| async {
-                    let protocol = options.protocols.negotiated(selected.as_deref())?;
-                    let closed = match protocol {
-                        HttpProtocol::Http1 => {
-                            let input = ResponseReader::new(reader, options.http1.clone())
-                                .expect("Client::new validated the HTTP/1 options");
-                            session(
-                                input,
-                                RequestWriter::new(writer),
-                                &mut owner,
-                                &mut build,
-                                &mut ready,
-                                &cancellation,
-                                &stop,
-                                &closing,
-                                queue.clone(),
-                            )
-                            .await
-                        }
-                    };
-                    // A close that did not end the output fails the session,
-                    // so that teardown aborts, sending no `close_notify` of its
-                    // own and waiting for nothing, as it would after a success.
-                    // The error is only a signal, replaced below.
-                    closed.and_then(|closed| match closed {
-                        Closed::Ended => Ok(()),
-                        Closed::Abrupt => {
-                            abrupt = true;
-                            Err(Error::Closed)
-                        }
-                    })
+        // The endpoint's choice is made once, entering fully typed connection code.
+        endpoint
+            .security
+            .establish(Establishment {
+                scheduler,
+                transport,
+                address,
+                options: &options,
+                owner: &mut owner,
+                build: &mut build,
+                ready: &mut ready,
+                cancellation: &cancellation,
+                stop: &stop,
+                io: &io,
+                closing: &closing,
+                queue: &queue,
+            })
+            .await
+    }
+    .await;
+    // Failed construction remains charged through socket/lane cleanup.
+    drop(build);
+    if let Some(ready) = ready {
+        let _ = ready.send(Err(result.as_ref().err().cloned().unwrap_or(Error::Closed)));
+    }
+    connection.finish(result);
+}
+
+/// What establishing one connection needs, besides its security, which chooses how [`run`] establishes it: [`plaintext`](Self::plaintext) or [`encrypted`](Self::encrypted). Only this crate can construct it, so the sealed [`SecurityFor`] is all that names it.
+pub struct Establishment<'a, 'scope, S> {
+    scheduler: &'scope S,
+    transport: TcpEndpoint,
+    address: SocketAddr,
+    options: &'a Options,
+    owner: &'a mut Owner<'scope>,
+    build: &'a mut Option<MultiplexBuildPermit<Connection<'scope>>>,
+    ready: &'a mut Option<oneshot::Sender<Result<(), Error>>>,
+    cancellation: &'a Cancellation,
+    stop: &'a Cancellation,
+    io: &'a Cancellation,
+    closing: &'a Closing<'a, S>,
+    queue: &'a Weak<Queue<'scope>>,
+}
+impl<'scope, S> Establishment<'_, 'scope, S>
+where
+    S: SocketOpen
+        + SocketConnect
+        + SocketClose
+        + SocketSetOption<TcpNoDelay>
+        + SocketStreamReading
+        + SocketStreamWriting
+        + Clock,
+    S::Socket: 'static,
+{
+    /// Connect through `connector`, verifying the server as `server_name`, and run the session over the connection's duplex.
+    async fn encrypted<C>(self, connector: C, server_name: String) -> Result<(), Error>
+    where
+        C: TlsConnect<S, S::Socket>,
+        C::Connection: TlsDuplex<S> + 'scope,
+    {
+        let Self {
+            scheduler,
+            transport,
+            address,
+            options,
+            owner,
+            build,
+            ready,
+            cancellation,
+            stop,
+            io,
+            closing,
+            queue,
+        } = self;
+        let endpoint = TlsClientEndpoint::new(transport, connector, server_name);
+        let transport = endpoint
+            .connect(scheduler, cancellation)
+            .await
+            .map_err(|error| Error::connect(address, error))?;
+        let selected = transport.negotiated_protocol().map(<[u8]>::to_vec);
+        // The TLS lanes finish the exchange in progress under the deferred
+        // `io`; plain exchanges use their own signals, children of it.
+        let mut abrupt = false;
+        let result = transport
+            .with_duplex(scheduler, io, |reader, writer| async {
+                let protocol = options.protocols.negotiated(selected.as_deref())?;
+                let closed = match protocol {
+                    HttpProtocol::Http1 => {
+                        let input = ResponseReader::new(reader, options.http1.clone())
+                            .expect("Client::new validated the HTTP/1 options");
+                        session(
+                            input,
+                            RequestWriter::new(writer),
+                            owner,
+                            build,
+                            ready,
+                            cancellation,
+                            stop,
+                            closing,
+                            queue.clone(),
+                        )
+                        .await
+                    }
+                };
+                // A close that did not end the output fails the session,
+                // so that teardown aborts, sending no `close_notify` of its
+                // own and waiting for nothing, as it would after a success.
+                // The error is only a signal, replaced below.
+                closed.and_then(|closed| match closed {
+                    Closed::Ended => Ok(()),
+                    Closed::Abrupt => {
+                        abrupt = true;
+                        Err(Error::Closed)
+                    }
                 })
-                .await;
-            // Closing without ending the output is not a failure of the
-            // connection. This also hides any error of teardown and of closing
-            // the socket, which plain TCP reports below; that is harmless,
-            // since the exchange that cut its request short has already
-            // reported its own error to its caller.
-            return if abrupt { Ok(()) } else { result };
-        }
+            })
+            .await;
+        // Closing without ending the output is not a failure of the
+        // connection. This also hides any error of teardown and of closing
+        // the socket, which plain TCP reports below; that is harmless,
+        // since the exchange that cut its request short has already
+        // reported its own error to its caller.
+        if abrupt { Ok(()) } else { result }
+    }
+
+    /// Connect over plain TCP, and run the session over the socket's directions.
+    async fn plaintext(self) -> Result<(), Error> {
+        let Self {
+            scheduler,
+            transport,
+            address,
+            options,
+            owner,
+            build,
+            ready,
+            cancellation,
+            stop,
+            closing,
+            queue,
+            ..
+        } = self;
         // A plain TCP connection negotiates nothing, so select its engine before connecting.
         let protocol = options.protocols.plaintext()?;
-        let socket = endpoint_transport
-            .connect(scheduler, &cancellation)
+        let socket = transport
+            .connect(scheduler, cancellation)
             .await
             .map_err(|error| Error::connect(address, error))?;
         let initialized = async {
@@ -252,12 +338,12 @@ pub(crate) async fn run<'scope, S>(
                 session(
                     input,
                     output,
-                    &mut owner,
-                    &mut build,
-                    &mut ready,
-                    &cancellation,
-                    &stop,
-                    &closing,
+                    owner,
+                    build,
+                    ready,
+                    cancellation,
+                    stop,
+                    closing,
                     queue.clone(),
                 )
                 .await
@@ -270,13 +356,113 @@ pub(crate) async fn run<'scope, S>(
         closed?;
         Ok(())
     }
-    .await;
-    // Failed construction remains charged through socket/lane cleanup.
-    drop(build);
-    if let Some(ready) = ready {
-        let _ = ready.send(Err(result.as_ref().err().cloned().unwrap_or(Error::Closed)));
+}
+
+/// How an [`Endpoint`]'s security connects on scheduler `S`: plainly, through a TLS connector whose connections run their plaintext through base-endpoint's `TlsDuplex`, or either, chosen at runtime. [`Client::new`](crate::Client::new) sets the connector's ALPN protocols once, and each connection then clones the endpoint's security.
+///
+/// Sealed: only [`Plaintext`], [`Tls`] and `Option<Tls<C>>` implement it; other crates can use it in bounds but not implement it.
+pub trait SecurityFor<S: SocketOperation>: Security {
+    #[doc(hidden)]
+    fn with_alpn_protocols(&self, protocols: &[&[u8]]) -> io::Result<Self>;
+    #[doc(hidden)]
+    fn establish<'a, 'scope>(
+        self,
+        establishment: Establishment<'a, 'scope, S>,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'a
+    where
+        Self: 'a,
+        S: SocketOpen
+            + SocketConnect
+            + SocketClose
+            + SocketSetOption<TcpNoDelay>
+            + SocketStreamReading
+            + SocketStreamWriting
+            + Clock,
+        S::Socket: 'static;
+}
+impl<S: SocketOperation> SecurityFor<S> for Plaintext {
+    fn with_alpn_protocols(&self, _: &[&[u8]]) -> io::Result<Self> {
+        Ok(Self)
     }
-    connection.finish(result);
+    fn establish<'a, 'scope>(
+        self,
+        establishment: Establishment<'a, 'scope, S>,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'a
+    where
+        Self: 'a,
+        S: SocketOpen
+            + SocketConnect
+            + SocketClose
+            + SocketSetOption<TcpNoDelay>
+            + SocketStreamReading
+            + SocketStreamWriting
+            + Clock,
+        S::Socket: 'static,
+    {
+        establishment.plaintext()
+    }
+}
+impl<S, C> SecurityFor<S> for Tls<C>
+where
+    S: SocketOperation,
+    C: TlsConnect<S, S::Socket> + TlsAlpn + Clone,
+    C::Connection: TlsDuplex<S> + 'static,
+{
+    fn with_alpn_protocols(&self, protocols: &[&[u8]]) -> io::Result<Self> {
+        Ok(Self {
+            connector: self.connector.with_alpn_protocols(protocols)?,
+            server_name: self.server_name.clone(),
+        })
+    }
+    fn establish<'a, 'scope>(
+        self,
+        establishment: Establishment<'a, 'scope, S>,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'a
+    where
+        Self: 'a,
+        S: SocketOpen
+            + SocketConnect
+            + SocketClose
+            + SocketSetOption<TcpNoDelay>
+            + SocketStreamReading
+            + SocketStreamWriting
+            + Clock,
+        S::Socket: 'static,
+    {
+        establishment.encrypted(self.connector, self.server_name)
+    }
+}
+impl<S, C> SecurityFor<S> for Option<Tls<C>>
+where
+    S: SocketOperation,
+    C: TlsConnect<S, S::Socket> + TlsAlpn + Clone,
+    C::Connection: TlsDuplex<S> + 'static,
+{
+    fn with_alpn_protocols(&self, protocols: &[&[u8]]) -> io::Result<Self> {
+        self.as_ref()
+            .map(|tls| tls.with_alpn_protocols(protocols))
+            .transpose()
+    }
+    async fn establish<'a, 'scope>(
+        self,
+        establishment: Establishment<'a, 'scope, S>,
+    ) -> Result<(), Error>
+    where
+        Self: 'a,
+        S: SocketOpen
+            + SocketConnect
+            + SocketClose
+            + SocketSetOption<TcpNoDelay>
+            + SocketStreamReading
+            + SocketStreamWriting
+            + Clock,
+        S::Socket: 'static,
+    {
+        match self {
+            Some(tls) => tls.establish(establishment).await,
+            None => establishment.plaintext().await,
+        }
+    }
 }
 
 /// A TCP connection, configured before any plaintext or TLS bytes are sent.

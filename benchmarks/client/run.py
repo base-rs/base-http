@@ -45,7 +45,8 @@ def cpu_usage():
 
 
 def execute(binary, identity, out, implementation, tls, fresh, concurrency, seconds, warmup, baseline_binary=None,
-            client_cpus=None, server_cpus=None, payload=None, upload=None, chunked=False, proxy_cpus=None):
+            client_cpus=None, server_cpus=None, payload=None, upload=None, chunked=False, proxy_cpus=None,
+            optional_tls=False):
     suffix = ["--tls"] if tls else []
     if payload is not None:
         suffix += ["--payload", str(payload)]
@@ -93,6 +94,8 @@ def execute(binary, identity, out, implementation, tls, fresh, concurrency, seco
                       "--seconds", str(seconds), "--warmup", str(warmup), *suffix]
         if fresh:
             client_cmd.append("--fresh")
+        if tls and optional_tls:
+            client_cmd.append("--optional-tls")
         client = subprocess.run(client_cmd, capture_output=True, text=True, timeout=seconds + warmup + 25,
                                 preexec_fn=pinned(client_cpus))
         out.with_suffix(".client.stderr").write_text(client.stderr)
@@ -247,6 +250,8 @@ def main():
     parser.add_argument("--payload", type=int, help="Response body size in bytes; the default is the 11-byte Hello World")
     parser.add_argument("--upload", type=int, help="Request body size in bytes, for base-open and base-call; the default is none")
     parser.add_argument("--chunked", action="store_true", help="Upload without a declared length, for base-open")
+    parser.add_argument("--optional-tls", action="store_true",
+                        help="Choose TLS at runtime through with_optional_tls, for base-open and base-call")
     parser.add_argument("--concurrency", default="1,32")
     parser.add_argument("--modes", default="reuse")
     parser.add_argument("--transports", default="tcp,tls")
@@ -288,6 +293,10 @@ def main():
     if "fresh" in options.modes.split(","):
         cases += [(tls, True, 1) for tls in transports]
     implementations = options.implementations.split(",")
+    # The candidate's base-open and base-call, spawned or not, are the only clients that can choose TLS at runtime.
+    if options.optional_tls and any(implementation.removesuffix("-spawned") not in ("base-open", "base-call")
+                                    for implementation in implementations):
+        parser.error("--optional-tls applies to base-open and base-call only")
     with tempfile.TemporaryDirectory(prefix="base-http-client-identity-") as identity:
         subprocess.run([str(binary), "identity", "--identity", identity], check=True)
         (options.output / "certificate.der").write_bytes((Path(identity) / "certificate.der").read_bytes())
@@ -308,7 +317,7 @@ def main():
                         row = execute(binary, Path(identity), options.output / label, implementation, tls, fresh, concurrency,
                                       options.fresh_seconds if fresh else options.seconds, options.warmup, options.baseline_binary,
                                       options.client_cpus, options.server_cpus, options.payload, options.upload,
-                                      options.chunked, options.proxy_cpus)
+                                      options.chunked, options.proxy_cpus, options.optional_tls)
                         row["repetition"] = repetition + 1
                         rows.append(row)
                         proxy = f', proxy {row["proxy_cpu_us_per_request"]:.2f} CPU us/req' if "proxy" in row else ""

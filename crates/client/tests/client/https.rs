@@ -1,14 +1,16 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-#![cfg(feature = "rustls")]
 use crate::support::configs;
-use base_endpoint::{AddressEndpoint, BindEndpoint, BindOptions};
+use base_endpoint::{
+    AddressEndpoint, BindEndpoint, BindOptions,
+    tls::{Acceptor, Connector},
+};
 use base_http::{
     Method, Request, Response, Status,
     body::{BufferList, BufferedBody, EmptyBody, ReadableBody},
 };
-use base_http_client::{Client, Endpoint, Error, Options};
+use base_http_client::{Client, Endpoint, Error, Options, Tls};
 use base_http_fixtures::socket::wait_acknowledged;
 use base_http_server::{Handler, ServerContext};
 use base_scheduler::{Cancellation, Clock, SocketLocalAddress};
@@ -75,7 +77,8 @@ fn https_echo_reuses_connections_and_accepts_during_another_handshake() {
                     let stalled = TcpStream::connect(address).unwrap();
                     let stop = Cancellation::new();
                     let lifetime = Cancellation::new();
-                    let endpoint = Endpoint::new(address).with_tls(client_config, "localhost");
+                    let endpoint = Endpoint::new(address)
+                        .with_tls(Connector::from_rustls(client_config), "localhost");
                     assert_eq!(endpoint.scheme(), "https");
                     let options = Options {
                         protocols: base_http_protocol::HttpProtocols {
@@ -88,7 +91,8 @@ fn https_echo_reuses_connections_and_accepts_during_another_handshake() {
                     let server_options = Default::default();
                     let server = base_http_server::Server::new(
                         &Echo,
-                        base_http_server::Endpoint::new(listener).with_tls(server_config),
+                        base_http_server::Endpoint::new(listener)
+                            .with_tls(Acceptor::from_rustls(server_config)),
                         &server_options,
                     )
                     .run(&scheduler, &stop);
@@ -181,7 +185,8 @@ fn https_client_applies_missing_alpn_policy_before_pool_publication() {
             });
             scheduler
                 .timeout(Duration::from_secs(15), async {
-                    let endpoint = Endpoint::new(address).with_tls(client_config, "localhost");
+                    let endpoint = Endpoint::new(address)
+                        .with_tls(Connector::from_rustls(client_config), "localhost");
                     let options = Options {
                         protocols: base_http_protocol::HttpProtocols {
                             require_alpn: required,
@@ -220,6 +225,67 @@ fn https_client_applies_missing_alpn_policy_before_pool_publication() {
         }
         scheduler.shutdown().await;
     });
+}
+
+// The runtime choice reaches the same connector setup: the peer sees the enabled protocols offered, and a client requiring ALPN proceeds.
+#[test]
+fn optional_tls_offers_the_enabled_protocols() {
+    let scheduler = NativeScheduler::new().unwrap();
+    let (client_config, mut server_config) = configs(false);
+    Arc::make_mut(&mut server_config).alpn_protocols = vec![b"http/1.1".to_vec()];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut stream = rustls::StreamOwned::new(
+            rustls::ServerConnection::new(server_config).unwrap(),
+            socket,
+        );
+        let request = tls_head(&mut stream).unwrap();
+        assert!(request.starts_with(b"GET / HTTP/1.1\r\n"));
+        assert_eq!(stream.conn.alpn_protocol(), Some(b"http/1.1".as_slice()));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+        stream.conn.send_close_notify();
+        stream.flush().unwrap();
+    });
+    block_on(async {
+        scheduler
+            .timeout(Duration::from_secs(15), async {
+                let tls = Tls::new(Connector::from_rustls(client_config), "localhost");
+                let endpoint = Endpoint::new(address).with_optional_tls(Some(tls));
+                let options = Options {
+                    protocols: base_http_protocol::HttpProtocols {
+                        require_alpn: true,
+                        ..Default::default()
+                    },
+                    ..Options::default()
+                };
+                let (client, driver) = Client::new(&scheduler, endpoint, options).unwrap();
+                let application = async {
+                    let mut response = client
+                        .call(
+                            Request::new(Method::GET, "/", EmptyBody),
+                            &Cancellation::never(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(payload(&mut response.body).await, b"ok");
+                    client.begin_close();
+                };
+                let (driven, ()) =
+                    zip(driver.run(&scheduler, &Cancellation::never()), application).await;
+                driven.unwrap();
+            })
+            .await
+            .unwrap();
+        scheduler.shutdown().await;
+    });
+    peer.join().unwrap();
 }
 
 #[test]
@@ -270,7 +336,8 @@ fn https_upload_progresses_while_response_consumption_is_paused() {
     block_on(async {
         scheduler
             .timeout(Duration::from_secs(15), async {
-                let endpoint = Endpoint::new(address).with_tls(client_config, "localhost");
+                let endpoint = Endpoint::new(address)
+                    .with_tls(Connector::from_rustls(client_config), "localhost");
                 let (client, driver) =
                     Client::new(&scheduler, endpoint, Options::default()).unwrap();
                 let application = async {
@@ -340,7 +407,8 @@ fn https_server_interoperates_with_an_independent_http_client() {
                 Duration::from_secs(15),
                 base_http_server::Server::new(
                     &Echo,
-                    base_http_server::Endpoint::new(listener).with_tls(server_config),
+                    base_http_server::Endpoint::new(listener)
+                        .with_tls(Acceptor::from_rustls(server_config)),
                     &options,
                 )
                 .run(&scheduler, &stop),
@@ -377,7 +445,8 @@ fn https_client_does_not_send_http_after_server_identity_verification_fails() {
     block_on(async {
         scheduler
             .timeout(Duration::from_secs(15), async {
-                let endpoint = Endpoint::new(address).with_tls(client_config, "wrong.invalid");
+                let endpoint = Endpoint::new(address)
+                    .with_tls(Connector::from_rustls(client_config), "wrong.invalid");
                 let (client, driver) =
                     Client::new(&scheduler, endpoint, Options::default()).unwrap();
                 let application = async {
@@ -495,7 +564,8 @@ fn https_idle_connections_are_probed_through_tls_before_reuse() {
             });
             scheduler
                 .timeout(Duration::from_secs(15), async {
-                    let endpoint = Endpoint::new(address).with_tls(client_config, "localhost");
+                    let endpoint = Endpoint::new(address)
+                        .with_tls(Connector::from_rustls(client_config), "localhost");
                     let (client, driver) =
                         Client::new(&scheduler, endpoint, Options::default()).unwrap();
                     let application = async {

@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_http_client::{Client, Endpoint, Options};
+use base_http_client::{Client, Endpoint, Options, SecurityFor};
 use base_scheduler::{Cancellation, Clock};
 use base_scheduler_native::NativeScheduler;
 use futures_lite::future::{block_on, zip};
@@ -91,8 +91,8 @@ where
 }
 
 /// Run a client with a single pooled connection beside its driver, then require that every connection was retired.
-pub fn run_endpoint(
-    endpoint: Endpoint,
+pub fn run_endpoint<Sec: SecurityFor<NativeScheduler> + 'static>(
+    endpoint: Endpoint<Sec>,
     options: Options,
     application: impl for<'scope> AsyncFnOnce(Client<'scope>),
 ) {
@@ -134,9 +134,14 @@ pub fn unconnected(application: impl for<'scope> AsyncFnOnce(Client<'scope>)) {
     });
 }
 
+// The tests' crypto provider, named rather than taken from the process, whose
+// default a build with two providers' features cannot choose.
+pub fn provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 // A client and a server TLS configuration for `localhost` that only negotiate
 // TLS 1.2 (when `tls12` is true) or TLS 1.3.
-#[cfg(feature = "rustls")]
 pub fn configs(
     tls12: bool,
 ) -> (
@@ -155,10 +160,14 @@ pub fn configs(
     } else {
         &[&rustls::version::TLS13][..]
     };
-    let client = ClientConfig::builder_with_protocol_versions(versions)
+    let client = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(versions)
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let server = ServerConfig::builder_with_protocol_versions(versions)
+    let server = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(versions)
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key.into())
         .unwrap();

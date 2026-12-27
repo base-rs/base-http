@@ -5,7 +5,7 @@ use std::{fmt, io, net::SocketAddr, sync::Arc};
 
 /// A client failure. A request body or interim observer that fails is reported as `Body`, never as a `Protocol` error. A response body that fails with a client error reports it as the source of a `BodyError`, or as the original `BodyError` when a request body failed.
 ///
-/// `Negotiation`, `Pool`, `Protocol` and `Body` wrap another layer's error transparently: they display it and report its source. `Connect` and `Io` describe the failure and report the I/O error as their source. A cause chain therefore never repeats a message.
+/// `Negotiation`, `Pool`, `Protocol` and `Body` wrap another layer's error transparently: they display it and report its source. `Connect`, `Io` and `Alpn` describe the failure and report the I/O error as their source. A cause chain therefore never repeats a message.
 #[derive(Clone, Debug)]
 pub enum Error {
     /// Opening the transport to `address` failed, including the TLS handshake and server verification, so no request was sent. The source can also be a local failure, such as exhausted file descriptors or an invalid TLS server name. Cancellation while connecting, including a caller's deadline, is `Cancelled`. A rejected protocol selection is `Negotiation`, which also precedes any request. With TLS 1.3, a server that rejects the client after the handshake is reported by the first exchange instead.
@@ -25,6 +25,8 @@ pub enum Error {
     Protocol(Arc<base_http_protocol::ProtocolError>),
     Io(Arc<io::Error>),
     Body(base_http::body::BodyError),
+    /// The endpoint's TLS connector refused the ALPN identifiers of [`Options::protocols`](crate::Options::protocols)' enabled protocols, so no client was made; the source is the connector's reason.
+    Alpn(Arc<io::Error>),
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -41,6 +43,9 @@ impl fmt::Display for Error {
             Self::Protocol(error) => error.fmt(f),
             Self::Io(_) => f.write_str("HTTP client I/O failed"),
             Self::Body(error) => error.fmt(f),
+            Self::Alpn(_) => {
+                f.write_str("the TLS connector refused the enabled protocols' ALPN identifiers")
+            }
         }
     }
 }
@@ -53,6 +58,7 @@ impl std::error::Error for Error {
             Self::Protocol(error) => error.source(),
             Self::Io(error) => Some(error.as_ref()),
             Self::Body(error) => error.source(),
+            Self::Alpn(error) => Some(error.as_ref()),
             _ => None,
         }
     }

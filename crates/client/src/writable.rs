@@ -351,18 +351,16 @@ impl<'scope> Client<'scope> {
         if metadata
             .scheme
             .as_deref()
-            .is_some_and(|scheme| scheme != self.endpoint.scheme())
+            .is_some_and(|scheme| scheme != self.scheme())
         {
             return Err(Error::Unsupported(
                 "request scheme does not match the endpoint",
             ));
         }
-        metadata
-            .scheme
-            .get_or_insert_with(|| self.endpoint.request_scheme());
+        metadata.scheme.get_or_insert_with(|| self.request_scheme());
         metadata
             .authority
-            .get_or_insert_with(|| self.endpoint.authority.clone());
+            .get_or_insert_with(|| self.authority.clone());
         let pending = Pending::new(self.queue.clone())?;
         let lifetime = match self.context.lifetime() {
             Some(lifetime) => lifetime,

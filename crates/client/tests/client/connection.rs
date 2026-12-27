@@ -979,9 +979,9 @@ fn response_dropped_while_its_body_arrives_retires_the_connection() {
     peer.join().unwrap();
 }
 
-#[cfg(feature = "rustls")]
 mod tls {
     use super::*;
+    use base_endpoint::tls::Connector;
     use rustls::{ClientConfig, RootCertStore};
     use std::io::Read;
 
@@ -990,7 +990,9 @@ mod tls {
         let mut roots = RootCertStore::empty();
         roots.add(identity.cert.der().clone()).unwrap();
         Arc::new(
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(crate::support::provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         )
@@ -1013,7 +1015,8 @@ mod tls {
             });
             let scheduler = NativeScheduler::new().unwrap();
             let lifetime = Cancellation::new();
-            let endpoint = Endpoint::new(address).with_tls(client_config(), "localhost");
+            let endpoint = Endpoint::new(address)
+                .with_tls(Connector::from_rustls(client_config()), "localhost");
             let (client, driver) = Client::new(&scheduler, endpoint, Options::default()).unwrap();
             let application = async {
                 let cancel = Cancellation::new();

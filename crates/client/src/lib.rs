@@ -16,6 +16,7 @@ mod writable;
 pub use writable::{PendingResponse, RequestBodyWriter, StreamingResponseBody, WritableRequest};
 
 use connection::Connection;
+pub use connection::SecurityFor;
 pub use driver::Driver;
 pub use error::Error;
 
@@ -32,58 +33,106 @@ use std::{
     time::Duration,
 };
 
-/// A resolved HTTP endpoint. Its HTTP policy is independent of TLS identity
-/// and the address used to establish the underlying transport.
+/// A resolved HTTP endpoint. Its HTTP policy is independent of TLS identity and the address used to establish the underlying transport. Its security is [`Plaintext`] until [`with_tls`](Endpoint::with_tls) makes it [`Tls`], or [`with_optional_tls`](Endpoint::with_optional_tls) chooses at runtime.
 #[derive(Clone, Debug)]
-pub struct Endpoint {
+pub struct Endpoint<Security = Plaintext> {
     pub address: SocketAddr,
     pub authority: Authority,
-    #[cfg(feature = "rustls")]
-    pub(crate) tls: Option<Tls>,
+    security: Security,
 }
-#[cfg(feature = "rustls")]
+
+/// An [`Endpoint`]'s security when it connects unencrypted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Plaintext;
+
+/// An [`Endpoint`]'s security when it encrypts each connection with its connector, such as base-endpoint's `tls::Connector`, verifying the server as `server_name`.
 #[derive(Clone, Debug)]
-pub(crate) struct Tls {
-    config: Arc<rustls::ClientConfig>,
+pub struct Tls<C> {
+    connector: C,
     server_name: String,
 }
+impl<C> Tls<C> {
+    /// Encrypt with `connector`, any `Clone` implementation of base-endpoint's `TlsConnect` and `TlsAlpn`, verifying the server as `server_name`. The client replaces the connector's ALPN protocols with those of [`Options::protocols`], once, and each connection clones the result.
+    pub fn new(connector: C, server_name: impl Into<String>) -> Self {
+        Self {
+            connector,
+            server_name: server_name.into(),
+        }
+    }
+}
+
 impl Endpoint {
     pub fn new(address: SocketAddr) -> Self {
         Self {
             address,
             authority: address.to_string().into(),
-            #[cfg(feature = "rustls")]
-            tls: None,
+            security: Plaintext,
         }
     }
-    /// Enable HTTPS with explicit certificate trust and server identity. The
-    /// HTTP implementation supplies the ALPN offers when connecting.
-    #[cfg(feature = "rustls")]
-    pub fn with_tls(
-        mut self,
-        config: Arc<rustls::ClientConfig>,
-        server_name: impl Into<String>,
-    ) -> Self {
-        self.tls = Some(Tls {
-            config,
-            server_name: server_name.into(),
-        });
-        self
+    /// Enable HTTPS through `connector`, verifying the server as `server_name`, as [`Tls::new`] describes.
+    pub fn with_tls<C>(self, connector: C, server_name: impl Into<String>) -> Endpoint<Tls<C>> {
+        self.with_security(Tls::new(connector, server_name))
     }
+    /// Choose at runtime: `Some` enables HTTPS as [`with_tls`](Self::with_tls) does, and `None` keeps plaintext, with one endpoint type either way.
+    pub fn with_optional_tls<C>(self, tls: Option<Tls<C>>) -> Endpoint<Option<Tls<C>>> {
+        self.with_security(tls)
+    }
+    fn with_security<Security>(self, security: Security) -> Endpoint<Security> {
+        Endpoint {
+            address: self.address,
+            authority: self.authority,
+            security,
+        }
+    }
+}
+impl<Sec: Security> Endpoint<Sec> {
+    /// `"https"` when the endpoint's security encrypts, otherwise `"http"`.
     pub fn scheme(&self) -> &'static str {
-        #[cfg(feature = "rustls")]
-        if self.tls.is_some() {
-            return "https";
-        }
-        "http"
+        scheme(self.security.encrypted())
     }
-    // The scheme constant, so requests need not convert the text.
-    pub(crate) fn request_scheme(&self) -> Scheme {
-        #[cfg(feature = "rustls")]
-        if self.tls.is_some() {
-            return Scheme::HTTPS;
-        }
+}
+
+fn scheme(encrypted: bool) -> &'static str {
+    if encrypted { "https" } else { "http" }
+}
+
+// The scheme constant, so requests need not convert the text.
+fn request_scheme(encrypted: bool) -> Scheme {
+    if encrypted {
+        Scheme::HTTPS
+    } else {
         Scheme::HTTP
+    }
+}
+
+// `SecurityFor` needs no seal of its own: its hidden `establish` takes an `Establishment`, which no other crate can name. Keep `Establishment` unexported, or seal `SecurityFor` over the scheduler as the server's is.
+mod sealed {
+    pub trait Sealed {}
+}
+impl sealed::Sealed for Plaintext {}
+impl<C> sealed::Sealed for Tls<C> {}
+impl<C> sealed::Sealed for Option<Tls<C>> {}
+
+/// An [`Endpoint`]'s security: [`Plaintext`], [`Tls`], or `Option<Tls<C>>`, whose `Some` or `None` is chosen at runtime. It gives the endpoint's scheme without a scheduler.
+///
+/// Sealed: only these three implement it; other crates can use it in bounds but not implement it.
+pub trait Security: sealed::Sealed + Clone + Send + Sync {
+    #[doc(hidden)]
+    fn encrypted(&self) -> bool;
+}
+impl Security for Plaintext {
+    fn encrypted(&self) -> bool {
+        false
+    }
+}
+impl<C: Clone + Send + Sync> Security for Tls<C> {
+    fn encrypted(&self) -> bool {
+        true
+    }
+}
+impl<C: Clone + Send + Sync> Security for Option<Tls<C>> {
+    fn encrypted(&self) -> bool {
+        self.is_some()
     }
 }
 
@@ -156,18 +205,18 @@ impl Options {
 ///
 /// To keep a client for longer, give the scheduler a longer life. Create it at the application root and store the client in a struct generic over `'scope`, or use a scheduler that lives for `'static`, whose `Client<'static>` can be stored anywhere.
 pub struct Client<'scope> {
-    endpoint: Endpoint,
+    address: SocketAddr,
+    authority: Authority,
+    encrypted: bool,
     queue: Arc<Queue<'scope>>,
     pool: MultiplexPool<Connection<'scope>>,
     context: Arc<driver::Context<'scope>>,
 }
 impl<'scope> Client<'scope> {
-    /// Construct without dialing. Poll the returned driver concurrently with
-    /// calls, choosing where its connections run when it is run. Bodies may
-    /// borrow for the driver's scope.
-    pub fn new<S>(
+    /// Construct without dialing. Poll the returned driver concurrently with calls, choosing where its connections run when it is run. Bodies may borrow for the driver's scope. The endpoint's security moves into the driver, so the client's type does not depend on it; a TLS connector's ALPN protocols are set here, once, from [`Options::protocols`], and a connector that refuses them is [`Error::Alpn`].
+    pub fn new<S, Sec>(
         scheduler: &'scope S,
-        endpoint: Endpoint,
+        endpoint: Endpoint<Sec>,
         options: Options,
     ) -> Result<(Self, Driver<'scope>), Error>
     where
@@ -180,17 +229,40 @@ impl<'scope> Client<'scope> {
             + Clock
             + 'scope,
         S::Socket: 'static,
+        Sec: SecurityFor<S> + 'scope,
     {
         options.validate()?;
+        let protocols: Vec<&[u8]> = options
+            .protocols
+            .enabled
+            .iter()
+            .map(|protocol| protocol.alpn())
+            .collect();
+        let security = endpoint
+            .security
+            .with_alpn_protocols(&protocols)
+            .map_err(|error| Error::Alpn(Arc::new(error)))?;
+        let (address, authority) = (endpoint.address, endpoint.authority);
+        let encrypted = security.encrypted();
         let driver::ClientParts {
             queue,
             pool,
             driver,
             context,
-        } = driver::make(scheduler, endpoint.clone(), options);
+        } = driver::make(
+            scheduler,
+            Endpoint {
+                address,
+                authority: authority.clone(),
+                security,
+            },
+            options,
+        );
         Ok((
             Self {
-                endpoint,
+                address,
+                authority,
+                encrypted,
                 queue,
                 pool,
                 context,
@@ -198,8 +270,21 @@ impl<'scope> Client<'scope> {
             driver,
         ))
     }
-    pub fn endpoint(&self) -> &Endpoint {
-        &self.endpoint
+    /// The address the client connects to.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+    /// The authority requests use when they give none.
+    pub fn authority(&self) -> &Authority {
+        &self.authority
+    }
+    /// `https` when the endpoint's connections are encrypted, otherwise `http`.
+    pub fn scheme(&self) -> &'static str {
+        scheme(self.encrypted)
+    }
+    // The scheme constant, so requests need not convert the text.
+    pub(crate) fn request_scheme(&self) -> Scheme {
+        request_scheme(self.encrypted)
     }
     pub fn pool_stats(&self) -> base_pool::Stats {
         self.pool.stats()
@@ -217,7 +302,9 @@ impl Clone for Client<'_> {
     fn clone(&self) -> Self {
         self.queue.handles.fetch_add(1, Ordering::Relaxed);
         Self {
-            endpoint: self.endpoint.clone(),
+            address: self.address,
+            authority: self.authority.clone(),
+            encrypted: self.encrypted,
             queue: self.queue.clone(),
             pool: self.pool.clone(),
             context: self.context.clone(),

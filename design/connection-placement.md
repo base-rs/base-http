@@ -9,12 +9,12 @@ Accepted 2026-11-21; implemented 2026-11-22. The benchmark reruns its validation
 `base-http-server` provides a `Server` value, constructed from a handler, a server endpoint and options, the handler and options borrowed, and run until cancelled, as Async::HTTP's `Server.new(app, endpoint)` and `server.run` are:
 
 ```rust
-let endpoint = Endpoint::bind(&scheduler, address).await?.with_tls(config);
+let endpoint = Endpoint::bind(&scheduler, address).await?.with_tls(acceptor);
 let server = Server::new(&handler, endpoint, &options);
 let statistics = server.run(&scheduler, &cancellation).await?;
 ```
 
-- The endpoint decides whether connections are encrypted. `Endpoint::bind` opens, binds and listens on a TCP socket, as Async::HTTP's endpoints bind from an address, and `Endpoint::new` takes a socket already bound and listening; `with_tls`, with the `rustls` feature, takes the `rustls::ServerConfig` that `serve_tls` takes now and configures HTTP's ALPN on it as `serve_tls` does. Nothing else in the server's API names TLS.
+- The endpoint decides whether connections are encrypted. `Endpoint::bind` opens, binds and listens on a TCP socket, as Async::HTTP's endpoints bind from an address, and `Endpoint::new` takes a socket already bound and listening; `with_tls` takes an acceptor that implements base-endpoint's `TlsAccept` and `TlsAlpn`, such as its `tls::Acceptor`, and replaces its ALPN protocols with HTTP's, so that the endpoint's type records whether it encrypts. No other entry point selects TLS; the endpoint's `Plaintext` or `Tls` security type records the choice.
 - `Server::run` replaces `serve` and `serve_tls`, keeping their behaviour: accept-failure handling, `Options::connection_count_limit`, the shutdown sequence and its error precedence, and the `Statistics` it returns.
 - `serve_connection` and `serve_tls_connection` remain for code that accepts its own connections.
 
@@ -61,7 +61,7 @@ The user asked on 2026-11-21 for an interface as simple as Async::HTTP's, in whi
 
 ## Validation
 
-- Inspect the public server API for any entry point naming TLS or placement other than the endpoint's `with_tls` and the single-connection functions.
+- Inspect the public server API for any entry point naming TLS or placement other than the endpoint's `with_tls`, its `Plaintext` and `Tls` security types with their `SecurityFor` trait, and the single-connection functions.
 - Run the existing server and client suites in both modes, through a placement parameter in the fixtures, with unchanged behaviour.
 - Check, in a test, that the connections of one spawned server and one spawned client progress on more than one worker, and that `run` returns only after every spawned connection has retired, including after cancellation and a panicking handler.
 - Inspect `Server::run` for the scheduler argument to confirm that the scoped mode allocates nothing and dispatches statically, and rerun the hello and client benchmarks in both modes against the M5 baseline, `main` at `9fdc82e`, on matched hardware, as the roadmap's M6 exit evidence requires; record and justify any regression.

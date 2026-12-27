@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::{Connection, Endpoint, Error, Options, connection};
+use crate::{Connection, Endpoint, Error, Options, SecurityFor, connection};
 use base_pool::{Acquisition, MultiplexBuildPermit, MultiplexPool, MultiplexUse};
 use base_scheduler::{
     Cancellation, Clock, Parent, SocketClose, SocketConnect, SocketOpen, SocketSetOption,
@@ -339,9 +339,9 @@ pub(crate) struct ClientParts<'scope> {
     pub context: Arc<Context<'scope>>,
 }
 
-pub(crate) fn make<'scope, S>(
+pub(crate) fn make<'scope, S, Sec>(
     scheduler: &'scope S,
-    endpoint: Endpoint,
+    endpoint: Endpoint<Sec>,
     options: Options,
 ) -> ClientParts<'scope>
 where
@@ -354,6 +354,7 @@ where
         + Clock
         + 'scope,
     S::Socket: 'static,
+    Sec: SecurityFor<S> + 'scope,
 {
     let pool =
         MultiplexPool::new(options.pool.clone()).expect("Client::new validated the pool options");

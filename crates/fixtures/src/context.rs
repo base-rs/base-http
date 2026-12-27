@@ -2,6 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::{Latch, RawPeer, Scheduler, native};
+use base_endpoint::tls::{self, Configuration, Identity, TrustStore};
 use base_http::{
     Method, Request, Response, Status, Version,
     body::{BufferedBody, ReadableBody},
@@ -18,7 +19,7 @@ use std::{
     future::{Future, poll_fn},
     net::SocketAddr,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    pin::pin,
+    pin::{Pin, pin},
     sync::{
         Arc,
         mpsc::{self, RecvTimeoutError},
@@ -69,42 +70,45 @@ impl Default for Limits {
     }
 }
 
-#[cfg(feature = "rustls")]
 #[derive(Clone, Debug)]
 struct Tls {
-    server: std::sync::Arc<rustls::ServerConfig>,
-    client: std::sync::Arc<rustls::ClientConfig>,
+    acceptor: tls::Acceptor,
+    connector: tls::Connector,
 }
 
-#[cfg(feature = "rustls")]
 impl Tls {
-    // A fresh self-signed identity for `localhost`, trusted only by this fixture's client.
+    // A fresh self-signed identity for `localhost`, trusted only by this fixture's client, configured through base-endpoint's provider-neutral configuration, as an application would.
     fn generate() -> Self {
-        use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
         let identity = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()])
             .expect("generate a test certificate");
-        let certificate = identity.cert.der().clone();
-        let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
-        let mut roots = RootCertStore::empty();
-        roots
-            .add(certificate.clone())
-            .expect("trust the test certificate");
-        let client = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let server = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate], key.into())
-            .expect("configure the test certificate");
+        let certificate = identity.cert.pem();
+        let identity = Identity::parse_pem(
+            certificate.as_bytes(),
+            identity.signing_key.serialize_pem().as_bytes(),
+        )
+        .expect("parse the test identity");
+        let trust =
+            TrustStore::parse_pem(certificate.as_bytes()).expect("trust the test certificate");
         Self {
-            server: std::sync::Arc::new(server),
-            client: std::sync::Arc::new(client),
+            acceptor: tls::Acceptor::new(&Configuration::new().with_identity(identity))
+                .expect("configure the test certificate"),
+            connector: tls::Connector::new(&Configuration::new().with_trust_store(trust))
+                .expect("configure the test trust"),
         }
     }
 }
 
+/// A fixture client's endpoint: HTTPS when [`ServerFixture::tls`] asked for it, otherwise plain HTTP.
+pub type ContextEndpoint = Endpoint<Option<base_http_client::Tls<tls::Connector>>>;
+
+// The client's endpoint for a server at `address`, encrypted when the fixture serves TLS.
+fn client_endpoint(address: SocketAddr, tls: Option<&Tls>) -> ContextEndpoint {
+    Endpoint::new(address).with_optional_tls(
+        tls.map(|tls| base_http_client::Tls::new(tls.connector.clone(), SERVER_NAME)),
+    )
+}
+
 /// The TLS server name of a fixture's generated certificate.
-#[cfg(feature = "rustls")]
 pub const SERVER_NAME: &str = "localhost";
 
 /// A server bound to an OS-selected loopback port, with a client connected to it, for the duration of one test.
@@ -119,7 +123,6 @@ pub struct ServerFixture<H = Hello> {
     server: base_http_server::Options,
     client: base_http_client::Options,
     limits: Limits,
-    #[cfg(feature = "rustls")]
     tls: Option<Tls>,
 }
 
@@ -132,7 +135,6 @@ impl ServerFixture {
             server: base_http_server::Options::default(),
             client: base_http_client::Options::default(),
             limits: Limits::default(),
-            #[cfg(feature = "rustls")]
             tls: None,
         }
     }
@@ -153,7 +155,6 @@ impl<H> ServerFixture<H> {
             server: self.server,
             client: self.client,
             limits: self.limits,
-            #[cfg(feature = "rustls")]
             tls: self.tls,
         }
     }
@@ -189,7 +190,6 @@ impl<H> ServerFixture<H> {
     }
 
     /// Serve HTTPS with a freshly generated certificate for [`SERVER_NAME`], which only this fixture's client trusts.
-    #[cfg(feature = "rustls")]
     pub fn tls(mut self) -> Self {
         self.tls = Some(Tls::generate());
         self
@@ -243,14 +243,12 @@ impl<H: for<'h> Handler<'h, ServerContext>> ServerFixture<H> {
             server,
             client,
             limits,
-            #[cfg(feature = "rustls")]
             tls,
         } = self;
         let parts = Parts {
             version,
             client,
             limits,
-            #[cfg(feature = "rustls")]
             tls,
         };
         (parts, Arc::new(handler), server)
@@ -262,7 +260,6 @@ struct Parts {
     version: Version,
     client: base_http_client::Options,
     limits: Limits,
-    #[cfg(feature = "rustls")]
     tls: Option<Tls>,
 }
 
@@ -287,12 +284,7 @@ impl Parts {
         let address = scheduler
             .socket_local_address(&listener)
             .expect("listener address");
-        let endpoint = Endpoint::new(address);
-        #[cfg(feature = "rustls")]
-        let endpoint = match &self.tls {
-            Some(tls) => endpoint.with_tls(tls.client.clone(), SERVER_NAME),
-            None => endpoint,
-        };
+        let endpoint = client_endpoint(address, self.tls.as_ref());
         let (client_handle, driver) =
             Client::new(scheduler, endpoint.clone(), self.client).expect("valid client options");
         let context = Context {
@@ -305,13 +297,20 @@ impl Parts {
         };
         let stop = Cancellation::new();
         let listening = base_http_server::Endpoint::new(listener);
-        #[cfg(feature = "rustls")]
-        let listening = match &self.tls {
-            Some(tls) => listening.with_tls(tls.server.clone()),
-            None => listening,
+        // A plaintext and an encrypted server are different types, so the fixture boxes whichever it runs.
+        let serving: Pin<Box<dyn Future<Output = _> + '_>> = match &self.tls {
+            Some(tls) => Box::pin(
+                base_http_server::Server::new(
+                    &**handler,
+                    listening.with_tls(tls.acceptor.clone()),
+                    options,
+                )
+                .run(server, &stop),
+            ),
+            None => Box::pin(
+                base_http_server::Server::new(&**handler, listening, options).run(server, &stop),
+            ),
         };
-        let serving =
-            base_http_server::Server::new(&**handler, listening, options).run(server, &stop);
         let supervised = supervise(
             scheduler,
             self.limits,
@@ -398,31 +397,23 @@ impl<H: for<'h> Handler<'h, ServerContext> + Send + Sync + 'static> ServerFixtur
             server,
             client,
             limits,
-            #[cfg(feature = "rustls")]
             tls,
         } = self;
         let listener = block_on(listen(&**scheduler));
         let address = scheduler
             .socket_local_address(&listener)
             .expect("listener address");
-        let endpoint = Endpoint::new(address);
-        #[cfg(feature = "rustls")]
-        let endpoint = match &tls {
-            Some(tls) => endpoint.with_tls(tls.client.clone(), SERVER_NAME),
-            None => endpoint,
-        };
+        let endpoint = client_endpoint(address, tls.as_ref());
         let handler = Arc::new(handler);
         let stop = Cancellation::new();
         let serving = {
             let (scheduler, handler, stop) = (scheduler.clone(), handler.clone(), stop.clone());
-            #[cfg(feature = "rustls")]
-            let tls = tls.map(|tls| tls.server);
+            let tls = tls.map(|tls| tls.acceptor);
             async move {
-                #[cfg(feature = "rustls")]
-                if let Some(config) = tls {
+                if let Some(acceptor) = tls {
                     return base_http_server::Server::new(
                         &*handler,
-                        base_http_server::Endpoint::new(listener).with_tls(config),
+                        base_http_server::Endpoint::new(listener).with_tls(acceptor),
                         &server,
                     )
                     .run(&*scheduler, &stop)
@@ -459,7 +450,7 @@ struct Spawned<S: Spawn, H> {
     task: Option<S::Handle<Served>>,
     stop: Cancellation,
     handler: Arc<H>,
-    endpoint: Endpoint,
+    endpoint: ContextEndpoint,
     address: SocketAddr,
     version: Version,
     client: base_http_client::Options,
@@ -599,7 +590,7 @@ pub struct Context<'s, S, H> {
     // Shared with a spawned server's task.
     handler: Arc<H>,
     client: Client<'s>,
-    endpoint: Endpoint,
+    endpoint: ContextEndpoint,
     address: SocketAddr,
     version: Version,
 }
@@ -621,7 +612,7 @@ impl<'s, S, H> Context<'s, S, H> {
     }
 
     /// The client's endpoint, including any TLS configuration, for constructing further clients.
-    pub fn endpoint(&self) -> &Endpoint {
+    pub fn endpoint(&self) -> &ContextEndpoint {
         &self.endpoint
     }
 

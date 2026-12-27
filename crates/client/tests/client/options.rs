@@ -2,7 +2,9 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::{chain, unconnected};
-use base_http_client::{Client, Endpoint, Error, Options};
+use base_endpoint::tls::Connector;
+use base_http_client::{Client, Endpoint, Error, Options, Tls};
+use base_http_protocol::{HttpProtocol, HttpProtocols};
 use base_scheduler_native::NativeScheduler;
 
 #[test]
@@ -64,10 +66,9 @@ fn clients_reject_invalid_options_before_construction() {
 #[test]
 fn clients_report_their_endpoint() {
     unconnected(async |client| {
-        let endpoint = client.endpoint();
-        assert_eq!(endpoint.address, "127.0.0.1:1".parse().unwrap());
-        assert_eq!(endpoint.authority.as_str(), "127.0.0.1:1");
-        assert_eq!(endpoint.scheme(), "http");
+        assert_eq!(client.address(), "127.0.0.1:1".parse().unwrap());
+        assert_eq!(client.authority().as_str(), "127.0.0.1:1");
+        assert_eq!(client.scheme(), "http");
     });
 }
 
@@ -100,5 +101,82 @@ fn a_disabled_plaintext_engine_fails_calls_before_connecting() {
         },
     ));
     driven.unwrap();
+    futures_lite::future::block_on(scheduler.shutdown());
+}
+
+// So many short identifiers exceed the ALPN list's encoded limit.
+fn oversized_protocols() -> Options {
+    Options {
+        protocols: HttpProtocols {
+            enabled: vec![HttpProtocol::Http1; 1000],
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn connector() -> Connector {
+    Connector::from_rustls(crate::support::configs(false).0)
+}
+
+#[test]
+fn clients_reject_protocols_their_tls_connector_refuses() {
+    let scheduler = NativeScheduler::new().unwrap();
+    let address = "127.0.0.1:1".parse().unwrap();
+    let encrypted = Endpoint::new(address).with_tls(connector(), "localhost");
+    let Err(error) = Client::new(&scheduler, encrypted, oversized_protocols()) else {
+        panic!("the connector accepted an oversized ALPN list");
+    };
+    assert!(
+        matches!(&error, Error::Alpn(source) if source.kind() == std::io::ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        error.to_string(),
+        "the TLS connector refused the enabled protocols' ALPN identifiers"
+    );
+    let source = std::error::Error::source(&error).unwrap();
+    assert_eq!(source.to_string(), "the ALPN protocol list is too long");
+    let optional =
+        Endpoint::new(address).with_optional_tls(Some(Tls::new(connector(), "localhost")));
+    assert!(matches!(
+        Client::new(&scheduler, optional, oversized_protocols()),
+        Err(Error::Alpn(_))
+    ));
+    // Plain TCP negotiates nothing, so it has no ALPN list to refuse.
+    let none = Endpoint::new(address).with_optional_tls(None::<Tls<Connector>>);
+    assert!(Client::new(&scheduler, none, oversized_protocols()).is_ok());
+    assert!(Client::new(&scheduler, Endpoint::new(address), oversized_protocols()).is_ok());
+    futures_lite::future::block_on(scheduler.shutdown());
+}
+
+#[test]
+fn endpoints_and_clients_report_the_scheme_of_their_security() {
+    let scheduler = NativeScheduler::new().unwrap();
+    let address = "127.0.0.1:1".parse().unwrap();
+    let plain = Endpoint::new(address);
+    let encrypted = Endpoint::new(address).with_tls(connector(), "localhost");
+    let some = Endpoint::new(address).with_optional_tls(Some(Tls::new(connector(), "localhost")));
+    let none = Endpoint::new(address).with_optional_tls(None::<Tls<Connector>>);
+    assert_eq!(
+        [
+            plain.scheme(),
+            encrypted.scheme(),
+            some.scheme(),
+            none.scheme()
+        ],
+        ["http", "https", "https", "http"]
+    );
+    let schemes = [
+        Client::new(&scheduler, plain, Options::default()).unwrap(),
+        Client::new(&scheduler, encrypted, Options::default()).unwrap(),
+    ]
+    .map(|(client, _)| client.scheme());
+    assert_eq!(schemes, ["http", "https"]);
+    let schemes = [
+        Client::new(&scheduler, some, Options::default()).unwrap(),
+        Client::new(&scheduler, none, Options::default()).unwrap(),
+    ]
+    .map(|(client, _)| client.scheme());
+    assert_eq!(schemes, ["https", "http"]);
     futures_lite::future::block_on(scheduler.shutdown());
 }
