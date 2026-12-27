@@ -4,7 +4,7 @@
 use base_endpoint::tls::Connector;
 use base_http::{
     Method, Request, RequestMetadata,
-    body::{BufferList, BufferedBody, EmptyBody, End, ReadableBody, StreamBuffer},
+    body::{BufferList, BufferedBody, EmptyBody, End, ReadableBody, SharedBuffer, StreamBuffer},
 };
 use base_http_client::{Client as BaseClient, Endpoint, Options, SecurityFor, Tls};
 use base_scheduler::{Cancellation, Clock, Parent, Spawn, SpawnScoped};
@@ -50,11 +50,29 @@ fn payload() -> &'static Bytes {
         .expect("the payload is set before serving or requesting")
 }
 /// The request body: none by default, or `--upload` bytes of the same
-/// pattern, written or given in pieces of `UPLOAD_PIECE` bytes.
-static UPLOAD: OnceLock<Vec<u8>> = OnceLock::new();
+/// pattern, written or given, shared, in pieces of `UPLOAD_PIECE` bytes.
+static UPLOAD: OnceLock<&'static [u8]> = OnceLock::new();
 const UPLOAD_PIECE: usize = 16 * 1024;
+/// The alignment of the upload's first byte, and so of every piece's, a
+/// cache line.
+const UPLOAD_ALIGNMENT: usize = 64;
 fn upload() -> &'static [u8] {
-    UPLOAD.get().map_or(&[], Vec::as_slice)
+    UPLOAD.get().copied().unwrap_or(&[])
+}
+/// `size` bytes of the payload's pattern, kept for the program's life and
+/// starting on a cache line. An upload's cycles depend on where in a cache
+/// line its data starts, which wherever the allocator placed it would
+/// otherwise decide, differently from one build to another; aligned, every
+/// run and every build sends its data from the same offset.
+fn make_upload(size: usize) -> &'static [u8] {
+    let storage = vec![0; size + UPLOAD_ALIGNMENT - 1].leak();
+    let offset = storage.as_ptr().align_offset(UPLOAD_ALIGNMENT);
+    assert!(offset < UPLOAD_ALIGNMENT, "the upload can be aligned");
+    let upload = &mut storage[offset..offset + size];
+    for (index, byte) in upload.iter_mut().enumerate() {
+        *byte = (index % 251) as u8;
+    }
+    upload
 }
 fn make_payload(size: Option<usize>) -> Bytes {
     match size {
@@ -261,10 +279,13 @@ impl BenchClient for Base<'_> {
         }
         if self.direct {
             let mut request = self.client.open_request(metadata, &cancel).await?;
-            // A producer's buffer, filled from its own storage for each write.
+            // A producer's buffer, given each piece shared, as a body holding
+            // its data gives it, so that the request reads the piece where
+            // the upload placed it, on a cache line, rather than from the
+            // buffer's own storage, wherever the allocator placed that.
             let mut buffer = BufferList::new();
             for piece in upload.chunks(UPLOAD_PIECE) {
-                buffer.extend(piece);
+                buffer.push(SharedBuffer::from_static(piece));
                 request.write(&mut buffer, None, &cancel).await?;
             }
             let response = request.finish(&cancel).await?;
@@ -610,7 +631,7 @@ fn main() -> Result<()> {
             return Err("only base-open and base-call upload".into());
         }
         UPLOAD
-            .set(make_payload(Some(size)).to_vec())
+            .set(make_upload(size))
             .expect("the upload is set once");
     }
     match args.role.as_str() {
