@@ -168,21 +168,34 @@ async fn send(
         }
     } else {
         let id = sent.id;
-        let stopped = checked(
+        let mut transport = false;
+        let result = checked(
             checked(
                 async {
                     match driver.send(id, buffer, end, exchange).await {
                         // The stream sends no more, as when a server that
                         // answered stops the request (RFC 9113 §8.1).
                         Err(base_http2::Error::Send(SendError::Closed)) => Ok(true),
-                        result => result.map(|()| false).map_err(Error::from),
+                        result => result.map(|()| false).map_err(|error| {
+                            transport = is_transport(&error);
+                            Error::from(error)
+                        }),
                     }
                 },
                 cancellation,
             ),
             lifetime,
         )
-        .await?;
+        .await;
+        let stopped = match result {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                if transport {
+                    output.fail(error.clone());
+                }
+                return Err(error);
+            }
+        };
         if stopped {
             // What the server does not want is discarded, and the output is
             // complete.
@@ -196,6 +209,20 @@ async fn send(
         output.complete();
     }
     Ok(())
+}
+
+// Whether a send failed for its transport, as when the peer reset its
+// stream or its connection ended, which ends the output but leaves the
+// response to be read, rather than for the exchange's own reasons. The
+// driver reports a connection its transport ended as `Closed`.
+fn is_transport(error: &base_http2::Error) -> bool {
+    matches!(
+        error,
+        base_http2::Error::Reset { remote: true, .. }
+            | base_http2::Error::GoAway(_)
+            | base_http2::Error::Closed
+            | base_http2::Error::Protocol(_)
+    )
 }
 
 /// A response body read from its stream's queue, holding the exchange's

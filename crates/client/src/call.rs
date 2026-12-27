@@ -16,8 +16,8 @@ use std::{
     convert::Infallible,
     future::{Future, poll_fn},
     io,
-    pin::pin,
-    task::Poll,
+    pin::{Pin, pin},
+    task::{Context, Poll},
 };
 
 /// A request body being written to its exchange's output.
@@ -27,15 +27,31 @@ struct Upload<'scope, B> {
     cancellation: Cancellation,
 }
 
+/// Why an upload stopped before its end.
+struct Halt {
+    error: Error,
+    /// Whether the output's transport failed, which ended the output and
+    /// left the exchange's response to arrive.
+    failed: bool,
+}
+
 impl<B: ReadableBody> Upload<'_, B> {
     /// Write the rest of the body, reading it into the sink's buffer while
     /// the sink is idle and starting the write in the same step as the
     /// read's result. Dropping this future loses nothing: a read's data and
     /// any end it returned stay in the sink until they are written, the sink
-    /// retains a write in progress, and a pending read consumes nothing.
-    async fn run(&mut self) -> Result<(), Error> {
+    /// retains a write in progress, and a pending read consumes nothing. It
+    /// never yields: it returns `Pending` only when the transport or the
+    /// source makes it wait.
+    async fn run(&mut self) -> Result<(), Halt> {
         loop {
-            poll_fn(|cx| self.sink.poll_writable(cx, &self.cancellation)).await?;
+            let writable = poll_fn(|cx| self.sink.poll_writable(cx, &self.cancellation)).await;
+            if let Err(error) = writable {
+                return Err(Halt {
+                    error,
+                    failed: self.sink.is_failed(),
+                });
+            }
             if self.sink.is_ended() {
                 // A peer that stopped the request wants none of the rest of
                 // the body, which closing a body already read whole does not
@@ -54,64 +70,162 @@ impl<B: ReadableBody> Upload<'_, B> {
             debug_assert!(buffer.is_empty() && end.is_none());
             // Each read takes what the body gives: memory whole, without a
             // copy, and a source a buffer's read size at a time.
-            let read = match self
-                .source
-                .try_read(buffer, usize::MAX)
-                .map_err(Error::body)?
-            {
-                Some(read) => read,
-                None => {
+            let read = match self.source.try_read(buffer, usize::MAX) {
+                Ok(Some(read)) => Ok(read),
+                Ok(None) => {
                     let read = async {
                         self.source
                             .read(buffer, usize::MAX, &self.cancellation)
                             .await
                             .map_err(Error::body)
                     };
-                    checked(read, &exchange).await?
+                    checked(read, &exchange).await
                 }
+                Err(error) => Err(Error::body(error)),
             };
+            let read = read.map_err(|error| Halt {
+                error,
+                failed: false,
+            })?;
             // A body that misreports what it added, or adds nothing without
             // ending, which would make this loop spin, breaks its contract.
-            if read.size != buffer.len() {
-                return Err(Error::body(io::Error::other(
-                    "request body read reported other than it added",
-                )));
-            }
-            if read.size == 0 && read.end.is_none() {
-                return Err(Error::body(io::Error::other(
-                    "request body read added nothing and did not end",
-                )));
+            let broken = if read.size != buffer.len() {
+                Some("request body read reported other than it added")
+            } else if read.size == 0 && read.end.is_none() {
+                Some("request body read added nothing and did not end")
+            } else {
+                None
+            };
+            if let Some(broken) = broken {
+                return Err(Halt {
+                    error: Error::body(io::Error::other(broken)),
+                    failed: false,
+                });
             }
             *end = read.end;
             self.sink.start(&self.cancellation);
         }
     }
 
-    /// Stop writing after a failure, abandoning the exchange's output.
-    fn abort(mut self) {
-        self.sink.abort();
+    /// Stop writing after a failure. A transport failure already ended the
+    /// output, leaving the exchange to its response, so only the source is
+    /// closed; any other abandons the exchange's output.
+    fn stop(mut self) {
+        if !self.sink.is_failed() {
+            self.sink.abort();
+        }
         self.source.close(None);
     }
 }
 
-/// Poll `work` while writing `upload`. Returns `work`'s result and whether the
-/// upload finished; an upload failure is returned in place of `work`'s result.
+/// How far an upload got while its exchange's response head was awaited.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Uploaded {
+    /// Still writing, for the client's driver to finish.
+    Partly,
+    /// Written to its end.
+    Whole,
+    /// Ended by its transport's failure.
+    Failed,
+}
+
+/// Write `upload` until the response's head arrives, then return what
+/// `work`, the head's future, makes of it, noting how far the upload got in
+/// `uploaded`, which starts as `Partly`: returning the two as a pair would
+/// copy the head's result once more.
+///
+/// Each poll polls the upload before the head, so the head is first polled
+/// once the upload waits, ends or fails: the request's head went out only as
+/// the exchange opened, so a head polled sooner has rarely arrived, and
+/// polling it for nothing cost 4–6% of an HTTP/1 1 KiB or 64 KiB request's
+/// instructions. A server that answers before the request is complete
+/// (RFC 9110 §7.5) is seen once its transport pushes back, as when it stops
+/// reading or closes the connection, and that ends the poll, which lets
+/// other tasks run. A transport that accepts every write at once, as from a
+/// server reading as fast as loopback allows, takes the whole body before
+/// the head is seen, in one poll, while the worker's other tasks and its
+/// sockets' readiness wait. A request that should not send its body before
+/// the server agrees to take it asks with `Expect: 100-continue`
+/// (RFC 9110 §10.1.1). An HTTP/2 upload waits for the connection's driver
+/// to take each write, so its head is polled at each write.
+///
+/// A transport failure of the upload leaves the head to arrive, since a
+/// server may answer before the request is complete: its response is
+/// returned, or if the head fails after the upload saw that failure, the
+/// upload's failure, unless the head's error says the request was refused or
+/// the caller cancelled. Any other upload failure, as the source's or a
+/// cancellation, is returned at once, even after the head arrived, since it
+/// abandons the exchange. Once the head has its result, the upload is polled
+/// once more, so that one that can finish without waiting does so here
+/// rather than on the client's driver.
 async fn alongside<B: ReadableBody, T>(
     upload: &mut Upload<'_, B>,
     work: impl Future<Output = Result<T, Error>>,
-) -> (Result<T, Error>, bool) {
+    cancellation: &Cancellation,
+    uploaded: &mut Uploaded,
+) -> Result<T, Error> {
     let mut work = pin!(work);
-    let mut finished = false;
+    let mut failure = None;
     let mut run = pin!(upload.run());
-    let result = poll_fn(|cx| {
-        if !finished && let Poll::Ready(result) = run.as_mut().poll(cx) {
-            result?;
-            finished = true;
+    // The head's result is moved only once it has arrived.
+    poll_fn(|cx| {
+        if let Some(error) = advance(run.as_mut(), uploaded, &mut failure, cx) {
+            return Poll::Ready(Err(error));
         }
-        work.as_mut().poll(cx)
+        match work.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            // A head that failed after the upload's transport failure reports
+            // that failure, which caused it, unless the caller cancelled the
+            // call, or the head says the request was refused, so that it may
+            // be sent again. The head's failure cancels the exchange, so the
+            // upload is not polled again.
+            Poll::Ready(Err(error)) => {
+                let failure = failure
+                    .take()
+                    .filter(|_| !cancellation.is_cancelled() && !error.is_refused());
+                Poll::Ready(Err(failure.unwrap_or(error)))
+            }
+            // An upload that waits now is left to the client's driver, which
+            // polls it afresh.
+            Poll::Ready(Ok(value)) => {
+                Poll::Ready(match advance(run.as_mut(), uploaded, &mut failure, cx) {
+                    Some(error) => Err(error),
+                    None => Ok(value),
+                })
+            }
+        }
     })
-    .await;
-    (result, finished)
+    .await
+}
+
+// Poll the upload `run` unless it has stopped, noting how far it got in
+// `uploaded`, and a transport failure, which leaves the head to arrive, in
+// `failure`. Returns any other failure, which ends the call.
+fn advance(
+    run: Pin<&mut impl Future<Output = Result<(), Halt>>>,
+    uploaded: &mut Uploaded,
+    failure: &mut Option<Error>,
+    cx: &mut Context<'_>,
+) -> Option<Error> {
+    if *uploaded != Uploaded::Partly {
+        return None;
+    }
+    match run.poll(cx) {
+        Poll::Pending => None,
+        Poll::Ready(Ok(())) => {
+            *uploaded = Uploaded::Whole;
+            None
+        }
+        Poll::Ready(Err(Halt {
+            error,
+            failed: true,
+        })) => {
+            *uploaded = Uploaded::Failed;
+            *failure = Some(error);
+            None
+        }
+        Poll::Ready(Err(Halt { error, .. })) => Some(error),
+    }
 }
 
 /// Split `request`, declaring its body's known length so the request is
@@ -246,21 +360,27 @@ impl<'scope> Client<'scope> {
             sink,
             cancellation: cancellation.clone(),
         };
-        let (response, finished) = alongside(&mut upload, head(pending)).await;
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                upload.abort();
-                return Err(error);
-            }
-        };
-        if !finished {
-            // A closed queue drops this work, whose sink abandons the exchange.
-            let _ = self.queue.push_work(Box::pin(async move {
-                if upload.run().await.is_err() {
-                    upload.abort();
+        let mut uploaded = Uploaded::Partly;
+        let response =
+            match alongside(&mut upload, head(pending), cancellation, &mut uploaded).await {
+                Ok(response) => response,
+                Err(error) => {
+                    upload.stop();
+                    return Err(error);
                 }
-            }));
+            };
+        match uploaded {
+            Uploaded::Partly => {
+                // A closed queue drops this work, whose sink abandons the
+                // exchange.
+                let _ = self.queue.push_work(Box::pin(async move {
+                    if upload.run().await.is_err() {
+                        upload.stop();
+                    }
+                }));
+            }
+            Uploaded::Whole => {}
+            Uploaded::Failed => upload.stop(),
         }
         Ok(response)
     }

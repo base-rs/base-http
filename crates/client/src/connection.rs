@@ -776,6 +776,8 @@ impl<'scope, R: ReadableStream + 'scope, W: WritableStream + 'scope>
                     .await;
                 match result {
                     Ok(()) => owner.complete(),
+                    // A transport failure leaves the response to be read.
+                    Err(error) if crate::writable::is_transport(&error) => owner.fail(error.into()),
                     Err(error) => owner.report_error(error.into()),
                 }
                 // Failure/drop returns the poisoned writer through the guard.

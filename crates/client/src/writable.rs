@@ -78,23 +78,36 @@ async fn send<W: WritableStream>(
         .value
         .as_mut()
         .expect("request output drops its sink after the end");
-    checked(
+    let mut transport = false;
+    let result = checked(
         checked(
             async {
-                writer
-                    .write(buffer, end, exchange)
-                    .await
-                    .map_err(Error::from)
+                writer.write(buffer, end, exchange).await.map_err(|error| {
+                    transport = is_transport(&error);
+                    Error::from(error)
+                })
             },
             cancellation,
         ),
         lifetime,
     )
-    .await?;
+    .await;
+    if let Err(error) = result {
+        if transport {
+            output.fail(error.clone());
+        }
+        return Err(error);
+    }
     if ends {
         output.complete();
     }
     Ok(())
+}
+
+/// Whether a request writer's failure is its transport's, which ends the
+/// output but leaves the response to be read, rather than the exchange's own.
+pub(crate) fn is_transport(error: &base_http1::Error) -> bool {
+    matches!(error, base_http1::Error::Io(_))
 }
 
 impl<W: WritableStream> Owner for Writer<'_, W> {
@@ -251,7 +264,6 @@ impl<R: ReadableStream + Send> ReadableBody for ResponseInput<'_, R> {
 
 pin_project! {
     #[project = ReceivingProjection]
-    #[project_replace = ReceivingReplacement]
     enum Receiving<B, F> {
         Head { #[pin] future: F },
         Body { body: B },
@@ -269,10 +281,12 @@ where
             unreachable!("a response head is read once");
         };
         let result = std::task::ready!(future.poll(cx));
+        // From here the state is set in place, which drops the old one there,
+        // rather than replaced, which would return it to be dropped.
         let HeadRead { metadata, mut body } = match result {
             Ok(read) => read,
             Err(error) => {
-                self.project_replace(Self::Done);
+                self.set(Self::Done);
                 return Poll::Ready(Err(error));
             }
         };
@@ -285,9 +299,9 @@ where
         if head.empty {
             // The decoder has already returned its input direction.
             body.complete();
-            self.project_replace(Self::Done);
+            self.set(Self::Done);
         } else {
-            self.project_replace(Self::Body { body });
+            self.set(Self::Body { body });
         }
         Poll::Ready(Ok(head))
     }
@@ -511,13 +525,17 @@ pub struct RequestBodyWriter<'scope> {
 }
 struct Writing<'a, 'scope> {
     sink: &'a mut Option<PushSink<'scope>>,
-    cancellation: Cancellation,
+    exchange: &'a ExchangeCompletion<'scope>,
     armed: bool,
 }
 impl Drop for Writing<'_, '_> {
     fn drop(&mut self) {
         if self.armed {
-            self.cancellation.cancel();
+            // An output whose transport failed has ended without cancelling
+            // its exchange, whose response may still be read.
+            if !self.exchange.is_failed() {
+                self.exchange.cancellation.cancel();
+            }
             self.sink.take();
         }
     }
@@ -526,11 +544,16 @@ impl RequestBodyWriter<'_> {
     /// Write all of the buffer's data, advancing the buffer, and finish the
     /// request when `end` is given, with its trailers. The data is sent
     /// from the caller's buffer, with its chunk's framing in one vectored
-    /// write. A write that fails, is cancelled or is dropped abandons the
-    /// exchange. A peer that stops the request before its end, as an HTTP/2
-    /// server that answered may (RFC 9113 §8.1), ends the output: the write
-    /// discards what it was not sent and succeeds, and later writes report
-    /// `Error::Closed`.
+    /// write. A write that is cancelled or dropped, or fails for the
+    /// exchange's own reasons, abandons the exchange. One whose transport
+    /// fails, or whose stream the peer resets or whose connection ends, ends
+    /// the output instead and leaves the response to be read, as a server
+    /// may answer before the request is complete (RFC 9110 §7.5); later
+    /// writes report the failure, or `Error::Cancelled` once the exchange
+    /// has ended, as when its response is dropped. A peer that stops the request before its
+    /// end, as an HTTP/2 server that answered may (RFC 9113 §8.1), ends the
+    /// output: the write discards what it was not sent and succeeds, and
+    /// later writes report `Error::Closed`.
     pub async fn write(
         &mut self,
         buffer: &mut BufferList,
@@ -541,7 +564,10 @@ impl RequestBodyWriter<'_> {
             return Err(Error::Cancelled);
         }
         if self.ended {
-            return Err(Error::Closed);
+            return Err(match &self.completion {
+                Some(Err(error)) => error.clone(),
+                _ => Error::Closed,
+            });
         }
         if buffer.is_empty() && end.is_none() {
             return Ok(());
@@ -552,7 +578,7 @@ impl RequestBodyWriter<'_> {
         let ends = end.is_some();
         let mut guard = Writing {
             sink: &mut self.sink,
-            cancellation: self.exchange.cancellation.clone(),
+            exchange: &self.exchange,
             armed: true,
         };
         let sink = guard
@@ -563,9 +589,18 @@ impl RequestBodyWriter<'_> {
         // dropped takes the sink, so the sink is idle. The data is sent from
         // the caller's buffer, through one boxed write, as an erased body's
         // reads are.
-        sink.idle_owner()
+        let result = sink
+            .idle_owner()
             .write_from(buffer, end, cancellation)
-            .await?;
+            .await;
+        if let Err(error) = result {
+            drop(guard);
+            if self.exchange.is_failed() {
+                self.ended = true;
+                self.completion = Some(Err(error.clone()));
+            }
+            return Err(error);
+        }
         guard.armed = false;
         drop(guard);
         if ends || self.exchange.is_stopped() {
@@ -658,9 +693,17 @@ impl RequestBodyWriter<'_> {
         let sink = self
             .sink
             .as_mut()
-            .expect("output retains its sink until its end is written");
+            .expect("output retains its sink until its end is written or its transport fails");
         if let Err(error) = std::task::ready!(sink.poll_ready_unpin(cx)) {
-            self.abort();
+            if self.exchange.is_failed() {
+                // The transport failed, which ended the output without
+                // cancelling the exchange: its response may still be read.
+                self.sink.take();
+                self.ended = true;
+                self.completion = Some(Err(error.clone()));
+            } else {
+                self.abort();
+            }
             return Poll::Ready(Err(error));
         }
         if self.ended || self.exchange.is_stopped() {
@@ -683,12 +726,17 @@ impl RequestBodyWriter<'_> {
     pub(crate) fn is_stopped(&self) -> bool {
         self.exchange.is_stopped()
     }
+    /// Whether the output's transport failed, which ended it without
+    /// cancelling the exchange.
+    pub(crate) fn is_failed(&self) -> bool {
+        self.exchange.is_failed()
+    }
     /// The buffer the next write sends, and what follows its data, to fill
     /// once [`poll_writable`](Self::poll_writable) is ready.
     pub(crate) fn upload(&mut self) -> (&mut BufferList, &mut Option<End>) {
         self.sink
             .as_mut()
-            .expect("output retains its sink until its end is written")
+            .expect("output retains its sink until its end is written or its transport fails")
             .idle_owner()
             .upload()
     }
@@ -698,7 +746,7 @@ impl RequestBodyWriter<'_> {
         let sink = self
             .sink
             .as_mut()
-            .expect("output retains its sink until its end is written");
+            .expect("output retains its sink until its end is written or its transport fails");
         self.ended = sink.idle_owner().upload().1.is_some();
         sink.start_send_unpin(cancellation.clone())
             .expect("a ready sink accepts a write");
@@ -918,6 +966,12 @@ pub(crate) struct ExchangeCompletion<'scope> {
     /// before the caller can see the head, and the writer reads it before
     /// sending data.
     tunnel: AtomicU8,
+    /// Whether the output's transport failed, or its stream's peer or
+    /// connection ended it, which ends the output without cancelling the
+    /// exchange, whose response may still arrive: on HTTP/1 the connection
+    /// then retires, and on HTTP/2 only the stream ended. It is ordered as
+    /// `stopped` is.
+    failed: AtomicBool,
 }
 struct CompletionState<'scope> {
     active: Option<base_pool::MultiplexUse<crate::Connection<'scope>>>,
@@ -967,6 +1021,7 @@ impl<'scope> ExchangeCompletion<'scope> {
             output_finished: AtomicWaker::new(),
             stopped: AtomicBool::new(false),
             tunnel: AtomicU8::new(NOT_TUNNEL),
+            failed: AtomicBool::new(false),
         })
     }
     /// Note that the exchange opens a tunnel, whose writes wait for its
@@ -1003,6 +1058,9 @@ impl<'scope> ExchangeCompletion<'scope> {
     }
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
+    }
+    fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
     }
     pub(crate) fn cancellation(&self) -> &Cancellation {
         &self.cancellation
@@ -1072,6 +1130,9 @@ const DECLINED: u8 = 3;
 pub(crate) const ABANDONED: u8 = 0;
 pub(crate) const COMPLETE: u8 = 1;
 pub(crate) const FINALIZE: u8 = 2;
+/// The output's transport failed: it returns without cancelling the
+/// exchange, and is not reused.
+pub(crate) const FAILED: u8 = 3;
 pub(crate) trait ReturnTo<'scope, T>: Send + Sync {
     fn give_back(self: Arc<Self>, value: T, mode: u8, completion: Arc<ExchangeCompletion<'scope>>);
 }
@@ -1105,6 +1166,13 @@ impl<'scope, T> Return<'scope, T> {
         lock(&self.completion.state)
             .output_result
             .get_or_insert(Err(error));
+    }
+    /// Note that the output's transport failed with `error`: once released,
+    /// it returns without cancelling the exchange.
+    pub(crate) fn fail(&mut self, error: Error) {
+        self.mode = FAILED;
+        self.completion.failed.store(true, Ordering::Relaxed);
+        self.report_error(error);
     }
     fn release(&mut self) {
         if let Some(value) = self.value.take() {
