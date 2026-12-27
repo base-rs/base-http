@@ -153,11 +153,9 @@ impl Args {
 fn certificate(args: &Args) -> Result<CertificateDer<'static>> {
     Ok(std::fs::read(args.identity.join("certificate.der"))?.into())
 }
-// Named for every TLS peer, rather than taken from the process, whose default a build with two providers' features cannot choose.
+// Named for every TLS peer, rather than taken from the process default, so that every peer measured uses the same provider.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    // Deprecated for lacking post-quantum key exchange; kept so that results compare with earlier ring measurements.
-    #[allow(deprecated)]
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 fn client_config(args: &Args) -> Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
