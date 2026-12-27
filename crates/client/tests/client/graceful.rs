@@ -323,3 +323,43 @@ fn a_stop_lets_a_tls_response_finish_then_closes_its_connection() {
             assert_eq!(client.pool_stats().total(), 0);
         });
 }
+
+// A server that answers, during a graceful stop, that it closes the
+// connection and wants none of the rest of the request still sees the client
+// end its side at once, while the response is unread (RFC 9112 §9.5): the stop
+// has ended the connection's session, so its close ends the output.
+#[test]
+fn a_response_that_closes_the_connection_during_a_stop_ends_the_output() {
+    let (stop, stopping) = mpsc::channel();
+    let (ended, ending) = mpsc::channel();
+    let (address, peer) = peer(move |listener| {
+        let mut stream = accept(&listener);
+        assert!(head(&mut stream).starts_with("POST / HTTP/1.1\r\n"));
+        stopping.recv().unwrap();
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nrrrrr")
+            .unwrap();
+        // The client ends its output, so the read reaches the end.
+        ended.send(remainder(&mut stream)).unwrap();
+    });
+    let lifetime = Cancellation::new();
+    let result = drive_client(address, &lifetime, async |client| {
+        let never = Cancellation::never();
+        let mut request = client.open(Method::POST, "/", &never).await.unwrap();
+        request.write_all(b"uuuu", &never).await.unwrap();
+        assert!(lifetime.cancel_by(Some(Instant::now() + Duration::from_secs(30))));
+        stop.send(()).unwrap();
+        let (mut output, response) = request.split();
+        let mut response = response.await.unwrap();
+        // The server declined the rest, so this sends nothing.
+        output.write_all(b"vvvv", &never).await.unwrap();
+        drop(output);
+        let rest = received(&ending).await;
+        assert!(rest.ends_with(b"4\r\nuuuu\r\n"), "{rest:?}");
+        let body = collect(&mut response.body, &never).await.unwrap();
+        assert_eq!(body.data, b"rrrrr");
+    });
+    result.unwrap();
+    peer.join().unwrap();
+}

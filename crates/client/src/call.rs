@@ -61,12 +61,14 @@ impl<B: ReadableBody> Upload<'_, B> {
                 }
                 return Ok(());
             }
-            // A read waiting for the source stops when the exchange ends
-            // early, such as when its response is dropped unfinished.
-            let exchange = self.sink.exchange_cancellation().clone();
             // The sink is idle, so its last write sent all of its buffer, and
-            // was not the end, after which the sink is ended.
-            let (buffer, end) = self.sink.upload();
+            // was not the end, after which the sink is ended. A read waiting
+            // for the source stops when the exchange ends early, such as when
+            // its response is dropped unfinished. A server declines the rest
+            // of the request only in its final head, which the call awaits
+            // before it leaves the upload to the client's driver, so the call
+            // stops a read waiting then.
+            let (buffer, end, exchange) = self.sink.upload();
             debug_assert!(buffer.is_empty() && end.is_none());
             // Each read takes what the body gives: memory whole, without a
             // copy, and a source a buffer's read size at a time.
@@ -79,7 +81,7 @@ impl<B: ReadableBody> Upload<'_, B> {
                             .await
                             .map_err(Error::body)
                     };
-                    checked(read, &exchange).await
+                    checked(read, exchange.cancellation()).await
                 }
                 Err(error) => Err(Error::body(error)),
             };
@@ -263,12 +265,14 @@ impl<'scope> Client<'scope> {
     ///
     /// This future writes the request body until then; any remainder is
     /// written by the client's driver, so the body must outlive the client's
-    /// scope, as a server's request body does. The response body reads directly
-    /// from the connection as it is read, so read it, or drop it to give the
-    /// connection up. Interim responses are discarded; call the client through
-    /// [`Handler`] with a [`ClientContext`] to observe them. A reused idle
-    /// connection is checked before any request bytes are sent, and one the
-    /// server closed is replaced. No automatic retries occur.
+    /// scope, as a server's request body does. An HTTP/1 response that says
+    /// its server closes the connection stops the upload instead (RFC 9112
+    /// §9.5). The response body reads directly from the connection as it is
+    /// read, so read it, or drop it to give the connection up. Interim
+    /// responses are discarded; call the client through [`Handler`] with a
+    /// [`ClientContext`] to observe them. A reused idle connection is checked
+    /// before any request bytes are sent, and one the server closed is
+    /// replaced. No automatic retries occur.
     pub async fn call<B: ReadableBody + 'scope>(
         &self,
         request: Request<B>,
@@ -370,6 +374,13 @@ impl<'scope> Client<'scope> {
                 }
             };
         match uploaded {
+            // A server that declined the rest of the request said so in the
+            // head, so the upload stops here, even while its source waits,
+            // as a proxy's might for this very response.
+            Uploaded::Partly if upload.sink.is_rest_declined() => {
+                upload.sink.cease();
+                upload.source.close(None);
+            }
             Uploaded::Partly => {
                 // A closed queue drops this work, whose sink abandons the
                 // exchange.

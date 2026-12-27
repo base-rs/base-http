@@ -238,6 +238,9 @@ impl Held for ResponseBody<'_> {
     fn complete(&mut self) {
         self.input.complete();
     }
+    // A stream's server never declines the rest of the request so, and its
+    // exchange starts out wanting it.
+    fn decide_rest(&mut self) {}
 }
 
 impl ReadableBody for ResponseBody<'_> {

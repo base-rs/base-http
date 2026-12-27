@@ -963,6 +963,73 @@ async fn read_error(bytes: &'static [u8], request: &RequestMetadata) -> Error {
     error
 }
 
+// A final response closes the connection, in the sense that its server wants
+// none of the rest of a request body (RFC 9112 §9.5), only if its request
+// would have kept the connection, and never for a tunnel.
+#[test]
+fn a_response_closes_only_a_connection_its_request_would_have_kept() {
+    block_on(async {
+        let get = RequestMetadata::new(Method::GET);
+        let mut closing = RequestMetadata::new(Method::GET);
+        closing.persistent = Some(false);
+        let mut connect = RequestMetadata::new(Method::CONNECT);
+        connect.authority = Some("example:443".into());
+        let mut upgrade = RequestMetadata::new(Method::GET);
+        upgrade.fields = fields(&[("connection", b"upgrade"), ("upgrade", b"x")]);
+        for (bytes, request, closes) in [
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+                &get,
+                false,
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                &get,
+                true,
+            ),
+            (b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", &get, true),
+            (
+                b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+                &get,
+                false,
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                &closing,
+                false,
+            ),
+            (
+                b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                &get,
+                true,
+            ),
+            (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", &connect, false),
+            (
+                b"HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                &connect,
+                true,
+            ),
+            (
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade, close\r\nUpgrade: x\r\n\r\n",
+                &upgrade,
+                false,
+            ),
+        ] {
+            let mut reader = response_reader(bytes, usize::MAX);
+            reader
+                .read_response(request, &mut observer(), &Cancellation::never())
+                .await
+                .unwrap();
+            assert_eq!(
+                reader.closes(),
+                closes,
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    });
+}
+
 #[test]
 fn response_readers_validate_their_limits() {
     let options = Options {

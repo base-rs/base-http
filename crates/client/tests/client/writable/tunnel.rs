@@ -158,6 +158,47 @@ fn a_refused_tunnel_is_an_ordinary_response_and_retires_its_connection() {
 }
 
 #[test]
+fn a_tunnel_refused_by_a_closing_response_still_refuses_its_writes() {
+    let (address, peer) = peer(|listener| {
+        let mut stream = accept(&listener);
+        head(&mut stream);
+        stream
+            .get_mut()
+            .write_all(
+                b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 2\r\n\r\nno",
+            )
+            .unwrap();
+        assert!(remainder(&mut stream).is_empty());
+    });
+    run(address, async |client| {
+        let never = Cancellation::never();
+        let request = client.open_request(upgrade(), &never).await.unwrap();
+        let (mut writer, response) = request.split();
+        let mut response = response.await.unwrap();
+        assert_eq!(response.status, Status::FORBIDDEN);
+        assert_eq!(payload(&mut response.body).await, b"no");
+        // A tunnel's request has no rest for the close to decline, so its
+        // writes are refused as the switch's, not discarded.
+        assert!(matches!(
+            writer.write_all(b"late", &never).await,
+            Err(Error::Unsupported(
+                "writing a tunnel whose switch was declined"
+            ))
+        ));
+        assert!(matches!(
+            writer.write_all(b"later", &never).await,
+            Err(Error::Unsupported(
+                "writing a tunnel whose switch was declined"
+            ))
+        ));
+        writer.finish(&never).await.unwrap();
+        assert_eq!(client.pool_stats().available, 0);
+        client.begin_close();
+    });
+    peer.join().unwrap();
+}
+
+#[test]
 fn a_write_before_the_switch_is_refused_and_sends_nothing() {
     let (refused, answer) = std::sync::mpsc::channel();
     let (address, peer) = peer(move |listener| {

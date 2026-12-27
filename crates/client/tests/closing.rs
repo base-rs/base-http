@@ -437,6 +437,7 @@ fn a_plain_close_after_a_request_cut_short_is_abrupt() {
 
 mod tls {
     use super::*;
+    use base_http::body::BufferedBody;
     use rustls::{
         ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
         pki_types::PrivatePkcs8KeyDer,
@@ -547,6 +548,74 @@ mod tls {
             // the read fails.
             assert_eq!(end.unwrap(), 0);
         }
+    }
+
+    // A server that answers, before the request's body is whole, that it
+    // closes the connection receives `close_notify` once the client has read
+    // the response, even when the response is read whole at once, as an empty
+    // one is, so that the connection retires as the output is returned
+    // (RFC 9112 §9.5). The server reads again only once the client has the
+    // response, so the upload still waits then: one that a reading server
+    // let finish whole first, without waiting, would leave the head unread
+    // meanwhile.
+    #[test]
+    fn a_response_that_closes_the_connection_ends_the_output_with_close_notify() {
+        let (client_config, server_config) = configs();
+        // Unread session tickets would reset the connection, as above.
+        let mut server_config = (*server_config).clone();
+        server_config.send_tls13_tickets = 0;
+        let server_config = Arc::new(server_config);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (answered, answering) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let connection = ServerConnection::new(server_config).unwrap();
+            let mut stream = BufReader::new(StreamOwned::new(connection, stream));
+            request(&mut stream);
+            stream
+                .get_mut()
+                .write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            stream.get_mut().flush().unwrap();
+            answering.recv().unwrap();
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).map(|_| rest.len())
+        });
+        let scheduler = NativeScheduler::new().unwrap();
+        let endpoint = Endpoint::new(address).with_tls(
+            base_endpoint::tls::Connector::from_rustls(client_config),
+            "localhost",
+        );
+        let (client, driver) = Client::new(&scheduler, endpoint, Options::default()).unwrap();
+        let lifetime = Cancellation::new();
+        // More than the sockets hold, so that the upload waits for a server
+        // that does not read it.
+        let size = 64 << 20;
+        let application = async {
+            let upload = BufferedBody::from(vec![b'u'; size]);
+            let mut response = client
+                .call(Request::new(Method::POST, "/", upload), &lifetime)
+                .await
+                .unwrap();
+            answered.send(()).unwrap();
+            assert_eq!(response.status, Status::CONTENT_TOO_LARGE);
+            assert!(payload(&mut response.body).await.is_empty());
+            drop(response);
+            client.begin_close();
+        };
+        let (driven, ()) = block_on(zip(driver.run(&scheduler, &lifetime), application));
+        driven.unwrap();
+        assert_eq!(client.pool_stats().total(), 0);
+        drop(client);
+        block_on(scheduler.shutdown());
+        // rustls reads `close_notify` as the end of the stream; without it
+        // the read fails.
+        let received = server.join().unwrap().unwrap();
+        assert!(received < size, "{received} of {size} bytes");
     }
 
     #[test]
