@@ -1,5 +1,22 @@
 # Releases
 
+## v0.7.0
+
+**Breaking changes**
+
+- base-http, base-http1, base-http-server, base-http-client and base-http-content require base-scheduler 0.9; all but base-http-content also require base-buffer 0.5; base-http1, base-http-server and base-http-client require base-endpoint 0.7, and base-http-client base-pool 0.9. Types from these crates appear in their public interfaces, such as `Cancellation`, `ReadableStream`, base-pool's `Options` in base-http-client's `Options::pool`, and base-buffer's `SharedBuffer`, `BufferList` and `StreamBuffer`, which `body` re-exports, so callers must use the same versions, and a scheduler backend for base-scheduler 0.9, such as base-scheduler-native 0.9; base-buffer's, base-scheduler's, base-endpoint's and base-pool's release notes describe their changes. ([#143](https://github.com/base-rs/base-http/pull/143))
+- base-http-server's `Server::run`, `serve_connection` and `serve_tls_connection`, and base-http-client's `Client::new`, require base-scheduler 0.9's `SocketStreamReading` and `SocketStreamWriting`, whose readers are `impl SocketStreamReader` with no `Buffer` and return `OwnedBuffer`s, and whose writers' `Buffer` is `OwnedBuffer` rather than the pool's buffer type, and whose `BufferPooling::Pool` is a `BufferPool` without `type Buffer`, whose `try_acquire` and `acquire` return `OwnedBuffer` and whose `capacity` is `buffer_count`; every Base backend implements them, so only a scheduler implemented outside Base, or code naming a reader's, writer's or pool's `Buffer` or a pool's `capacity`, changes, as base-scheduler 0.9.0's release notes describe. ([#143](https://github.com/base-rs/base-http/pull/143))
+- `body::BufferList` is base-buffer 0.5's: `iter`, `count` and `data` are removed, and `data_mut` is renamed `make_contiguous`; use `segments()` for `iter()`, `segments().len()` for `count()`, and `front()`, which returns `None` for an empty list, for `data()`, which gave the front segment or an empty slice. `push` takes `impl Into<SharedBuffer>`, so drop a `.into()` it no longer infers, and `with_provider` takes a provider that is `Send + Sync + 'static`, which base-scheduler 0.9's `HeapBufferPool` is. ([#143](https://github.com/base-rs/base-http/pull/143))
+- `body::SharedBuffer` is base-buffer 0.5's: it converts from an `OwnedBuffer`, which base-scheduler 0.9's pools and owned reads return, in place of a `SharedLease` or a `BufferSlice` of one, and `as_mut_slice` is removed; use `try_unique`, which gives the last holder an `OwnedBuffer`, and its `data_mut`. ([#143](https://github.com/base-rs/base-http/pull/143))
+- `body::StreamBuffer` is base-buffer 0.5's: `lend(limit)` replaces `lend()` and `lend_up_to(limit)` and lends an `OwnedBuffer`, which `restore` takes back, in place of `StreamBufferLoan`, so replace `lend()` with `lend(usize::MAX)` and `lend_up_to(n)` with `lend(n)`; `take_loan` and `From<StreamBufferLoan> for StreamBuffer` are removed, so lend one stream buffer's room to another with `lend_to` and take it back with `restore_from`; `share(bytes, before)` becomes `share(bytes)`, which shares as `before` 0 did; and `with_provider` takes a provider that is `Send + Sync + 'static`. ([#143](https://github.com/base-rs/base-http/pull/143))
+- the provider that `BufferList::with_provider` and `StreamBuffer::with_provider` take is base-buffer 0.5's `Provider`, which requires `allocate(payload) -> Option<OwnedBuffer>` in place of `slot_pool(&self) -> &SlotPool` and gains `reservation()`, returning `Reservation::NONE` by default; base-scheduler 0.9's `HeapBufferPool`, a `SlotPool`, `Heap` and a `Layer` over any of them implement it, so only a provider implemented by hand changes, delegating to its pool with `self.pool.allocate(payload)`. ([#143](https://github.com/base-rs/base-http/pull/143))
+
+**Changes**
+
+- Require base-buffer 0.5, base-scheduler 0.9, base-endpoint 0.7 and base-pool 0.9, reading lists by their front segment and taking pool storage as `OwnedBuffer`. ([#143](https://github.com/base-rs/base-http/pull/143))
+- Consolidate the integration tests into one suite per crate, with separate targets only for counting allocators and wall-clock close-time tests. ([#142](https://github.com/base-rs/base-http/pull/142))
+- Check that the accept-error tests' scheduler closed the listener directly, rather than by connecting to its freed port, which a parallel test may have bound. ([#140](https://github.com/base-rs/base-http/pull/140))
+
 ## v0.6.0
 
 **Breaking changes**
