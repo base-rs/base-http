@@ -242,7 +242,7 @@ impl ReadableBody for Hostile {
         if self.reads == self.at {
             match self.harm {
                 Harm::Flip(index) => {
-                    let data = buffer.data_mut();
+                    let data = buffer.make_contiguous();
                     if !data.is_empty() {
                         let index = index % data.len();
                         data[index] = 0xff;

@@ -485,7 +485,7 @@ mod tests {
         assert!(!body.is_empty());
         let mut buffer = BufferList::new();
         let next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
-        assert_eq!(buffer.data(), b"hello");
+        assert_eq!(buffer.front(), Some(&b"hello"[..]));
         assert!(next.is_end());
         assert!(body.is_empty());
     }
@@ -635,7 +635,7 @@ mod tests {
             body.try_read(&mut buffer, usize::MAX).unwrap(),
             Some(Read::more(5))
         );
-        assert_eq!(buffer.data(), b"hello");
+        assert_eq!(buffer.front(), Some(&b"hello"[..]));
         buffer.advance(5);
         // The last chunk and the trailer section end the body synchronously.
         let trailers = base_http::Fields::try_from_pairs([("X-Tail", "1")]).unwrap();

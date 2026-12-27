@@ -23,7 +23,7 @@ use super::support::*;
 /// Move the buffer's data onto the end of `data`.
 fn drain(buffer: &mut BufferList, data: &mut Vec<u8>) {
     while !buffer.is_empty() {
-        let chunk = buffer.data();
+        let chunk = buffer.front().unwrap_or_default();
         data.extend_from_slice(chunk);
         buffer.advance(chunk.len());
     }

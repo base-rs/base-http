@@ -42,8 +42,7 @@
 //!     let mut bytes = Vec::new();
 //!     loop {
 //!         let read = reader.read(&mut buffer, usize::MAX, &Cancellation::never()).await?;
-//!         while !buffer.is_empty() {
-//!             let data = buffer.data();
+//!         while let Some(data) = buffer.front() {
 //!             bytes.extend_from_slice(data);
 //!             let n = data.len();
 //!             buffer.advance(n);
@@ -107,7 +106,7 @@
 //!         match step {
 //!             Step::Read(result) => {
 //!                 let read = result?;
-//!                 received.extend_from_slice(buffer.data());
+//!                 received.extend_from_slice(buffer.make_contiguous());
 //!                 buffer.advance(buffer.len());
 //!                 if read.is_end() {
 //!                     break;
@@ -123,7 +122,7 @@
 //!     writer.write_all(b"more", &never).await?;
 //!     writer.close_write(None);
 //!     let read = body.read(&mut buffer, usize::MAX, &never).await?;
-//!     assert_eq!((buffer.data(), read), (&b"more"[..], Read::last(4, None)));
+//!     assert_eq!((buffer.front(), read), (Some(&b"more"[..]), Read::last(4, None)));
 //!     Ok::<_, BodyError>(())
 //! })?;
 //! # Ok::<(), BodyError>(())

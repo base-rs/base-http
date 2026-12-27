@@ -243,7 +243,7 @@ pub async fn collect_into<B: ReadableBody>(
             collected.reads += 1;
         }
         while !buffer.is_empty() {
-            let data = buffer.data();
+            let data = buffer.front().unwrap_or_default();
             collected.data.extend_from_slice(data);
             let n = data.len();
             buffer.advance(n);

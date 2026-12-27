@@ -8,8 +8,8 @@ use base_http::{
 };
 use base_http_server::{Error, Handler, HandlerContext, ServerContext};
 use base_scheduler::{
-    BufferLease, BufferPoolOptions, BufferPooling, Cancellation, Cancelled, Clock, HeapBufferPool,
-    IoBuf, IoBufSequence, IoBufSequenceMut, OperationError, OperationResult, SocketAccept,
+    BufferPoolOptions, BufferPooling, Cancellation, Cancelled, Clock, HeapBufferPool, IoBuf,
+    IoBufSequence, IoBufSequenceMut, OperationError, OperationResult, OwnedBuffer, SocketAccept,
     SocketAddress, SocketClose, SocketLocalAddress, SocketOperation, SocketPeerAddress,
     SocketReceiveFlags, SocketReceiveResult, SocketSendFlags, SocketSetOption, SocketStreamReader,
     SocketStreamReading, SocketStreamWriter, SocketStreamWriting, TcpNoDelay,
@@ -83,9 +83,7 @@ impl Memory {
 struct Reader<'a>(&'a Memory);
 
 impl SocketStreamReader for Reader<'_> {
-    type Buffer = BufferLease;
-
-    async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<BufferLease>> {
+    async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<OwnedBuffer>> {
         unreachable!("HTTP/1 uses borrowed reads")
     }
 
@@ -236,8 +234,7 @@ impl SocketStreamReading for Memory {
     fn socket_stream_reader<'scheduler>(
         &'scheduler self,
         _: &(),
-    ) -> io::Result<impl SocketStreamReader<Buffer = BufferLease> + 'scheduler + use<'scheduler>>
-    {
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler>> {
         if self.faults().reader_unavailable {
             return Err(io::Error::other("reader unavailable"));
         }
@@ -248,8 +245,7 @@ impl SocketStreamReading for Memory {
         &'scheduler self,
         socket: &(),
         _: HeapBufferPool,
-    ) -> io::Result<impl SocketStreamReader<Buffer = BufferLease> + 'scheduler + use<'scheduler>>
-    {
+    ) -> io::Result<impl SocketStreamReader + 'scheduler + use<'scheduler>> {
         self.socket_stream_reader(socket)
     }
 }
@@ -258,7 +254,7 @@ impl SocketStreamWriting for Memory {
     fn socket_stream_writer<'scheduler>(
         &'scheduler self,
         socket: &(),
-    ) -> io::Result<impl SocketStreamWriter<Buffer = BufferLease> + 'scheduler + use<'scheduler>>
+    ) -> io::Result<impl SocketStreamWriter<Buffer = OwnedBuffer> + 'scheduler + use<'scheduler>>
     {
         self.socket_stream_writer_with_buffer(socket)
     }

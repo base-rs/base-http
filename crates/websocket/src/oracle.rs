@@ -293,7 +293,7 @@ impl Fed {
         match self.harm {
             Harm::None => {}
             Harm::Change(index) => {
-                let data = buffer.data_mut();
+                let data = buffer.make_contiguous();
                 if !data.is_empty() {
                     let index = index % data.len();
                     data[index] ^= 0xc0;

@@ -35,7 +35,7 @@ async fn read_data<B: ReadableBody<Error = Error>>(
 ) -> Result<Option<Vec<u8>>, Error> {
     let mut buffer = BufferList::new();
     let next = body.read(&mut buffer, usize::MAX, cancellation).await?;
-    let data = buffer.data_mut().to_vec();
+    let data = buffer.make_contiguous().to_vec();
     if let Some(trailers) = next.end.as_ref().and_then(End::trailers) {
         fields.append_trailers(trailers.clone())?;
     }
@@ -2733,7 +2733,7 @@ fn incoming_final_data_leaves_the_next_request_unread_and_the_head_untouched() {
                     .read(&mut buffer, usize::MAX, &cancel)
                     .await
                     .unwrap();
-                data.extend_from_slice(buffer.data_mut());
+                data.extend_from_slice(buffer.make_contiguous());
                 buffer.clear();
                 if next.is_end() {
                     break;
@@ -2750,7 +2750,7 @@ fn incoming_final_data_leaves_the_next_request_unread_and_the_head_untouched() {
                     .read(&mut buffer, usize::MAX, &cancel)
                     .await
                     .unwrap();
-                data.extend_from_slice(buffer.data_mut());
+                data.extend_from_slice(buffer.make_contiguous());
                 buffer.clear();
                 if let Some(trailers) = next.end.map(End::into_trailers) {
                     break trailers.expect("expected final trailers");

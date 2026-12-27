@@ -99,8 +99,11 @@ fn shared_chunks_are_readable_body_data() {
     // The buffer holds the shared bytes themselves.
     let mut buffer = BufferList::new();
     let next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
-    assert_eq!(buffer.data().as_ptr(), original.as_ptr());
-    assert_eq!(buffer.data(), &original[..]);
+    assert_eq!(
+        buffer.front().unwrap_or_default().as_ptr(),
+        original.as_ptr()
+    );
+    assert_eq!(buffer.front().unwrap_or_default(), &original[..]);
     assert!(next.is_end());
     // A shared buffer may have other owners, so taking it as a vector copies.
     let segment = buffer.take_front(usize::MAX).expect("the given segment");
@@ -124,7 +127,10 @@ fn small_chunks_are_copied_into_the_buffer() {
         Read::last(6, None)
     );
     // Both chunks were copied, one after the other.
-    assert_ne!(buffer.data().as_ptr(), original.as_ptr());
+    assert_ne!(
+        buffer.front().unwrap_or_default().as_ptr(),
+        original.as_ptr()
+    );
     assert_eq!(buffer.segments().collect::<Vec<_>>(), [&b"hello there"[..]]);
 }
 
@@ -138,8 +144,11 @@ fn a_limit_shorter_than_a_chunk_gives_its_front_without_a_copy() {
     assert_eq!(body.try_read(&mut buffer, 0).unwrap(), Some(Read::more(0)));
     let read = block_on(body.read(&mut buffer, 2048, &never)).unwrap();
     assert_eq!(read, Read::more(2048));
-    assert_eq!(buffer.data(), &original[..2048]);
-    assert_eq!(buffer.data().as_ptr(), original.as_ptr());
+    assert_eq!(buffer.front().unwrap_or_default(), &original[..2048]);
+    assert_eq!(
+        buffer.front().unwrap_or_default().as_ptr(),
+        original.as_ptr()
+    );
     buffer.clear();
     // The rest of the chunk is read next, and taken whole by a later chunk
     // read.
@@ -148,7 +157,7 @@ fn a_limit_shorter_than_a_chunk_gives_its_front_without_a_copy() {
         body.try_read(&mut buffer, 4).unwrap(),
         Some(Read::last(1, None))
     );
-    assert_eq!(buffer.data(), b"!");
+    assert_eq!(buffer.front().unwrap_or_default(), b"!");
     // The end is known at a limit of 0.
     assert_eq!(body.try_read(&mut buffer, 0).unwrap(), Some(Read::ended()));
     // A rewind starts from the first chunk's front.

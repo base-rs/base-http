@@ -104,7 +104,7 @@ fn body_result_from(mut input: RequestReader<crate::support::Input>) -> Result<V
         loop {
             let next = request.body.read(&mut buffer, usize::MAX, &never).await?;
             while !buffer.is_empty() {
-                let data = buffer.data();
+                let data = buffer.front().unwrap_or_default();
                 body.extend_from_slice(data);
                 let n = data.len();
                 buffer.advance(n);
@@ -219,7 +219,10 @@ fn a_failed_body_read_cannot_be_retried() {
             .read(&mut buffer, usize::MAX, &never)
             .await
             .unwrap();
-        assert_eq!((buffer.data(), next), (&b"a"[..], Read::more(1)));
+        assert_eq!(
+            (buffer.front().unwrap_or_default(), next),
+            (&b"a"[..], Read::more(1))
+        );
         assert!(is_invalid(
             request.body.read(&mut buffer, usize::MAX, &never).await,
             "missing chunk delimiter"
@@ -257,7 +260,10 @@ fn a_cancelled_body_read_consumes_no_input() {
             .read(&mut buffer, usize::MAX, &Cancellation::never())
             .await
             .unwrap();
-        assert_eq!((buffer.data(), next), (&b"ab"[..], Read::last(2, None)));
+        assert_eq!(
+            (buffer.front().unwrap_or_default(), next),
+            (&b"ab"[..], Read::last(2, None))
+        );
     });
     assert!(input.is_reusable());
     assert!(!input.is_poisoned());
@@ -308,7 +314,7 @@ async fn read_dropping_pending_reads(
         segments.push(segment);
         while let Some(result) = try_one_read(body, &mut buffer).await {
             let next = result.unwrap();
-            let data = buffer.data().to_vec();
+            let data = buffer.front().unwrap_or_default().to_vec();
             assert_eq!(next.size, data.len());
             let end = next.is_end();
             let trailers = next.end.and_then(End::into_trailers);
@@ -409,7 +415,7 @@ fn cancelling_a_waiting_body_read_loses_no_input() {
             try_one_read(&mut request.body, &mut buffer).await,
             Some(Ok(Read { size: 5, end: None }))
         ));
-        assert_eq!(buffer.data(), b"hello");
+        assert_eq!(buffer.front().unwrap_or_default(), b"hello");
         buffer.clear();
         // The read consumes the delimiter, then waits for the next size line.
         let cancellation = Cancellation::new();
@@ -451,9 +457,9 @@ fn dropping_a_body_after_a_dropped_read_prevents_reuse() {
             try_one_read(&mut request.body, &mut buffer).await,
             Some(Ok(Read { size: 3, end: None }))
         ));
-        assert_eq!(buffer.data(), b"hel");
+        assert_eq!(buffer.front().unwrap_or_default(), b"hel");
         assert!(try_one_read(&mut request.body, &mut buffer).await.is_none());
-        assert_eq!(buffer.data(), b"hel");
+        assert_eq!(buffer.front().unwrap_or_default(), b"hel");
         drop(request);
         assert!(exchange.is_abandoned());
     });

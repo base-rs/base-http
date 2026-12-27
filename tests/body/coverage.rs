@@ -25,7 +25,7 @@ impl WritableBody for Recorder {
         _: &Cancellation,
     ) -> Result<(), BodyError> {
         while !buffer.is_empty() {
-            let data = buffer.data();
+            let data = buffer.front().unwrap_or_default();
             self.written.extend_from_slice(data);
             let n = data.len();
             buffer.advance(n);
@@ -67,7 +67,7 @@ fn buffered_bodies_take_arrays() {
     let mut body = BufferedBody::from(b"array");
     let mut buffer = BufferList::new();
     let next = body.try_read(&mut buffer, usize::MAX).unwrap();
-    assert_eq!(buffer.data(), b"array");
+    assert_eq!(buffer.front().unwrap_or_default(), b"array");
     assert_eq!(next, Some(Read::last(5, None)));
 }
 

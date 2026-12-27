@@ -288,7 +288,7 @@ async fn consume_base(mut body: impl ReadableBody) -> Result<()> {
             }
         };
         while !buffer.is_empty() {
-            let data = buffer.data();
+            let data = buffer.front().unwrap_or_default();
             check_data(&mut offset, data)?;
             let n = data.len();
             buffer.advance(n);

@@ -301,7 +301,9 @@ impl BodyWriter {
             let needed = if buffer.is_empty() {
                 trailer_length
             } else {
-                Some(buffer.data().len())
+                buffer
+                    .front()
+                    .map(<[u8]>::len)
                     .filter(|&length| length <= size_limit)
                     .unwrap_or(1)
             };

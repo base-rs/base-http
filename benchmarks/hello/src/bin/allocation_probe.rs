@@ -7,7 +7,7 @@
 use base_http::{Response, Status, body::BufferedBody};
 use base_http1::{LentInput, RequestReader, ResponseWriter};
 use base_scheduler::{
-    BufferLease, Cancellation, IoBufSequence, IoBufSequenceMut, OperationResult,
+    Cancellation, IoBufSequence, IoBufSequenceMut, OperationResult, OwnedBuffer,
     SocketReceiveFlags, SocketReceiveResult, SocketSendFlags, SocketStreamReader,
     SocketStreamWriter,
 };
@@ -29,8 +29,7 @@ fn unsupported<T>() -> OperationResult<T> {
 
 struct Input;
 impl SocketStreamReader for Input {
-    type Buffer = BufferLease;
-    async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<BufferLease>> {
+    async fn read(&mut self, _: &Cancellation) -> OperationResult<Option<OwnedBuffer>> {
         unsupported()
     }
     async fn read_into(&mut self, buffer: &mut [u8], _: &Cancellation) -> OperationResult<usize> {

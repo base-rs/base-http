@@ -31,7 +31,7 @@ async fn read_once(
         .expect("read the body");
     let mut data = Vec::new();
     while !buffer.is_empty() {
-        let chunk = buffer.data();
+        let chunk = buffer.front().unwrap_or_default();
         data.extend_from_slice(chunk);
         let n = chunk.len();
         buffer.advance(n);
@@ -66,12 +66,12 @@ fn given_data_moves_without_a_copy() {
         // so it holds the same bytes the producer built.
         let mut buffer = BufferList::new();
         let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
-        assert_eq!(buffer.data().as_ptr(), address);
-        assert_eq!(buffer.data(), &[42u8; 2048][..]);
+        assert_eq!(buffer.front().unwrap_or_default().as_ptr(), address);
+        assert_eq!(buffer.front().unwrap_or_default(), &[42u8; 2048][..]);
         assert!(!next.is_end());
         buffer.advance(2048);
         let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
-        assert_eq!(buffer.data().as_ptr(), BYTES.as_ptr());
+        assert_eq!(buffer.front().unwrap_or_default().as_ptr(), BYTES.as_ptr());
         assert_eq!(buffer.len(), 2048);
         assert!(next.is_end());
     });
@@ -102,13 +102,13 @@ fn given_data_is_read_without_a_copy_unless_small() {
         let mut buffer = BufferList::new();
         let read = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
         assert_eq!(read, Read::more(128));
-        assert_ne!(buffer.data().as_ptr(), small_address);
-        assert_eq!(buffer.data(), &[1u8; 128][..]);
+        assert_ne!(buffer.front().unwrap_or_default().as_ptr(), small_address);
+        assert_eq!(buffer.front().unwrap_or_default(), &[1u8; 128][..]);
         let read = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
         assert_eq!(read, Read::last(read_size, None));
         assert_eq!(buffer.len(), 128 + read_size);
         buffer.advance(128);
-        assert_eq!(buffer.data().as_ptr(), large_address);
+        assert_eq!(buffer.front().unwrap_or_default().as_ptr(), large_address);
     });
 }
 
@@ -165,7 +165,10 @@ fn a_read_limit_splits_a_queued_piece_without_a_copy() {
         let read = body.read(&mut buffer, 2048, &cancel).await.unwrap();
         assert_eq!(read, Read::more(2048));
         assert_eq!(
-            (buffer.data(), buffer.data().as_ptr()),
+            (
+                buffer.front().unwrap_or_default(),
+                buffer.front().unwrap_or_default().as_ptr()
+            ),
             (&expected[..2048], address)
         );
         buffer.clear();
@@ -174,7 +177,10 @@ fn a_read_limit_splits_a_queued_piece_without_a_copy() {
         let read = body.read(&mut buffer, 8192, &cancel).await.unwrap();
         assert_eq!(read, Read::last(2048, None));
         assert_eq!(
-            (buffer.data(), buffer.data().as_ptr()),
+            (
+                buffer.front().unwrap_or_default(),
+                buffer.front().unwrap_or_default().as_ptr()
+            ),
             (&expected[2048..], address.wrapping_add(2048))
         );
         // A finished body's end is known at a limit of 0.
@@ -245,7 +251,7 @@ fn given_data_that_fits_the_size_limit_waits_for_room_and_moves_whole() {
             loop {
                 let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
                 while !buffer.is_empty() {
-                    let piece = buffer.data();
+                    let piece = buffer.front().unwrap_or_default();
                     received.push((piece.as_ptr() as usize, piece.len()));
                     let n = piece.len();
                     buffer.advance(n);
@@ -289,7 +295,7 @@ fn a_given_piece_larger_than_the_size_limit_is_shared_in_pieces_that_fit() {
             loop {
                 let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
                 while !buffer.is_empty() {
-                    let piece = buffer.data();
+                    let piece = buffer.front().unwrap_or_default();
                     assert!(piece.len() <= 2048, "{}", piece.len());
                     offsets.push(piece.as_ptr() as usize - address as usize);
                     received.extend_from_slice(piece);
@@ -581,7 +587,7 @@ fn try_read_takes_queued_data_without_waiting() {
             body.try_read(&mut buffer, usize::MAX).unwrap(),
             Some(Read::more(5))
         );
-        assert_eq!(buffer.data(), b"hello");
+        assert_eq!(buffer.front().unwrap_or_default(), b"hello");
         buffer.advance(5);
         assert_eq!(body.try_read(&mut buffer, usize::MAX).unwrap(), None);
         // Once the writer has finished, a try reports the end.
@@ -652,7 +658,7 @@ fn forwarding_through_the_writable_trait_moves_data_and_trailers_without_a_copy(
         drop(writer);
         let mut buffer = BufferList::new();
         let next = output.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
-        assert_eq!(buffer.data().as_ptr(), data_pointer);
+        assert_eq!(buffer.front().unwrap_or_default().as_ptr(), data_pointer);
         assert_eq!(buffer.len(), 2048);
         let Some(trailers) = next.end.and_then(End::into_trailers) else {
             panic!("trailers with the end");

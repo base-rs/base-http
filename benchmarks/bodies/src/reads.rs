@@ -33,7 +33,7 @@ impl Reader {
                 None => body.read(buffer, usize::MAX, &never).await.unwrap(),
             };
             while !buffer.is_empty() {
-                let data = buffer.data();
+                let data = buffer.front().unwrap_or_default();
                 consume(data);
                 let n = data.len();
                 buffer.advance(n);

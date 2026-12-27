@@ -155,10 +155,10 @@ fn content<B, S>(_: ContentError) -> Stop<B, S> {
 /// The buffer's data in one piece: where it is when it is one segment, and
 /// otherwise gathered into the buffer's own storage.
 fn contiguous(buffer: &mut BufferList) -> &[u8] {
-    if buffer.data().len() == buffer.len() {
-        return buffer.data();
+    if buffer.front().map_or(0, <[u8]>::len) == buffer.len() {
+        return buffer.front().unwrap_or_default();
     }
-    buffer.data_mut()
+    buffer.make_contiguous()
 }
 
 /// What one parser event leaves the reader to do.
