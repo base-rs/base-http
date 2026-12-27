@@ -7,7 +7,7 @@
 use base_http::{Response, Status, body::BufferedBody};
 use base_http1::{LentInput, RequestReader, ResponseWriter};
 use base_scheduler::{
-    OwnedBuffer, Cancellation, IoBufSequence, IoBufSequenceMut, OperationResult,
+    Cancellation, IoBufSequence, IoBufSequenceMut, OperationResult, OwnedBuffer,
     SocketReceiveFlags, SocketReceiveResult, SocketSendFlags, SocketStreamReader,
     SocketStreamWriter,
 };

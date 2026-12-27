@@ -278,7 +278,7 @@ The first integration uses the buffered rustls API in `base-endpoint::tls` with 
 
 Build protocol-aware buffering above single-transfer operations: preserve unread ranges, finish partial writes in order, and treat zero progress appropriately. Keep framing and parser state independent of I/O so fragmented/coalesced input can be tested without a runtime.
 
-Use the released ownership paths: borrowed reads into reused parser storage or uniquely mutable `ReceiveBuffer` chunks that can freeze into retained immutable views. Exercise mutation and retention through that portable contract. Multishot/registered-buffer selection stays behind the reader/writer API. The earlier immutable multishot-lease finding belongs to the historical research snapshot and is not a demonstrated gap in the released receive contract.
+Use the released ownership paths: borrowed reads into reused parser storage or uniquely mutable owned chunks, `ReceiveBuffer` before base-scheduler 0.9 and base-buffer's `OwnedBuffer` since, that can be shared into retained immutable views. Exercise mutation and retention through that portable contract. Multishot/registered-buffer selection stays behind the reader/writer API. The earlier immutable multishot-lease finding belongs to the historical research snapshot and is not a demonstrated gap in the released receive contract.
 
 ### Driver lifetime and application handles
 

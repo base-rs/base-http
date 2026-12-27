@@ -115,7 +115,7 @@ The current [design](../../base-scheduler/context/design.md), [I/O guide](../../
 
 - Construct scheduler-bound stream/packet/file readers and writers explicitly; protocol objects may retain these capabilities. Handles keep their creating scheduler and receive cancellation per operation.
 - Use independent readers/writers for concurrent directions. Ordinary borrowed access ends before a poll returns; owned storage stays retained through backend retirement.
-- `ReceiveBuffer` provides uniquely mutable completed input and can freeze into independently retained immutable storage. No new mutable multishot interface is a prerequisite for a TLS prototype.
+- `ReceiveBuffer`, base-buffer's `OwnedBuffer` since base-scheduler 0.9, provides uniquely mutable completed input and can be shared into independently retained immutable storage. No new mutable multishot interface is a prerequisite for a TLS prototype.
 - Flush successful stream output, await each handle's uncancellable `close()`, and drop the handles before exclusively closing the underlying resource. Successful handle closure establishes backend retirement.
 - Preserve `Send` futures, owning task handles, explicit resource limits and monotonic `Clock` timing. Routing/registration/multishot strategy remain backend details.
 
