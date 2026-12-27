@@ -130,12 +130,12 @@ async fn base_lane(scheduler: &NativeScheduler, args: &Args, phases: &Phases) ->
     let endpoint = AddressEndpoint::new(args.address);
     let cancel = Cancellation::never();
     if args.tls {
-        use base_endpoint::tls::{TlsClientEndpoint, rustls::RustlsConnector};
+        use base_endpoint::tls::{Connector, TlsClientEndpoint};
         let mut config = client_config(args)?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let endpoint = TlsClientEndpoint::new(
             endpoint,
-            RustlsConnector::new(Arc::new(config)),
+            Connector::from_rustls(Arc::new(config)),
             "127.0.0.1",
         );
         let connection = endpoint.connect(scheduler, &cancel).await?;

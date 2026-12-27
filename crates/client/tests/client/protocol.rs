@@ -29,12 +29,10 @@ mod http10 {
     base_http_fixtures::protocol_trailer_tests!(run: super::http10);
 }
 
-#[cfg(feature = "rustls")]
 fn https(app: App, test: impl AsyncFnOnce(&Context<'_, NativeScheduler, App>)) {
     serve(app, Version::Http11).tls().run(test);
 }
 
-#[cfg(feature = "rustls")]
 mod https {
     base_http_fixtures::protocol_tests!(run: super::https);
     base_http_fixtures::protocol_trailer_tests!(run: super::https);
@@ -59,12 +57,10 @@ mod http10_spawned {
     base_http_fixtures::protocol_trailer_tests!(run: super::http10_spawned);
 }
 
-#[cfg(feature = "rustls")]
 fn https_spawned(app: App, test: impl AsyncFnOnce(&Context<'_, NativeScheduler, App>)) {
     serve(app, Version::Http11).tls().run_spawned(test);
 }
 
-#[cfg(feature = "rustls")]
 mod https_spawned {
     base_http_fixtures::protocol_tests!(run: super::https_spawned);
     base_http_fixtures::protocol_trailer_tests!(run: super::https_spawned);
@@ -89,12 +85,10 @@ mod http10_scope {
     base_http_fixtures::protocol_trailer_tests!(run: super::http10_scope);
 }
 
-#[cfg(feature = "rustls")]
 fn https_scope(app: App, test: impl AsyncFnOnce(&Context<'_, NativeScheduler, App>)) {
     serve(app, Version::Http11).tls().run_in_scope(test);
 }
 
-#[cfg(feature = "rustls")]
 mod https_scope {
     base_http_fixtures::protocol_tests!(run: super::https_scope);
     base_http_fixtures::protocol_trailer_tests!(run: super::https_scope);

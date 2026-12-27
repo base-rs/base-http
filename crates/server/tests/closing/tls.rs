@@ -1,8 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-#![cfg(feature = "rustls")]
-use base_endpoint::tls::{TlsAcceptor, rustls::RustlsAcceptor};
+use base_endpoint::tls::{Acceptor, TlsAccept};
 use base_http::{
     Request, Response, Status,
     body::{self, BufferList, BufferedBody, ReadableBody},
@@ -54,10 +53,17 @@ NfEPtuvU9sSW8xh0hghwu/Mo4yw4X66HHBFcbV0t82Tn9Joeg2FEY1co
 
 type Peer = StreamOwned<ClientConnection, TcpStream>;
 
+// Named rather than taken from the process, whose default a build with two crypto providers cannot choose.
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 fn server_config(alpn: Vec<Vec<u8>>) -> Arc<ServerConfig> {
     let certificate = CertificateDer::from_pem_slice(CERTIFICATE.as_bytes()).unwrap();
     let key = PrivateKeyDer::from_pem_slice(PRIVATE_KEY.as_bytes()).unwrap();
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![certificate], key)
         .unwrap();
@@ -71,7 +77,9 @@ fn handshake(address: std::net::SocketAddr, alpn: Vec<Vec<u8>>) -> Peer {
     roots
         .add(CertificateDer::from_pem_slice(CERTIFICATE.as_bytes()).unwrap())
         .unwrap();
-    let mut config = ClientConfig::builder()
+    let mut config = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = alpn;
@@ -119,7 +127,7 @@ where
             .await
             .unwrap();
         scheduler.socket_close(listener).await.unwrap();
-        let connection = RustlsAcceptor::new(config)
+        let connection = Acceptor::from_rustls(config)
             .accept(&scheduler, socket, &cancellation)
             .await
             .unwrap();
@@ -317,7 +325,8 @@ fn listener_counts_a_connection_without_required_alpn_as_failed() {
         // The listener replaces any configured ALPN list with the enabled protocols.
         let statistics = base_http_server::Server::new(
             &Hello,
-            base_http_server::Endpoint::new(listener).with_tls(server_config(vec![b"h2".to_vec()])),
+            base_http_server::Endpoint::new(listener)
+                .with_tls(Acceptor::from_rustls(server_config(vec![b"h2".to_vec()]))),
             &options,
         )
         .run(&scheduler, &cancellation)
@@ -399,7 +408,8 @@ fn a_stop_finishes_an_https_exchange_in_progress_and_closes_idle_connections_wit
         let options = Options::default();
         let statistics = base_http_server::Server::new(
             &handler,
-            base_http_server::Endpoint::new(listener).with_tls(server_config(Vec::new())),
+            base_http_server::Endpoint::new(listener)
+                .with_tls(Acceptor::from_rustls(server_config(Vec::new()))),
             &options,
         )
         .run(&scheduler, &cancellation)
@@ -436,7 +446,7 @@ fn a_request_already_sent_over_tls_when_the_stop_arrives_is_served() {
         let (socket, _) = scheduler.socket_accept(&listener, &never).await.unwrap();
         scheduler.socket_close(listener).await.unwrap();
         let connection =
-            RustlsAcceptor::new(server_config(HttpProtocols::default().alpn_protocols()))
+            Acceptor::from_rustls(server_config(HttpProtocols::default().alpn_protocols()))
                 .accept(&scheduler, socket, &never)
                 .await
                 .unwrap();
@@ -741,7 +751,7 @@ fn serve_large<T: Send + 'static>(
         });
         let (socket, _) = native.socket_accept(&listener, &never).await.unwrap();
         native.socket_close(listener).await.unwrap();
-        let connection = RustlsAcceptor::new(config)
+        let connection = Acceptor::from_rustls(config)
             .accept(&native, socket, &never)
             .await
             .unwrap();

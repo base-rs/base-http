@@ -1,11 +1,12 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+use base_endpoint::tls::Connector;
 use base_http::{
     Method, Request, RequestMetadata,
     body::{BufferList, BufferedBody, EmptyBody, End, ReadableBody, StreamBuffer},
 };
-use base_http_client::{Client as BaseClient, Endpoint, Options};
+use base_http_client::{Client as BaseClient, Endpoint, Options, SecurityFor, Tls};
 use base_scheduler::{Cancellation, Clock, Parent, Spawn, SpawnScoped};
 use base_scheduler_native::{NativeOptions, NativeScheduler};
 use futures_util::{StreamExt, future::join, stream::FuturesUnordered};
@@ -69,6 +70,8 @@ struct Args {
     address: SocketAddr,
     identity: PathBuf,
     tls: bool,
+    /// Choose TLS at runtime through `with_optional_tls`, from `--optional-tls`, rather than in the endpoint's type.
+    optional_tls: bool,
     fresh: bool,
     /// Run the client's connections as tasks of a scope, from an implementation's `-spawned` suffix.
     spawned: bool,
@@ -94,6 +97,7 @@ impl Args {
             address: "127.0.0.1:0".parse()?,
             identity: PathBuf::from("/tmp/base-http-benchmark-identity"),
             tls: false,
+            optional_tls: false,
             fresh: false,
             spawned: false,
             concurrency: 1,
@@ -107,6 +111,7 @@ impl Args {
         while let Some(flag) = args.next() {
             match flag.as_str() {
                 "--tls" => config.tls = true,
+                "--optional-tls" => config.optional_tls = true,
                 "--fresh" => config.fresh = true,
                 "--implementation" => {
                     config.implementation = args.next().ok_or("missing implementation")?
@@ -131,6 +136,14 @@ impl Args {
             config.implementation = implementation.into();
             config.spawned = true;
         }
+        if config.optional_tls && !config.tls {
+            return Err("--optional-tls needs --tls".into());
+        }
+        if config.optional_tls
+            && !matches!(config.implementation.as_str(), "base-open" | "base-call")
+        {
+            return Err("--optional-tls applies to base-open and base-call only".into());
+        }
         if config.concurrency == 0 || config.seconds <= 0.0 || config.warmup <= 0.0 {
             return Err("invalid measurement limits".into());
         }
@@ -140,10 +153,17 @@ impl Args {
 fn certificate(args: &Args) -> Result<CertificateDer<'static>> {
     Ok(std::fs::read(args.identity.join("certificate.der"))?.into())
 }
+// Named for every TLS peer, rather than taken from the process, whose default a build with two providers' features cannot choose.
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // Deprecated for lacking post-quantum key exchange; kept so that results compare with earlier ring measurements.
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
 fn client_config(args: &Args) -> Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(certificate(args)?)?;
-    let mut config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let mut config = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.resumption = rustls::client::Resumption::disabled();
@@ -151,7 +171,8 @@ fn client_config(args: &Args) -> Result<ClientConfig> {
 }
 fn server_config(args: &Args) -> Result<ServerConfig> {
     let key = PrivateKeyDer::try_from(std::fs::read(args.identity.join("private-key.der"))?)?;
-    let mut config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(vec![certificate(args)?], key)?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -410,7 +431,7 @@ fn result_json(
     let cpu = usage.user + usage.system;
     let requests = measured.len() as f64;
     json!({
-        "implementation": args.implementation, "spawned": args.spawned, "tls": args.tls, "fresh": args.fresh,
+        "implementation": args.implementation, "spawned": args.spawned, "tls": args.tls, "optional_tls": args.optional_tls, "fresh": args.fresh,
         "concurrency": args.concurrency, "warmup_requests": warmup_requests, "requests": measured.len(),
         "elapsed_seconds": elapsed, "requests_per_second": requests / elapsed,
         "client_cpu_seconds": cpu, "client_cpu_us_per_request": cpu * 1e6 / requests,
@@ -426,15 +447,16 @@ fn result_json(
 }
 // Given the scheduler, the driver polls every connection within its own future; given a scope,
 // it runs each connection as a task of the scope.
-async fn base_client<'p, P>(parent: P, args: &Args) -> Result<serde_json::Value>
+async fn base_client<'p, P, Sec>(
+    parent: P,
+    args: &Args,
+    endpoint: Endpoint<Sec>,
+) -> Result<serde_json::Value>
 where
     P: Parent<'p, Scheduler = NativeScheduler>,
+    Sec: SecurityFor<NativeScheduler> + 'p,
 {
     let scheduler = parent.scheduler();
-    let mut endpoint = Endpoint::new(args.address);
-    if args.tls {
-        endpoint = endpoint.with_tls(Arc::new(client_config(args)?), "127.0.0.1");
-    }
     let options = Options {
         pool: base_pool::Options {
             resource_count_limit: args.concurrency * 2,
@@ -651,38 +673,71 @@ fn main() -> Result<()> {
             if ["base-call", "base-open", "base-connection"]
                 .contains(&args.implementation.as_str()) =>
         {
-            let scheduler = Arc::new(NativeScheduler::with_options(NativeOptions {
-                worker_count: 1,
-                blocking_operation_thread_count: 1,
-                blocking_operation_queue_length_limit: 1023,
-                timer_capacity: 1024,
-                // Keep stall rescue on, the default, so the benchmark measures what users get. base-scheduler suggests turning it off for benchmarks, but on the hello benchmark its monitor thread used no CPU ticks over about 1.1 million requests.
-                stall_rescue: true,
-            })?);
-            let result = if args.spawned && args.implementation != "base-connection" {
-                // The scope's root runs on this thread, so the client runs as a task of the
-                // scope, on the worker, as in the scoped mode; this thread only waits.
-                scheduler.scope(async |scope| match scope.spawn(base_client(scope, &args)) {
-                    Ok(task) => task.await.map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                })
-            } else if args.spawned {
-                Err("base-connection has no driver to place".to_owned())
+            // The security is chosen before any task is spawned, so each spawned task has one endpoint type, as in a program that does not choose TLS at runtime.
+            if args.implementation == "base-connection" {
+                return native_established(args);
+            }
+            let endpoint = Endpoint::new(args.address);
+            if !args.tls {
+                return native_client(args, endpoint);
+            }
+            let connector = Connector::from_rustls(Arc::new(client_config(&args)?));
+            if args.optional_tls {
+                let tls = Tls::new(connector, "127.0.0.1");
+                native_client(args, endpoint.with_optional_tls(Some(tls)))
             } else {
-                let worker = scheduler.clone();
-                let task = scheduler.spawn(async move {
-                    if args.implementation == "base-connection" {
-                        established::base(&worker, &args).await
-                    } else {
-                        base_client(worker.as_ref(), &args).await
-                    }
-                })?;
-                scheduler.block_on(task).map_err(|error| error.to_string())
-            };
-            scheduler.block_on(scheduler.shutdown());
-            println!("{}", result??);
-            Ok(())
+                native_client(args, endpoint.with_tls(connector, "127.0.0.1"))
+            }
         }
         _ => Err("expected identity, server, or client with base-open/base-call/hyper".into()),
     }
+}
+/// A native scheduler with one worker, for the base implementations.
+fn native_scheduler() -> Result<Arc<NativeScheduler>> {
+    Ok(Arc::new(NativeScheduler::with_options(NativeOptions {
+        worker_count: 1,
+        blocking_operation_thread_count: 1,
+        blocking_operation_queue_length_limit: 1023,
+        timer_capacity: 1024,
+        // Keep stall rescue on, the default, so the benchmark measures what users get. base-scheduler suggests turning it off for benchmarks, but on the hello benchmark its monitor thread used no CPU ticks over about 1.1 million requests.
+        stall_rescue: true,
+    })?))
+}
+/// Run the base-connection implementation, which has no client and so no endpoint, on a native scheduler.
+fn native_established(args: Args) -> Result<()> {
+    if args.spawned {
+        return Err("base-connection has no driver to place".into());
+    }
+    let scheduler = native_scheduler()?;
+    let worker = scheduler.clone();
+    let task = scheduler.spawn(async move { established::base(&worker, &args).await })?;
+    let result = scheduler.block_on(task).map_err(|error| error.to_string());
+    scheduler.block_on(scheduler.shutdown());
+    println!("{}", result??);
+    Ok(())
+}
+/// Run a base client implementation on a native scheduler, over `endpoint`.
+fn native_client<Sec>(args: Args, endpoint: Endpoint<Sec>) -> Result<()>
+where
+    Sec: SecurityFor<NativeScheduler> + 'static,
+{
+    let scheduler = native_scheduler()?;
+    let result = if args.spawned {
+        // The scope's root runs on this thread, so the client runs as a task of the
+        // scope, on the worker, as in the scoped mode; this thread only waits.
+        scheduler.scope(
+            async |scope| match scope.spawn(base_client(scope, &args, endpoint)) {
+                Ok(task) => task.await.map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            },
+        )
+    } else {
+        let worker = scheduler.clone();
+        let task =
+            scheduler.spawn(async move { base_client(worker.as_ref(), &args, endpoint).await })?;
+        scheduler.block_on(task).map_err(|error| error.to_string())
+    };
+    scheduler.block_on(scheduler.shutdown());
+    println!("{}", result??);
+    Ok(())
 }

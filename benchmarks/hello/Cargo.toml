@@ -19,6 +19,7 @@ path = "src/bin/allocation_probe.rs"
 required-features = ["profile-tools"]
 
 [dependencies]
+base-endpoint = { version = "=0.8.0", features = ["rustls"] }
 base-http = { path = "../.." }
 base-http-server = { path = "../../crates/server" }
 base-http1 = { path = "../../crates/http1" }
@@ -32,6 +33,9 @@ http-body-util = "0.1.3"
 hyper = { version = "=1.12.0", features = ["http1", "server"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
 tokio = { version = "=1.54.1", features = ["rt", "net", "time", "io-util"] }
+# The HTTPS backends' TLS, on ring for both Base and Hyper.
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
 allocation-counter = { version = "=0.8.1", optional = true }
 rustc-demangle = { version = "=0.1.28", optional = true }
 

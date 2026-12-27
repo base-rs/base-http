@@ -9,7 +9,7 @@
 // own target, apart from the client suite's other tests, which would otherwise
 // run beside them and could delay them past the bounds.
 use base_http::{Method, Request, Status, body::EmptyBody};
-use base_http_client::{Client, Endpoint, Options};
+use base_http_client::{Client, Endpoint, Options, SecurityFor};
 use base_http_fixtures::body::payload;
 use base_scheduler::{
     BufferPoolOptions, BufferPooling, Cancellation, Clock, IoBuf, IoBufSequence, OperationError,
@@ -275,8 +275,8 @@ fn response(close: Close) -> &'static [u8] {
 // once the response has arrived when `stalls`, then close as `close` says.
 // `server` answers the one connection it accepts. Returns how long the close
 // took after the response arrived, and the server's result.
-fn call_then_close<T: Send + 'static>(
-    endpoint: impl FnOnce(SocketAddr) -> Endpoint,
+fn call_then_close<T: Send + 'static, Sec: SecurityFor<Stalling> + 'static>(
+    endpoint: impl FnOnce(SocketAddr) -> Endpoint<Sec>,
     options: Options,
     stalls: bool,
     close: Close,
@@ -376,8 +376,8 @@ fn a_plain_close_to_a_server_that_stopped_reading_ends_at_the_close_time() {
 // chunked body, stall the socket and abandon the request, then close the
 // client. `server` answers the one connection it accepts. Returns how long the
 // close took after the request was abandoned, and the server's result.
-fn abandon_then_close<T: Send + 'static>(
-    endpoint: impl FnOnce(SocketAddr) -> Endpoint,
+fn abandon_then_close<T: Send + 'static, Sec: SecurityFor<Stalling> + 'static>(
+    endpoint: impl FnOnce(SocketAddr) -> Endpoint<Sec>,
     server: impl FnOnce(TcpListener) -> T + Send + 'static,
 ) -> (Duration, T) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -435,7 +435,6 @@ fn a_plain_close_after_a_request_cut_short_is_abrupt() {
     assert!(!rest.ends_with("0\r\n\r\n"), "{rest:?}");
 }
 
-#[cfg(feature = "rustls")]
 mod tls {
     use super::*;
     use rustls::{
@@ -445,16 +444,26 @@ mod tls {
 
     type Server = StreamOwned<ServerConnection, std::net::TcpStream>;
 
+    // Named rather than taken from the process, whose default a build with two
+    // providers' features cannot choose.
+    fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    }
+
     fn configs() -> (Arc<ClientConfig>, Arc<ServerConfig>) {
         let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let cert = identity.cert.der().clone();
         let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
         let mut roots = RootCertStore::empty();
         roots.add(cert.clone()).unwrap();
-        let client = ClientConfig::builder()
+        let client = ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let mut server = ServerConfig::builder()
+        let mut server = ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key.into())
             .unwrap();
@@ -472,7 +481,12 @@ mod tls {
     ) -> (Duration, T) {
         let (client_config, server_config) = configs();
         call_then_close(
-            |address| Endpoint::new(address).with_tls(client_config, "localhost"),
+            |address| {
+                Endpoint::new(address).with_tls(
+                    base_endpoint::tls::Connector::from_rustls(client_config),
+                    "localhost",
+                )
+            },
             options,
             stalls,
             close,
@@ -545,7 +559,12 @@ mod tls {
         server_config.send_tls13_tickets = 0;
         let server_config = Arc::new(server_config);
         let (closing, end) = abandon_then_close(
-            |address| Endpoint::new(address).with_tls(client_config, "localhost"),
+            |address| {
+                Endpoint::new(address).with_tls(
+                    base_endpoint::tls::Connector::from_rustls(client_config),
+                    "localhost",
+                )
+            },
             move |listener| {
                 let (stream, _) = listener.accept().unwrap();
                 stream

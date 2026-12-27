@@ -4,7 +4,7 @@
 #![cfg(any(unix, windows))]
 
 // Real TCP connections served through a scheduler that injects scripted accept failures and records the order in which sockets close.
-use base_http_server::{Error, Options, Statistics};
+use base_http_server::{Endpoint, Error, Options, SecurityFor, Statistics};
 use base_scheduler::{
     BufferPoolOptions, BufferPooling, Cancellation, Clock, IoBuf, OperationError, OperationResult,
     OwnedBuffer, SocketAccept, SocketAddress, SocketClose, SocketLocalAddress, SocketOperation,
@@ -226,6 +226,24 @@ fn serve_scripted<T: Send + 'static>(
     fail_listener_close: bool,
     peer: impl FnOnce(SocketAddr, Cancellation, Arc<AtomicBool>) -> T + Send + 'static,
 ) -> Served<T> {
+    // These tests order closes against cancellation, so connections close at once rather than linger for their client.
+    let options = Options {
+        close_time: Duration::ZERO,
+        ..Options::default()
+    };
+    serve_scripted_with(script, fail_listener_close, peer, &options, |endpoint| {
+        endpoint
+    })
+}
+
+// As `serve_scripted`, with the given options and the endpoint's security chosen by `secure`.
+fn serve_scripted_with<T: Send + 'static, Sec: for<'a> SecurityFor<Scripted<'a>>>(
+    script: impl IntoIterator<Item = Option<io::Error>>,
+    fail_listener_close: bool,
+    peer: impl FnOnce(SocketAddr, Cancellation, Arc<AtomicBool>) -> T + Send + 'static,
+    options: &Options,
+    secure: impl FnOnce(Endpoint<NativeSocket>) -> Endpoint<NativeSocket, Sec>,
+) -> Served<T> {
     let scheduler = scheduler();
     let sleeping = Arc::new(AtomicBool::new(false));
     let scripted = Scripted {
@@ -246,19 +264,10 @@ fn serve_scripted<T: Send + 'static>(
             let cancellation = cancellation.clone();
             std::thread::spawn(move || peer(address, cancellation, sleeping))
         };
-        // These tests order closes against cancellation, so connections close
-        // at once rather than linger for their client.
-        let options = Options {
-            close_time: Duration::ZERO,
-            ..Options::default()
-        };
-        let result = base_http_server::Server::new(
-            &Hello,
-            base_http_server::Endpoint::new(listener),
-            &options,
-        )
-        .run(&scripted, &cancellation)
-        .await;
+        let result =
+            base_http_server::Server::new(&Hello, secure(Endpoint::new(listener)), options)
+                .run(&scripted, &cancellation)
+                .await;
         let peer = peer.join().unwrap();
         (result, peer)
     });
@@ -396,5 +405,46 @@ fn a_listener_close_failure_is_reported_after_cancellation() {
     assert_eq!(error.to_string(), "HTTP server I/O failed");
     let source = std::error::Error::source(&error).unwrap();
     assert_eq!(source.to_string(), "listener close failed");
+    assert!(served.listener_closed);
+}
+
+#[test]
+fn an_acceptor_that_refuses_the_enabled_protocols_fails_the_server_and_closes_its_listener() {
+    // A resolver needs no certificate, and no handshake happens.
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+    let acceptor = base_endpoint::tls::Acceptor::from_rustls(Arc::new(config));
+    // So many identifiers, each short, exceed the ALPN list's encoded limit.
+    let options = Options {
+        protocols: base_http_protocol::HttpProtocols {
+            enabled: vec![base_http_protocol::HttpProtocol::Http1; 1000],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // Should the server accept instead, cancel it later, so that the test fails rather than waits.
+    let fallback = |_, cancellation: Cancellation, _| {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            cancellation.cancel();
+        });
+    };
+    let served = serve_scripted_with([], false, fallback, &options, |endpoint| {
+        endpoint.with_tls(acceptor)
+    });
+    let error = served.result.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the TLS acceptor refused the enabled protocols' ALPN identifiers"
+    );
+    let source = std::error::Error::source(&error).unwrap();
+    assert_eq!(source.to_string(), "the ALPN protocol list is too long");
+    assert!(matches!(&error, Error::Alpn(source) if source.kind() == ErrorKind::InvalidInput));
+    assert_eq!(served.closed, [Closed::Listener]);
     assert!(served.listener_closed);
 }

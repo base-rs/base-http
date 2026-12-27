@@ -75,7 +75,7 @@ The initial HTTP packages were standalone siblings with local path dependencies;
 
 Start bodies as `base_http::body` inside the semantic root, following `protocol-http`. A separate `base-http-body` package needs an independent consumer or dependency benefit. The initial implementation keeps body interfaces and adapters in a module while their scheduler contracts are exercised.
 
-The first endpoint adaptation now exists. The HTTP/HTTPS integration uses its small plaintext stream interfaces and supervised rustls implementation directly, with no separate `base-stream`, `base-http-io` or `base-tls` package. A later extraction needs a concrete consumer or dependency benefit. The shared HTTP protocol layer stays above transport security and below application client/server orchestration; see [transport layering](transport.md).
+The first endpoint adaptation now exists. The HTTP/HTTPS integration uses its small plaintext stream interfaces and provider-neutral TLS traits directly, with no separate `base-stream`, `base-http-io` or `base-tls` package. A later extraction needs a concrete consumer or dependency benefit. The shared HTTP protocol layer stays above transport security and below application client/server orchestration; see [transport layering](transport.md).
 
 Dependency arrows point from a consumer to its dependency. The graph shows the full planned stack; protocol dependencies in the client/server packages are feature-selectable:
 

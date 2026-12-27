@@ -281,7 +281,6 @@ fn closing_the_client_before_the_driver_runs_finishes_accepted_calls() {
     peer.join().unwrap();
 }
 
-#[cfg(feature = "rustls")]
 #[test]
 fn a_stop_lets_a_tls_response_finish_then_closes_its_connection() {
     use base_http_fixtures::{ServerFixture, protocol::App};

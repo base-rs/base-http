@@ -1,6 +1,6 @@
 # Clients, connections and protocol negotiation
 
-Updated 2026-10-28. This records the taxonomy and orchestration boundary for the [proposal](proposal.md). The scoped high-level HTTP/1 client uses the multiplex pool with capacity one per connection. Plain HTTP and rustls HTTPS client/server paths are implemented, with shared HTTP protocol factories above the TLS/endpoint layer. Additional HTTP engines remain planned. See [transport layering](transport.md) and [implementation evidence](implementation.md).
+Updated 2026-10-28. This records the taxonomy and orchestration boundary for the [proposal](proposal.md). The scoped high-level HTTP/1 client uses the multiplex pool with capacity one per connection. Plain HTTP and HTTPS client/server paths are implemented, over base-endpoint's provider-neutral TLS traits, with shared HTTP protocol factories above the TLS/endpoint layer. Additional HTTP engines remain planned. See [transport layering](transport.md) and [implementation evidence](implementation.md).
 
 ## Taxonomy
 
@@ -110,7 +110,7 @@ At the [reviewed Async::HTTP revision](source-review.md), [`Client#make_pool`](h
 
 ## Initial Rust client boundary
 
-The implemented `base-http-client` selects HTTP/1 over a resolved TCP endpoint, optionally wrapped in rustls TLS using `Endpoint::with_tls`. `HttpProtocols` supplies ALPN and selects the factory before publication. `Client::new(&scheduler, endpoint, options)` returns `(client, driver)`. Poll `driver.run(&scheduler, &lifetime)`, or `driver.run(scope, &lifetime)` to run each connection as a task of a scope, concurrently with application calls and body production/consumption. `client.call(request, &request_cancellation)` returns a response whose body receives bounded owned frames; the driver keeps uploading independently. Call `begin_close` or drop all client handles to stop new admission and finish accepted work. Cancel the driver lifetime to terminate active work and await cleanup.
+The implemented `base-http-client` selects HTTP/1 over a resolved TCP endpoint, optionally encrypted using `Endpoint::with_tls` by a connector that implements base-endpoint's `TlsConnect` and `TlsAlpn`, or, choosing at runtime, `with_optional_tls`. `HttpProtocols` supplies ALPN and selects the factory before publication. `Client::new(&scheduler, endpoint, options)` returns `(client, driver)`. Poll `driver.run(&scheduler, &lifetime)`, or `driver.run(scope, &lifetime)` to run each connection as a task of a scope, concurrently with application calls and body production/consumption. `client.call(request, &request_cancellation)` returns a response whose body receives bounded owned frames; the driver keeps uploading independently. Call `begin_close` or drop all client handles to stop new admission and finish accepted work. Cancel the driver lifetime to terminate active work and await cleanup.
 
 This first managed client rejects CONNECT and Upgrade before dialing. Bodies must live for the driver scope; transient borrowed server input requires an additional ownership design. The general tunnel, negotiation and multi-protocol contracts above remain targets, not claims that those paths are implemented. See the [working example](../crates/client/examples/client_server.rs) and [implementation evidence](implementation.md#pooled-client-implementation).
 

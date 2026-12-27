@@ -13,8 +13,8 @@ count-allocations = []
 [dependencies]
 base-http = { path = "../.." }
 base-http1 = { path = "../../crates/http1" }
-base-endpoint = { version = "0.7.0", features = ["rustls"] }
-base-http-client = { path = "../../crates/client", features = ["rustls"] }
+base-endpoint = { version = "=0.8.0", features = ["rustls"] }
+base-http-client = { path = "../../crates/client" }
 base-pool = "=0.9.0"
 base-scheduler = "=0.9.0"
 base-scheduler-native = "=0.9.0"
@@ -27,7 +27,7 @@ hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio
 hyper-rustls = { version = "=0.27.10", default-features = false, features = ["http1", "ring", "tls12"] }
 libc = "0.2"
 rcgen = "=0.14.7"
-rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
 serde_json = "1"
 tokio = { version = "=1.54.1", features = ["rt", "rt-multi-thread", "net", "time", "signal", "macros", "io-util", "sync"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }

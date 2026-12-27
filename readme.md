@@ -10,7 +10,7 @@ Add `base-http` for the semantic types:
 cargo add base-http
 ```
 
-Add `base-http-client` or `base-http-server` for the HTTP/1 client and server, and enable the `rustls` feature of either for TLS. Add `base-http-content` to read request bodies into forms declared with [`base-web-content`](https://github.com/base-rs/base-web-content), streaming uploads to storage.
+Add `base-http-client` or `base-http-server` for the HTTP/1 client and server. Either encrypts through base-endpoint's TLS traits, so it takes base-endpoint's default `tls::Connector` or `tls::Acceptor`, or any other implementation. Those two need a direct dependency on base-endpoint with its `tls` feature, `cargo add base-endpoint --features tls`; build them from a `tls::Configuration` with `tls::Connector::new(&configuration)?` or `tls::Acceptor::new(&configuration)?`, or through the other constructors base-endpoint documents. Add `base-http-content` to read request bodies into forms declared with [`base-web-content`](https://github.com/base-rs/base-web-content), streaming uploads to storage.
 
 Messages carry public metadata and an arbitrary body owner, and body mapping preserves the metadata:
 
@@ -26,7 +26,7 @@ assert_eq!(metadata.method, Method::POST);
 # Ok::<(), base_http::FieldError>(())
 ```
 
-The [pooled client/server example](crates/client/examples/client_server.rs) sends POST requests through one endpoint pool to a local echo server. Run it with `cargo run --locked --manifest-path crates/client/Cargo.toml --example client_server`, adding `--features rustls` and `-- --https` for TLS. The [low-level example](crates/server/examples/client_server.rs) demonstrates direct ownership of the HTTP/1 lanes.
+The [pooled client/server example](crates/client/examples/client_server.rs) sends POST requests through one endpoint pool to a local echo server. Run it with `cargo run --locked --manifest-path crates/client/Cargo.toml --example client_server`, adding `-- --https` for TLS. The [low-level example](crates/server/examples/client_server.rs) demonstrates direct ownership of the HTTP/1 lanes.
 
 ## Releasing
 

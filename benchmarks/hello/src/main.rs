@@ -23,6 +23,7 @@ use hyper_util::rt::TokioIo;
 use std::{convert::Infallible, io::Write, net::TcpListener, pin::pin, sync::Arc};
 
 mod raw;
+mod tls;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const BODY: &[u8] = b"Hello, world!";
@@ -102,14 +103,58 @@ fn server_options() -> base_http_server::Options {
     }
 }
 
+// Hyper's response, built as Base's handler builds its own.
+async fn hello(
+    _: hyper::Request<hyper::body::Incoming>,
+) -> std::result::Result<hyper::Response<Full<Bytes>>, Infallible> {
+    let mut response = hyper::Response::new(Full::new(Bytes::from_static(BODY)));
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("text/plain"),
+    );
+    Ok(response)
+}
+
 async fn hyper_server() -> Result<()> {
+    let builder = hyper_builder();
+    hyper_connections(|socket| builder.serve_connection(TokioIo::new(socket), service_fn(hello)))
+        .await
+}
+
+// As `hyper_server`, encrypting every connection with tokio-rustls before serving it.
+async fn hyper_tls_server() -> Result<()> {
+    let builder = hyper_builder();
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls::server_config());
+    hyper_connections(|socket| {
+        let (builder, accept) = (&builder, acceptor.accept(socket));
+        async move {
+            let stream = accept.await?;
+            builder
+                .serve_connection(TokioIo::new(stream), service_fn(hello))
+                .await
+                .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
+        }
+    })
+    .await
+}
+
+fn hyper_builder() -> http1::Builder {
+    let mut builder = http1::Builder::new();
+    // Base currently emits no automatic Date field. Match the response work.
+    builder.auto_date_header(false);
+    builder
+}
+
+// Accept connections and poll each one served by `serve` within this future, at most CONNECTION_COUNT_LIMIT at once.
+async fn hyper_connections<F, E>(mut serve: impl FnMut(tokio::net::TcpStream) -> F) -> Result<()>
+where
+    F: std::future::Future<Output = std::result::Result<(), E>>,
+    E: std::fmt::Display,
+{
     let listener = TcpListener::bind("127.0.0.1:0")?;
     ready(&listener)?;
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
-    let mut builder = http1::Builder::new();
-    // Base currently emits no automatic Date field. Match the response work.
-    builder.auto_date_header(false);
     let mut connections = FuturesUnordered::new();
     loop {
         if connections.len() == CONNECTION_COUNT_LIMIT {
@@ -136,23 +181,13 @@ async fn hyper_server() -> Result<()> {
         };
         let (socket, _) = accepted?;
         socket.set_nodelay(true)?;
-        connections.push(builder.serve_connection(
-            TokioIo::new(socket),
-            service_fn(|_: hyper::Request<hyper::body::Incoming>| async {
-                let mut response = hyper::Response::new(Full::new(Bytes::from_static(BODY)));
-                response.headers_mut().insert(
-                    hyper::header::CONTENT_TYPE,
-                    hyper::header::HeaderValue::from_static("text/plain"),
-                );
-                Ok::<_, Infallible>(response)
-            }),
-        ));
+        connections.push(serve(socket));
     }
 }
 
 fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
-        Some(backend @ ("base-native" | "base-native-background" | "base-native-raw")) => {
+        Some(backend @ ("base-native" | "base-native-background" | "base-native-raw" | "base-native-tls")) => {
             let scheduler = Arc::new(if backend == "base-native-background" {
                 NativeScheduler::with_selector(
                     base_scheduler_native::ReadinessSelector::with_options(
@@ -172,9 +207,12 @@ fn main() -> Result<()> {
             });
             let shared = scheduler.clone();
             let raw = backend == "base-native-raw";
+            let encrypted = backend == "base-native-tls";
             let server = scheduler.spawn(async move {
                 if raw {
                     raw::base_server::<_, false>(shared.as_ref()).await
+                } else if encrypted {
+                    tls::base_server(shared.as_ref(), &server_options()).await
                 } else {
                     base_server(shared.as_ref(), &server_options()).await
                 }
@@ -240,7 +278,7 @@ fn main() -> Result<()> {
             scheduler.block_on(scheduler.shutdown());
             result
         }
-        Some(backend @ ("base-tokio" | "hyper-tokio" | "hyper-task-tokio" | "base-tokio-raw" | "tokio-raw" | "tokio-task-raw" | "tokio-connections-raw")) => {
+        Some(backend @ ("base-tokio" | "hyper-tokio" | "hyper-tokio-tls" | "hyper-task-tokio" | "base-tokio-raw" | "tokio-raw" | "tokio-task-raw" | "tokio-connections-raw")) => {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
@@ -255,6 +293,8 @@ fn main() -> Result<()> {
                     tokio::spawn(hyper_server()).await?
                 } else if backend == "hyper-tokio" {
                     hyper_server().await
+                } else if backend == "hyper-tokio-tls" {
+                    hyper_tls_server().await
                 } else {
                     let scheduler = TokioScheduler::new(tokio::runtime::Handle::current());
                     let result = if backend == "base-tokio-raw" {
@@ -268,7 +308,7 @@ fn main() -> Result<()> {
             })
         }
         _ => Err(
-            "usage: base-http-hello-benchmark base-native|base-native-spawned|base-native-spawned-2|base-native-background|base-iouring|base-iouring-raw|base-iouring-owned-raw|base-iouring-owned-connections-raw|base-iouring-connections-raw|base-tokio|hyper-tokio|hyper-task-tokio|base-native-raw|base-tokio-raw|tokio-raw|tokio-task-raw|tokio-connections-raw"
+            "usage: base-http-hello-benchmark base-native|base-native-spawned|base-native-spawned-2|base-native-background|base-iouring|base-iouring-raw|base-iouring-owned-raw|base-iouring-owned-connections-raw|base-iouring-connections-raw|base-tokio|hyper-tokio|hyper-task-tokio|base-native-tls|hyper-tokio-tls|base-native-raw|base-tokio-raw|tokio-raw|tokio-task-raw|tokio-connections-raw"
                 .into(),
         ),
     }

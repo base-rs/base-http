@@ -253,7 +253,7 @@ Fuzz the header parser.
 
 ### Requirement
 
-A listener serving several hostnames selects each connection's certificate by the TLS server name, through a rustls certificate resolver in the `ServerConfig` it supplies. The listener's TCP TLS and QUIC endpoints each have their own `ServerConfig`, since QUIC needs TLS 1.3 and its own ALPN, and both use the same resolver. The load balancer builds the resolver from its host definitions. The set of certificates can be replaced atomically while running, so renewed certificates apply to new handshakes without a restart. `base-endpoint` gains no generic certificate interface while rustls is its only TLS provider, and obtaining certificates, such as by ACME, is outside these libraries.
+A listener serving several hostnames selects each connection's certificate by the TLS server name, through a rustls certificate resolver in the `ServerConfig` it supplies. The listener's TCP TLS and QUIC endpoints each have their own `ServerConfig`, since QUIC needs TLS 1.3 and its own ALPN, and both use the same resolver. The load balancer builds the resolver from its host definitions. The set of certificates can be replaced atomically while running, so renewed certificates apply to new handshakes without a restart. base-endpoint 0.8's neutral `Certificate`, `Identity` and `TrustStore` describe one fixed identity and have no resolver, so the listener supplies its resolver through `tls::Acceptor::from_rustls` with base-endpoint's `rustls` feature. Obtaining certificates, such as by ACME, is outside these libraries.
 
 Server names match host names exactly or by a wildcard in the leftmost label, as in [host routing](#host-routing). A handshake with no server name, or naming no configured host, uses the listener's default certificate if one is configured, and otherwise fails. Both decided on 2026-11-20.
 
@@ -267,7 +267,7 @@ Certificate selection and replacement in the load balancer, and its use of `base
 
 ### Validation
 
-Tests: two hostnames on one listener each receive their own certificate over TLS and QUIC; a wildcard host's certificate is selected for a name one label below it and not for one two labels below; an unknown or absent name receives the default certificate or fails; replacing a certificate during traffic applies to new handshakes and leaves established connections unaffected. Inspect `base-endpoint` for a certificate abstraction beyond the rustls configuration.
+Tests: two hostnames on one listener each receive their own certificate over TLS and QUIC; a wildcard host's certificate is selected for a name one label below it and not for one two labels below; an unknown or absent name receives the default certificate or fails; replacing a certificate during traffic applies to new handshakes and leaves established connections unaffected. Inspect `base-endpoint` for a certificate selection interface beyond the rustls configuration.
 
 ## Deadlines and limits
 

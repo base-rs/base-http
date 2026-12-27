@@ -149,7 +149,7 @@ git clone --depth 1 --branch 4.2.0 https://github.com/wg/wrk.git /tmp/base-http-
 make -C /tmp/base-http-wrk -j4 WITH_OPENSSL=/opt/homebrew/opt/openssl@3
 ```
 
-Only plaintext HTTP is measured. OpenSSL is a build dependency of wrk, not part of the measured protocol.
+The Python drivers measure only plaintext HTTP; OpenSSL is a build dependency of wrk, not part of the measured protocol. The HTTPS backends below are for `SCHEME=https ./instructions.sh`, which counts a server's instructions per request over TLS.
 
 ## Matched workload
 
@@ -183,6 +183,10 @@ Before every sample, an independent Python HTTP client checks body/status/fields
 | `base-tokio-raw` | Same raw loop | Base bound capabilities on current-thread Tokio. |
 | `tokio-raw` | Same raw loop | Direct Tokio TCP, supervisor in the `block_on` root. |
 | `tokio-task-raw` | Same raw loop | Direct Tokio TCP, supervisor spawned as one task. |
+| `base-native-tls` | Same Base HTTP implementation over TLS | As `base-native`, with `Endpoint::with_tls` and base-endpoint's rustls acceptor. |
+| `hyper-tokio-tls` | Same Hyper HTTP implementation over TLS | As `hyper-tokio`, through `tokio-rustls`. |
+
+The two HTTPS backends share one rustls configuration from `src/tls.rs`: TLS 1.3 only, ALPN `http/1.1`, the ring provider named explicitly, and a fixed ECDSA P-256 certificate for `localhost` in `src/localhost.pem`, valid until 2126, which `tests/backends.rs` verifies.
 
 The benchmark pins the interface and Native, Selector, Tokio and Linux io_uring packages to registry release 0.9.0, the release the HTTP libraries use; its lockfile fixes the transitive timer crate to the same release. Native runs with stall rescue, the default, set explicitly as `stall_rescue: true` so the benchmark measures what users get. base-scheduler's documentation suggests disabling it for benchmarks, but here it had no measurable cost: over about 1.1 million requests, the rescue monitor thread used no CPU ticks. Scheduler 0.5 removed the Direct backend, so the `base-direct` mode is gone; recorded results that include it were measured with earlier releases. Historical local-patch, 0.1.0, 0.1.2 and 0.3.0 results retain their original provenance. Libraries in the parent directories retain their own development patches, which do not override this benchmark package's dependency resolution. The lockfile pins Hyper 1.12.0 and Tokio 1.54.1. Base/Tokio is a useful control, but a comparison against Hyper still includes differences in HTTP handling, I/O bindings, allocation and write batching. It does not isolate the semantic message model's cost.
 
