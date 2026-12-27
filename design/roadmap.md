@@ -120,7 +120,7 @@ The [WebSocket requirements](websocket.md) detail this milestone, accepted on 20
 
 The [HTTP/2 requirements](http2.md) detail this milestone, including the reviewed defects of `protocol-http2` that must not carry over. First implement `base-http-hpack` as a native port of `protocol-hpack` behind its Base-owned interface, as decided on 2026-11-20: independent encoder/decoder state, raw byte fields, sensitive/never-indexed handling, reusable output storage, configuration and bounded, streaming decoding with typed errors. `protocol-hpack` supplies the reference behavior and fixtures; an independent Rust codec is only a development dependency, as a differential oracle in tests and fuzzing.
 
-`base-http-hpack` is implemented as [HPACK](hpack.md) records, with `fluke-hpack` as the differential oracle, the RFC 7541 and `protocol-hpack` fixtures, a selection of the hpack-test-case corpus, and fuzz targets; its open interface questions await decisions there.
+`base-http-hpack` is implemented as [HPACK](hpack.md) records, with `fluke-hpack` as the differential oracle, the RFC 7541 and `protocol-hpack` fixtures, the HPACK conformance suite with the whole hpack-test-case corpus, and fuzz targets; its open interface questions await decisions there.
 
 Apply the [protocol switching](protocol-switching.md) requirements in this milestone, to both `base-http1` and `base-http2`: success-status and method mapping, refusal of unsolicited or falsely reported switches, dropping optional HTTP/1 offers without an extended-CONNECT mapping, and HTTP/1 client response classification by the method sent. They land here rather than in M6, which must leave HTTP/1 behavior unchanged, because their cross-version validation needs a second version.
 

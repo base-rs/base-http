@@ -67,6 +67,7 @@ Inspect the factory signatures for codec-pair returns and the client and server 
 - `base-http-hpack` depends on neither `base-scheduler` nor `base-http`. Its public API owns its encoder, decoder, options, field references and errors; no upstream type appears in it as an alias or re-export. Its integer and Huffman primitives may be public for `base-http-qpack`, as a narrow module documented for that use.
 - `base-http-hpack` is a native Rust port of `protocol-hpack`'s behavior, written to the Base interface rather than translated literally, with no production dependency on another HPACK implementation. Ported code and imported fixtures keep their MIT attribution and source revision. An independent Rust codec may be a development dependency, as a differential oracle in tests and fuzzing.
 - `base-http2` depends on `base-http`, `base-http-hpack`, `base-message`, for interpreting sections by static-table index as [static table indices](#static-table-indices) requires, `base-endpoint` stream capabilities and `base-scheduler`. It must not depend on `h2`, Hyper, `http`, `http-body`, Tokio, or a concrete scheduler; those may be development dependencies for interoperability tests.
+- `base-http-hpack-conformance`, the HPACK conformance suite, is published, so that any HPACK codec can be checked against it in process. It depends on `base-conformance` and on no implementation of a Base protocol nor any other HPACK codec, so that its own reference decoder, written from RFC 7541's text, judges every codec alike; `base-http-hpack` runs it as a development dependency. Its `.crate` file, which carries the whole of hpack-test-case, stays within 9.5 MiB, inside crates.io's limit of 10 MiB.
 - `base-http-protocol`, `base-http-server` and `base-http-client` enable HTTP/2 through an `http2` feature. Without it, none of them depends on `base-http2` or `base-http-hpack`.
 
 ### Rationale
@@ -79,7 +80,7 @@ The manifests and public APIs of these packages.
 
 ### Validation
 
-Inspect `cargo tree -e normal` for each package with and without `http2`, the public API of `base-http-hpack` for upstream types, and its source for attribution of ported code and fixtures. The [HPACK](hpack.md) note records `base-http-hpack`'s interface and the `protocol-hpack` behaviour it does not reproduce.
+Run `cargo bake conformance:check`, which rejects any of the suite's forbidden dependencies, and `cargo bake package:size base-http-hpack-conformance`. Inspect `cargo tree -e normal` for each package with and without `http2`, the public API of `base-http-hpack` for upstream types, and its source for attribution of ported code and fixtures. The [HPACK](hpack.md) note records `base-http-hpack`'s interface and the `protocol-hpack` behaviour it does not reproduce.
 
 ## Protocol core and connection driver
 

@@ -178,6 +178,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bake-conformance"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "598bc0c44cc89aa673e46ff02313aa8b3c4c1e0ce105002bdcf1271c96716036"
+dependencies = [
+ "bake",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bake-license"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -267,6 +278,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0cf188803ea46b30f4e13296a0227ac19306de0408089fe6c90f6dd38f48cdc9"
 
 [[package]]
+name = "base-conformance"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47c702f47b0505bf3d6009359780ed8f3b6289e6868a1a5114d719f1daab6ad7"
+
+[[package]]
 name = "base-console"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -323,7 +340,10 @@ version = "0.0.0"
 dependencies = [
  "bake",
  "bake-benchmark",
+ "bake-conformance",
  "base-project",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -386,9 +406,19 @@ dependencies = [
 name = "base-http-hpack"
 version = "0.7.0"
 dependencies = [
+ "base-conformance",
+ "base-http-hpack-conformance",
  "fluke-hpack",
  "serde_json",
  "stats_alloc",
+]
+
+[[package]]
+name = "base-http-hpack-conformance"
+version = "0.7.0"
+dependencies = [
+ "base-conformance",
+ "serde_json",
 ]
 
 [[package]]
