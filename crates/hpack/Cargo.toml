@@ -13,6 +13,9 @@ categories = ["network-programming", "compression"]
 include = ["src/**", "/Cargo.toml", "/readme.md", "/license.md"]
 
 [dev-dependencies]
+# The HPACK conformance suite and its scaffolding, which the suite's tests run.
+base-conformance = "0.1"
+base-http-hpack-conformance = { path = "../hpack-conformance" }
 # An independent HPACK codec, used only as a differential oracle in tests.
 fluke-hpack = "0.3.1"
 serde_json = "1.0.154"

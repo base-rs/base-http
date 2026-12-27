@@ -1,6 +1,6 @@
 # HPACK Fixtures
 
-Conformance fixtures for `base-http-hpack`, imported unchanged except where noted. Both sources are MIT licensed; their license files are kept beside the fixtures.
+Conformance fixtures for `base-http-hpack`, imported unchanged except where noted. The source is MIT licensed; its license file is kept beside the fixtures.
 
 ## `protocol-hpack`
 
@@ -11,12 +11,4 @@ From [`protocol-hpack`](https://github.com/socketry/protocol-hpack) at `e572ccf0
 
 ## hpack-test-case
 
-From [hpack-test-case](https://github.com/http2jp/hpack-test-case) at `8a1406e7d14bfcb6c046021f13cc15cfb162726d`, the revision `protocol-hpack` includes as a submodule; see `hpack-test-case/LICENSE`, copyright 2013 HTTP/2 Japan Community.
-
-The whole corpus is 66 MB, so stories 00, 01, 03 and 15 of every directory are imported: `raw-data` has the original field lists, and each other directory has the same stories as one implementation encoded them, with Huffman coding, static and dynamic tables and table size changes in various combinations. `tests/hpack/hpack_test_case.rs` decodes each story and encodes every `raw-data` story with each encoder configuration. Its ignored `full_corpus` test runs the whole corpus from a checkout named by `HPACK_TEST_CASE`:
-
-```sh
-git clone https://github.com/http2jp/hpack-test-case target/hpack-test-case
-git -C target/hpack-test-case checkout 8a1406e7d14bfcb6c046021f13cc15cfb162726d
-HPACK_TEST_CASE=$PWD/target/hpack-test-case cargo test -p base-http-hpack --test hpack -- --ignored hpack_test_case::full_corpus
-```
+The whole of [hpack-test-case](https://github.com/http2jp/hpack-test-case) is vendored by the HPACK conformance suite, `base-http-hpack-conformance`, in `crates/hpack-conformance/fixtures/hpack-test-case`. `tests/hpack/conformance.rs` runs the suite: every implementation's encoded stories are decoded, and every `raw-data` story is encoded and decoded again by the suite's own model. `tests/hpack/hpack_test_case.rs` takes the suite's raw stories 00, 01, 03 and 15 and encodes each with every encoder configuration, decoding again by this decoder and by `fluke-hpack`.

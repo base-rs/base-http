@@ -15,6 +15,7 @@ The deciding property of a dependency is whether we retain control of execution,
 | `base-http` | Native port of `protocol-http` semantics | One message, field and body model for all versions. |
 | `base-http1` | Native connection/framing state and head parser | Own persistence, body framing, I/O progress and HTTP/1 syntax; `httparse` remains a test oracle. |
 | `base-http-hpack` | Native port of `protocol-hpack` behind a Base-owned interface; an independent codec only as a test oracle | Small, independently testable codec whose implementation can change without changing protocol consumers. |
+| `base-http-hpack-conformance` | A published conformance suite over `base-conformance`: the whole of hpack-test-case and RFC 7541's cases, judged by its own reference decoder written from RFC 7541's text | Any HPACK codec, ours included, is checked in process by a judge that shares no code with it. |
 | `base-http2` | Native connection/stream state with `base-http-hpack` | Own batching, flow control, cancellation and buffer lifetime. |
 | `base-http-qpack` | Native codec behind a Base-owned interface, initially with dynamic-table capacity zero; an independent codec only as a test oracle | Deliver a working HTTP/3 path before adding cross-stream compression state. |
 | `base-tls` | rustls with an unbuffered integration prototype | TLS processing can use caller-managed buffers and caller-performed I/O. |

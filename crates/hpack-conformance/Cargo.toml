@@ -1,0 +1,49 @@
+[package]
+name = "base-http-hpack-conformance"
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+repository = "https://github.com/base-rs/base-http"
+description = "An HPACK conformance suite: RFC 7541's cases and the whole of hpack-test-case, run against a codec in process, with the suite's own reference decoder"
+readme = "readme.md"
+keywords = ["hpack", "http2", "conformance", "rfc7541"]
+categories = ["network-programming", "development-tools::testing"]
+include = ["src/**", "fixtures/**", "scripts/**", "Cargo.toml", "readme.md", "license.md"]
+
+[package.metadata.conformance]
+# The suite is its own reference model: it never reaches an implementation of any Base protocol, nor
+# another HPACK codec.
+forbidden = [
+	"base-http",
+	"base-http1",
+	"base-http2",
+	"base-http-hpack",
+	"base-http-content",
+	"base-http-websocket",
+	"base-http-protocol",
+	"base-http-server",
+	"base-http-client",
+	"base-http-fixtures",
+	"fluke-hpack",
+	"hpack",
+	"hpack_codec",
+	"httlib-hpack",
+	"h2",
+]
+
+[package.metadata.conformance.corpus.hpack-test-case]
+repository = "https://github.com/http2jp/hpack-test-case"
+license = "MIT"
+license-file = "LICENSE"
+include = ["*/story_*.json"]
+list = "src/hpack_test_case.rs"
+case = "stories::story"
+
+[dependencies]
+base-conformance = "0.1"
+# The stories are JSON.
+serde_json = "1.0.154"
+
+[lints.rust]
+unsafe_code = "forbid"
