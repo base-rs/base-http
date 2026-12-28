@@ -41,17 +41,20 @@ The [Autobahn test suite](https://github.com/crossbario/autobahn-testsuite)'s ow
 ```sh
 cargo build --release --features client --example echo --example autobahn_client
 IMAGE=crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074
+listening() { until (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; do sleep 1; done; }
 mkdir -p reports
 BASE_HTTP_ADDRESS=127.0.0.1:9101 ../../../target/release/examples/echo & ECHO=$!
-docker run --rm --network host --user $(id -u):$(id -g) -v $PWD/autobahn:/config:ro -v $PWD/reports:/reports $IMAGE wstest -m fuzzingclient -s /config/fuzzingclient.json
+listening 9101
+docker run --rm --network host --user "$(id -u):$(id -g)" -v "$PWD/autobahn:/config:ro" -v "$PWD/reports:/reports" $IMAGE wstest -m fuzzingclient -s /config/fuzzingclient.json
 kill $ECHO
-docker run -d --rm --name fuzzingserver --network host --user $(id -u):$(id -g) -v $PWD/autobahn:/config:ro -v $PWD/reports:/reports $IMAGE wstest -m fuzzingserver -s /config/fuzzingserver.json
+docker run -d --rm --name fuzzingserver --network host --user "$(id -u):$(id -g)" -v "$PWD/autobahn:/config:ro" -v "$PWD/reports:/reports" $IMAGE wstest -m fuzzingserver -s /config/fuzzingserver.json
+listening 9102
 BASE_HTTP_ADDRESS=127.0.0.1:9102 ../../../target/release/examples/autobahn_client
 BASE_HTTP_ADDRESS=127.0.0.1:9102 BASE_HTTP_AGENT=base-http-websocket-duplex BASE_HTTP_DUPLEX=1 ../../../target/release/examples/autobahn_client
 docker stop fuzzingserver
 ```
 
-The reports are `reports/servers/index.html` and `reports/clients/index.html`.
+The reports are `reports/servers/index.html` and `reports/clients/index.html`. The commands run from this directory, with the workspace's own target directory, so without `CARGO_TARGET_DIR` set.
 
 ### Results, 2026-12-28
 

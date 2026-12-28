@@ -6,9 +6,9 @@
 //! place, and returns it emptied, for the caller to fill again. The counting
 //! allocator is the whole process's, so this is its own target; it counts
 //! the client's thread, where these writes run, and not its peer's or the
-//! scheduler's. The transport allocates once of its own when a write first
-//! blocks, registering the socket for readiness, so the warm-up makes the
-//! first writes block.
+//! scheduler's. The transport allocates, once, when a write first blocks,
+//! registering the socket for readiness, so the warm-up makes the first
+//! writes block.
 #[path = "client/support.rs"]
 #[allow(dead_code, unused_imports)]
 mod support;
@@ -64,7 +64,7 @@ const WRITES: usize = 2_000;
 // socket holds while it waits, so the writes block before any is counted.
 const SIZES: [usize; 2] = [70_000, 16];
 // Each size is written with a cancellation that is never cancelled, and with
-// one that may be, which each write's wait observes.
+// one that may be, which a write that waits observes.
 const REQUESTS: usize = 2 * SIZES.len();
 
 // Write `WARM + WRITES` pieces of each of `SIZES` as one request's body,

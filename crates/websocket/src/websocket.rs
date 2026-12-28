@@ -149,9 +149,12 @@ pub(crate) enum Closing {
 /// the next read continues. [`close`](Self::close) runs the closing
 /// handshake. Timeouts and keepalive use `clock`.
 ///
-/// A read or write cancelled or dropped loses nothing: the decoder keeps its
-/// place in the input, and queued frames stay queued, whatever part of them
-/// the output had taken, and leave with the next flush.
+/// A read cancelled or dropped loses nothing: the decoder keeps its place in
+/// the input. So does a write over an output that keeps what it has not
+/// written, as the HTTP/1 server's does: queued frames stay queued, whatever
+/// part of them the output had taken, and leave with the next flush. A
+/// client's output instead abandons its exchange when a write is cancelled
+/// or dropped, discarding the queued frames, and later writes fail.
 pub struct WebSocket<'c, I, O, C: ?Sized> {
     pub(crate) decoder: Decoder,
     pub(crate) input: I,
@@ -769,8 +772,9 @@ impl<'c, I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'c, I, O
     }
 
     // Hand the queued frames to the output, which takes them from the queue
-    // as it writes them, so that a write cancelled or dropped leaves the
-    // rest queued, in order.
+    // as it writes them: over an output that keeps what it has not written,
+    // a write cancelled or dropped leaves the rest queued, in order, while a
+    // client's output abandons its exchange and leaves the queue empty.
     async fn hand_over(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         if self.out.queue.is_empty() {
             return Ok(());
