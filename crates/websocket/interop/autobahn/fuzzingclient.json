@@ -1,0 +1,10 @@
+{
+  "outdir": "/reports/servers",
+  "servers": [
+    {"agent": "base-http-websocket", "url": "ws://127.0.0.1:9101/"},
+    {"agent": "base-http-websocket-duplex", "url": "ws://127.0.0.1:9101/duplex"}
+  ],
+  "cases": ["*"],
+  "exclude-cases": [],
+  "exclude-agent-cases": {}
+}

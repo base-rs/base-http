@@ -6,9 +6,7 @@
 //! Equivalent to sink::unfold at this boundary, with pinned replacement on
 //! every transition. Pin::set emitted copies of inactive future storage on
 //! Rust 1.87, including when a completed write restored its small codec owner.
-use crate::Error;
 use base_http::body::{BufferList, End};
-use base_scheduler::Cancellation;
 use futures_util::Sink;
 use pin_project_lite::pin_project;
 use std::{
@@ -46,20 +44,10 @@ where
     }
 }
 
-/// A write from a caller's buffer, boxed since the owner's type is hidden.
-pub(crate) type BoxedWrite<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
-
 /// A sink's owner: the buffer its writes send, and the end, when its data is
-/// the body's last, filled while it is idle, and a write from a caller's buffer, which keeps
-/// that buffer for the write.
+/// the body's last, filled while it is idle.
 pub(crate) trait Owner: Send {
     fn upload(&mut self) -> (&mut BufferList, &mut Option<End>);
-    fn write_from<'a>(
-        &'a mut self,
-        buffer: &'a mut BufferList,
-        end: Option<End>,
-        cancellation: &'a Cancellation,
-    ) -> BoxedWrite<'a>;
 }
 
 /// A sink whose owner is reached while it is idle.

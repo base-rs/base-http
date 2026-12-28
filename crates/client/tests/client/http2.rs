@@ -210,6 +210,7 @@ fn closing_the_output_ends_the_stream_and_the_response_follows() {
         let mut data = BufferList::new();
         data.extend(b"x");
         let error = request.write(&mut data, None, &never).await.unwrap_err();
+        assert!(data.is_empty());
         let chain = crate::support::chain(&error);
         assert!(
             chain
@@ -395,13 +396,17 @@ fn dropping_the_response_cancels_a_write_waiting_for_credit() {
         let (mut output, response) = request.split();
         let mut data = BufferList::new();
         data.extend(b"waits for credit");
-        let mut write = pin!(output.write(&mut data, None, &never));
-        assert!(poll_once(write.as_mut()).await.is_none());
-        // Dropping the response ends the exchange, cancelling its stream's
-        // send, which resets the stream.
-        drop(response);
-        let error = write.await.unwrap_err();
+        let error = {
+            let mut write = pin!(output.write(&mut data, None, &never));
+            assert!(poll_once(write.as_mut()).await.is_none());
+            // Dropping the response ends the exchange, cancelling its
+            // stream's send, which resets the stream.
+            drop(response);
+            write.await.unwrap_err()
+        };
         assert!(matches!(error, Error::Cancelled), "{error:?}");
+        // What the cancelled write did not send is discarded.
+        assert!(data.is_empty());
         assert_eq!(get(client, "/next").await.unwrap(), b"/next");
         assert_eq!(client.pool_stats().total(), 1);
     });

@@ -15,7 +15,7 @@ use crate::{
     driver::checked,
     observer::Observer,
     reuse::{Cache, Reused},
-    sink::{BoxedWrite, Owner, owned_sink},
+    sink::{Owner, owned_sink},
 };
 use base_http::{
     Method,
@@ -126,22 +126,6 @@ struct Writer<'scope> {
 impl Owner for Writer<'_> {
     fn upload(&mut self) -> (&mut BufferList, &mut Option<End>) {
         (&mut self.buffer, &mut self.end)
-    }
-
-    fn write_from<'a>(
-        &'a mut self,
-        buffer: &'a mut BufferList,
-        end: Option<End>,
-        cancellation: &'a Cancellation,
-    ) -> BoxedWrite<'a> {
-        Box::pin(send(
-            &mut self.output,
-            &self.driver,
-            &self.lifetime,
-            buffer,
-            end,
-            cancellation,
-        ))
     }
 }
 
