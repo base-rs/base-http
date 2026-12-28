@@ -1,5 +1,7 @@
 # The 125-byte gathered fan-out stall, hana, 2026-12-24 16:16–16:24
 
+> Corrected on 2026-12-28: `FANOUT_SHIFT` moved nothing, so the shifts below did not move the data; see [the correction](../readme.md#correction-2026-12-28).
+
 base-buffer f0896c7 with base-http 71b05d41 (new), base-http main 0.5 (main),
 and two scratch copies of new: `#[repr(align(64))]` on `BufferList`, 256
 bytes (al), and base-buffer's block `Header` aligned to 64, so every block's
