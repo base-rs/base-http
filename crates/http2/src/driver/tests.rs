@@ -808,6 +808,130 @@ fn an_echo_streams_the_request_body_back_with_its_credit() {
     assert!(served.write.is_ok());
 }
 
+// A handler echoing its request's body.
+async fn echo(driver: &Driver, incoming: Incoming) {
+    let Incoming {
+        stream,
+        request,
+        cancellation,
+    } = incoming;
+    let response = Response::new(Status::OK, request.body);
+    driver
+        .send_response(stream, response, &cancellation)
+        .await
+        .unwrap();
+    driver.finish(stream);
+}
+
+// Let the server run, meeting what its clock now says, and read and process
+// what the peer has sent so far: the pipe empties only within the server's
+// read, which processes what it read before it waits again.
+async fn delivered(peer: &Peer) {
+    loop {
+        futures_lite::future::yield_now().await;
+        if lock(&peer.to_server.0).bytes.is_empty() {
+            break;
+        }
+    }
+}
+
+#[test]
+fn the_input_keeps_its_pool_while_reads_come_and_returns_a_partial_frame_to_the_heap() {
+    let clock = TestClock::new();
+    let driver = server(Options::default(), &clock);
+    let mut peer = Peer::new(Options::default());
+    let pipes = pipes(&peer);
+    let served = serve(&driver, pipes, &clock, |incoming| {
+        let driver = driver.clone();
+        async move { echo(&driver, incoming).await }
+    });
+    let body: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let scenario = async {
+        let id = peer.open("/echo", Some(body.len() as u64), false);
+        // A bulk read gives the input its pool, to be released 250 ms on.
+        peer.send(id, &body[..40_000], false);
+        peer.until(|peer| {
+            peer.received
+                .get(&id)
+                .is_some_and(|data| data.len() == 40_000)
+        })
+        .await;
+        // Half a frame comes 100 ms on, so that at 250 ms the release is
+        // put off until 250 ms after it.
+        clock.advance(Duration::from_millis(100));
+        let size = peer
+            .connection
+            .send_data_exact(id, 10_000, false, |list, size| {
+                list.extend(&body[40_000..40_000 + size]);
+                true
+            })
+            .unwrap();
+        let output = peer.connection.output();
+        let frame: Vec<u8> = output.segments().flatten().copied().collect();
+        output.clear();
+        peer.to_server.push(&frame[..5_000]);
+        delivered(&peer).await;
+        clock.advance(Duration::from_millis(200));
+        delivered(&peer).await;
+        // Then the input, idle, moves the partial frame to the heap.
+        clock.advance(Duration::from_millis(100));
+        delivered(&peer).await;
+        peer.to_server.push(&frame[5_000..]);
+        peer.send(id, &body[40_000 + size..], true);
+        peer.until(|peer| peer.ended(id)).await;
+        assert_eq!(peer.status(id), Some(Status::OK));
+        assert_eq!(peer.received[&id], body);
+        peer.to_server.close();
+    };
+    let (served, ()) = block_on(zip(served, scenario));
+    assert!(matches!(served.read, Some(Ok(()))));
+    assert!(served.write.is_ok());
+    assert!(driver.error().is_none());
+}
+
+#[test]
+fn a_frame_larger_than_a_slot_is_read_whole() {
+    let options = Options {
+        frame_size_limit: 1 << 16,
+        ..Options::default()
+    };
+    let clock = TestClock::new();
+    let driver = server(options.clone(), &clock);
+    let mut peer = Peer::new(options);
+    let pipes = pipes(&peer);
+    let served = serve(&driver, pipes, &clock, |incoming| {
+        let driver = driver.clone();
+        async move { echo(&driver, incoming).await }
+    });
+    let body: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+    let scenario = async {
+        // The server's settings allow the peer frames of 64 KiB.
+        peer.until(|peer| {
+            peer.events
+                .iter()
+                .any(|event| matches!(event, Event::Settings))
+        })
+        .await;
+        let id = peer.open("/echo", Some(body.len() as u64), false);
+        // One frame of 60,000 bytes, more than a slot holds after a read.
+        let size = peer
+            .connection
+            .send_data_exact(id, 60_000, false, |list, size| {
+                list.extend(&body[..size]);
+                true
+            })
+            .unwrap();
+        assert_eq!(size, 60_000);
+        peer.send(id, &body[size..], true);
+        peer.until(|peer| peer.ended(id)).await;
+        assert_eq!(peer.received[&id], body);
+        peer.to_server.close();
+    };
+    let (served, ()) = block_on(zip(served, scenario));
+    assert!(served.write.is_ok());
+    assert!(driver.error().is_none());
+}
+
 #[test]
 fn a_body_received_whole_before_its_request_is_accepted_is_echoed_and_retired() {
     let clock = TestClock::new();

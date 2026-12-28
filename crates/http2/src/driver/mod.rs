@@ -32,7 +32,7 @@ use crate::{
     Connection, ConnectionError, ErrorCode, Event, Options, Role, SendError, frame::StreamId,
     stream_map::StreamMap,
 };
-use base_buffer::{BufferList, StreamBuffer};
+use base_buffer::{BufferList, SlotPool, StreamBuffer};
 use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
     Request, ResponseMetadata,
@@ -46,13 +46,33 @@ use std::{
     future::{Future, poll_fn},
     io::{self, IoSlice},
     pin::pin,
-    sync::{Arc, Mutex, MutexGuard},
-    task::{Context, Poll, Waker},
-    time::Instant,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
+    time::{Duration, Instant},
 };
 
 /// Output queued for the transport beyond which senders of data wait.
 const OUTPUT_SIZE_LIMIT: usize = 64 << 10;
+
+/// The size of each slot of the pool the input takes its storage from: room
+/// for a frame of the default maximum size, 16 KiB of payload, and a read
+/// after it, so that the frame's payload is at least half its storage and
+/// shared with the application rather than copied.
+const INPUT_SLOT_SIZE: usize = 32 << 10;
+
+/// The most slots in the input's pool: a slab of 16 MiB.
+const INPUT_SLOT_COUNT_LIMIT: usize = 512;
+
+/// A read of at least this many bytes gives the input its pool.
+const BULK_READ_SIZE: usize = 8 << 10;
+
+/// How long the input keeps its pool after its last read, before its storage
+/// returns to the heap and the pool's slab is freed with the last piece of it
+/// the application holds.
+const INPUT_IDLE_PERIOD: Duration = Duration::from_millis(250);
 
 /// The most slices one vectored write gathers.
 const SLICE_COUNT: usize = 64;
@@ -163,6 +183,10 @@ struct Shared {
     state: Mutex<State>,
     signal: Arc<Signal>,
     cancellation: Cancellation,
+    // The slots of the input's pool: one for each 16 KiB frame the
+    // connection's receive window admits, and two for the frame being read
+    // and the read after it.
+    input_slot_count: usize,
 }
 
 /// Why the connection ended.
@@ -282,6 +306,9 @@ impl Driver {
     /// A driver of a new connection, its preface queued. Streams'
     /// cancellations are children of `cancellation`.
     pub fn new(role: Role, options: Options, now: Instant, cancellation: &Cancellation) -> Self {
+        let input_slot_count = (options.connection_window_size as usize / (INPUT_SLOT_SIZE / 2)
+            + 2)
+        .min(INPUT_SLOT_COUNT_LIMIT);
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
@@ -297,6 +324,7 @@ impl Driver {
                 }),
                 signal: Arc::default(),
                 cancellation: cancellation.clone(),
+                input_slot_count,
             }),
         }
     }
@@ -309,6 +337,15 @@ impl Driver {
     /// deadlines with `clock`. `input` may hold bytes already read, such as
     /// those preface detection inspected. Ends at the peer's end of input,
     /// or once the connection has ended otherwise.
+    ///
+    /// From a read of 8 KiB or more, the input takes its storage from a
+    /// pool of 32 KiB slots, one for each 16 KiB frame the connection's
+    /// receive window admits and two more, at most 512: a DATA frame's
+    /// payload is then handed to the application in its slot, without an
+    /// allocation, a copy or zeroed storage. A read fills at most the room
+    /// left in a slot after the data. Once no read has come for 250 ms, the
+    /// input returns to the heap, and the pool is freed with the last piece of
+    /// it the application holds.
     pub async fn read<R: ReadableStream, C: Clock>(
         &self,
         reader: &mut R,
@@ -327,9 +364,28 @@ impl Driver {
         let never = Cancellation::never();
         let mut armed = None;
         let mut timer = pin!(clock.sleep_until(clock.now(), &never));
+        // The timer is polled with the alarm's waker, and only once it rang
+        // or was set, rather than on every wake, each poll reading the clock.
+        let alarm = Arc::new(Alarm {
+            shared: self.shared.clone(),
+            rang: AtomicBool::new(false),
+        });
+        let alarm_waker = Waker::from(alarm.clone());
+        // While the input has its pool, when to look again whether a read
+        // has come since `read_at`: the connection's timer meets it with the
+        // connection's deadlines, once for each idle period however many
+        // reads come.
+        let mut release = None;
+        let mut read_at = clock.now();
         loop {
             let step = {
-                let mut read = pin!(input.read_from(usize::MAX, async |spare| {
+                // A partial frame and the read after it fit a slot, rather
+                // than moving to larger storage, whose pieces are copied.
+                let limit = match INPUT_SLOT_SIZE.saturating_sub(input.len()) {
+                    0 => usize::MAX,
+                    room => room,
+                };
+                let mut read = pin!(input.read_from(limit, async |spare| {
                     reader.read_into(spare, cancellation).await
                 }));
                 poll_fn(|context| {
@@ -339,15 +395,25 @@ impl Driver {
                             return Poll::Ready(Step::Ended);
                         }
                         set_waker(&mut state.reader_waker, context);
-                        state.connection.deadline()
+                        [state.connection.deadline(), release]
+                            .into_iter()
+                            .flatten()
+                            .min()
                     };
                     if deadline != armed {
                         armed = deadline;
                         if let Some(deadline) = deadline {
                             timer.set(clock.sleep_until(deadline, &never));
+                            alarm.rang.store(true, Ordering::Relaxed);
                         }
                     }
-                    if armed.is_some() && timer.as_mut().poll(context).is_ready() {
+                    if armed.is_some()
+                        && alarm.rang.swap(false, Ordering::Acquire)
+                        && timer
+                            .as_mut()
+                            .poll(&mut Context::from_waker(&alarm_waker))
+                            .is_ready()
+                    {
                         armed = None;
                         return Poll::Ready(Step::Expired);
                     }
@@ -358,15 +424,39 @@ impl Driver {
             match step {
                 Step::Ended => return Ok(()),
                 Step::Expired => {
+                    let now = clock.now();
+                    if release.is_some_and(|release| now >= release) {
+                        let idle_at = read_at + INPUT_IDLE_PERIOD;
+                        release = (now < idle_at).then_some(idle_at);
+                        if release.is_none() {
+                            Self::return_to_heap(input);
+                        }
+                    }
                     let mut state = self.lock();
-                    let result = state.connection.expire(clock.now());
-                    self.settle(&mut state, result)?;
+                    if state
+                        .connection
+                        .deadline()
+                        .is_some_and(|deadline| now >= deadline)
+                    {
+                        let result = state.connection.expire(now);
+                        self.settle(&mut state, result)?;
+                    }
                 }
                 Step::Read(Ok(0)) => {
                     self.end(&mut self.lock(), Ended::Closed);
                     return Ok(());
                 }
-                Step::Read(Ok(_)) => self.receive(input, clock.now())?,
+                Step::Read(Ok(n)) => {
+                    let now = clock.now();
+                    self.receive(input, now)?;
+                    read_at = now;
+                    if release.is_none() && n >= BULK_READ_SIZE {
+                        let pool = SlotPool::new(self.shared.input_slot_count, INPUT_SLOT_SIZE)
+                            .expect("an input pool's options are valid");
+                        *input = std::mem::take(input).with_provider(pool);
+                        release = Some(now + INPUT_IDLE_PERIOD);
+                    }
+                }
                 Step::Read(Err(error)) => {
                     self.end(&mut self.lock(), Ended::Stopped);
                     return Err(match error {
@@ -376,6 +466,14 @@ impl Driver {
                 }
             }
         }
+    }
+
+    // Move the input's data, a partial frame if any, to storage from the heap,
+    // so that its pool is freed once the application drops the pieces it holds.
+    fn return_to_heap(input: &mut StreamBuffer) {
+        let mut heap = StreamBuffer::with_read_size(input.read_size());
+        heap.extend(input.data());
+        *input = heap;
     }
 
     fn receive(&self, input: &mut StreamBuffer, now: Instant) -> Result<(), Error> {
@@ -743,6 +841,29 @@ impl State {
             }),
             Some(_) if !self.connection.is_sending(id) => Err(Error::Send(SendError::Closed)),
             Some(_) => Ok(()),
+        }
+    }
+}
+
+// The waker of the reader's timer: it notes that the timer rang, and wakes
+// the reader to meet it.
+struct Alarm {
+    shared: Arc<Shared>,
+    rang: AtomicBool,
+}
+
+impl Wake for Alarm {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.rang.store(true, Ordering::Release);
+        // The reader is woken after the state's lock is released, as the
+        // timer may ring on another thread at any time.
+        let waker = lock(&self.shared.state).reader_waker.take();
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 }

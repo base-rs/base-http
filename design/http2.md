@@ -151,6 +151,49 @@ Returning credit on the consuming read, never on arrival, with unread data bound
 
 Tests send DATA that overruns each window, retain received chunks without reading, read and keep chunks, and drop an incoming body with data buffered. Assert the error scope and code, that no WINDOW_UPDATE is sent before reads, that a read returns credit for what it handed over, and that unread buffered bytes stay within the windows in effect. Tests cover WINDOW_UPDATE overflow and zero increments on a stream and on the connection, an initial window change that overflows an open stream's window, and DATA sent against the previous window after this endpoint lowers it.
 
+## Receive storage
+
+### Requirement
+
+- From a read of 8 KiB or more, a connection's input takes its storage from a pool of its own, of 32 KiB slots: one for each 16 KiB frame the connection's receive window admits, and two more for the frame being read and the read after it, at most 512 slots. A DATA frame's payload reaches the application in the slot it was read into, without an allocation, a copy or zeroed storage, while the pool has a slot free; when it has none, the payload is copied, as it is when it is less than half a slot.
+- A read fills at most the room left in a slot after the data, so that a partial frame and the read after it share one slot rather than moving to larger storage.
+- 250 ms after the input's last read, its storage returns to the heap, a partial frame moving with it, and the pool's slab is freed once the application drops the last payload it holds from it. The period is a documented constant of the driver, not an option.
+- The connection's one timer meets this deadline with its others, set once for each period however many reads come, and is polled only when it has fired or been set, so that a connection receiving data does not read the clock on every wake.
+- Frames larger than a slot, under a raised `frame_size_limit`, are read into storage from the heap, as before.
+
+### Rationale
+
+Asked on 2026-12-28 "Should HTTP/2 use a per-connection pool sized to the receive window, dropped after about 250 ms idle (option 1), or copy every payload (option 2)?", the user answered: "Option 1 makes sense as a starting point but we should probably consider this a starting point in terms of achiving zero copy. Pools make total sense." Until then, each 16 KiB frame cost a 32 KiB allocation and about 32 KB of zeroing, since a payload handed to the application pinned the storage it was read into; and a partial frame with a read after it could exceed 32 KiB, moving the input to 64 KiB storage, whose 16 KiB payloads are copied, a mode in which 64 KiB uploads took 74–81 µs rather than 55–59 µs under glibc's dynamic thresholds. Copying every payload removed that mode but kept the allocation and added a copy of every byte. One pool shared by a server's connections cost 1.8–2.5 µs to acquire and release a slot at 32 threads, more than the heap.
+
+Measured on 2026-12-28 against the previous storage, posting 16 MiB bodies over 32 streams, a frame costs 0.06 allocations rather than 1.04, and no 32 KiB block or zeroing; `recv` calls are unchanged, and the 64 KiB mode is gone. An idle connection holds 61–63 KiB rather than 97–106 KiB, and one whose handler never reads 1,769–1,803 KiB rather than 1,834–1,857 KiB, bounded by the window either way; a pool of the window's size that was never released would hold 1.5 MiB idle. Sizing the pool by the window rather than fixing a few slots keeps payloads shared under load: posting to 64 connections at once, 66 slots copied 7.7% of payloads, 34 slots 46% and 4 slots 97%. Building a pool at the start of a burst that follows an idle period costs 4–6 µs. Meeting the idle deadline through the timer, polled on every wake, cost 5–9% more instructions on 16 MiB uploads, since each poll of a sleep reads the clock; polled only once its waker has fired, it costs 0.5–1.0% more than a pool never released, with the same wall time, and 1 KiB requests 0.3% or less.
+
+### Copies remaining
+
+Between the socket and the application these copies remain, as steps towards receiving and sending without a copy; none is built yet.
+
+Receiving:
+
+- The kernel copies each read into the input's slot. A completion-based reader, such as io_uring's, could take slots as the kernel's provided buffers, removing the choice of buffer for each read but not the copy, which only the kernel's zero-copy receive removes.
+- Over TLS, base-endpoint copies ciphertext into rustls's buffer (`read_tls`), and rustls copies the plaintext it decrypts into the input (`reader().read`). rustls's unbuffered interface decrypts in place, so records read into a slot would be decrypted there, removing both copies.
+- A payload less than half its storage, under 16 KiB in a slot, is copied into storage of its own size: base-buffer shares a piece only when it is at least half its storage, which bounds what a small piece pins. A pool's slots already bound what is pinned, so base-buffer could share smaller pieces of a slot, or a pool of smaller slots could take them, removing the copy of small frames and of a body's last frame.
+- When the pool has no slot free, as when the application keeps payloads after reading them, payloads are copied. A pool that grows within a bound while the application holds its slots would remove that copy.
+- A partial frame moves to fresh storage when its slot fills; with the other copies of 16 KiB or more, this measured 0.015 per frame, as before.
+- A stream's queue copies pieces of at most 1 KiB into the application's list rather than handing over their segments, since a segment of its own costs more than copying it.
+
+Sending:
+
+- The driver's output queue copies each DATA payload from the stream's list (`send_data_from` through `append_from` to `extend`, growing its blocks in `make_room`). PR 4b shares the payloads instead; a payload allocated from a provider leaving room for the 9-byte frame header before it, base-buffer's `Layer`, would be framed in place.
+- Over TLS, rustls copies plaintext into its records (`writer().write_vectored`), and base-endpoint copies the records out (`write_tls`). A payload from a provider layered over TLS, with its 5 bytes of headroom and 17 of tailroom, could be encrypted in place through rustls's unbuffered interface.
+- The kernel copies each write. Payloads in a pool registered with io_uring could be sent without that copy (`SEND_ZC`), above the size at which it pays.
+
+### Scope
+
+The `base-http2` driver's input, for the server and the client.
+
+### Validation
+
+Tests read bulk input into the pool, keep reading within the idle period so that the release is put off, release it with a partial frame buffered and complete the frame afterwards, and read frames larger than a slot, asserting every body arrives whole. Benchmarks count allocations, copies, zeroing and `recv` calls per frame, and measure idle and stalled memory per connection.
+
 ## Header blocks and field validation
 
 ### Requirement
