@@ -10,7 +10,7 @@ use base_http::{
     Authority, Field, Fields, Method, Path, Protocol, RequestMetadata, ResponseMetadata, Scheme,
     Status, Version,
 };
-use base_http_hpack::DecodedField;
+use base_http_hpack::{DecodedField, STATIC_TABLE};
 use std::collections::VecDeque;
 
 /// What a header block carries.
@@ -138,15 +138,17 @@ impl Section {
             _ => {}
         }
         check_value(value)?;
-        let text = std::str::from_utf8(value).map_err(|_| "pseudo-header field is not text")?;
         let duplicate = match pseudo {
-            Pseudo::Authority => self.authority.replace(Authority::from(text)).is_some(),
-            Pseudo::Method => self.method.replace(method(text)?).is_some(),
-            Pseudo::Path => self.path.replace(Path::from(text)).is_some(),
-            Pseudo::Scheme => self.scheme.replace(Scheme::from(text)).is_some(),
+            Pseudo::Authority => self
+                .authority
+                .replace(Authority::from(text(value)?))
+                .is_some(),
+            Pseudo::Method => self.method.replace(method(value)?).is_some(),
+            Pseudo::Path => self.path.replace(path(value)?).is_some(),
+            Pseudo::Scheme => self.scheme.replace(scheme(value)?).is_some(),
             Pseudo::Protocol => self
                 .protocol
-                .replace(Protocol::new(text).map_err(|_| ":protocol is not a token")?)
+                .replace(Protocol::new(text(value)?).map_err(|_| ":protocol is not a token")?)
                 .is_some(),
             Pseudo::Status => self.status.replace(status(value)?).is_some(),
         };
@@ -201,8 +203,12 @@ impl Section {
             }
             _ => {}
         }
-        // A token name is ASCII, so it is text.
-        let name = std::str::from_utf8(name).map_err(|_| "invalid field name")?;
+        // A static table name is the table's own text, a lowercase token; any
+        // other name is checked as text here and as a token by the field.
+        let name = match index {
+            Some(index) => STATIC_TABLE[index - 1].0,
+            None => std::str::from_utf8(name).map_err(|_| "invalid field name")?,
+        };
         let field = Field::new(name, value).map_err(|_| "invalid field name")?;
         // Appending to raw fields never fails.
         let _ = self.fields.append(field);
@@ -323,18 +329,41 @@ fn check_value(value: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-// Common methods use the shared constants, allocating nothing.
-fn method(text: &str) -> Result<Method, &'static str> {
-    Ok(match text {
-        "GET" => Method::GET,
-        "POST" => Method::POST,
-        "HEAD" => Method::HEAD,
-        "PUT" => Method::PUT,
-        "DELETE" => Method::DELETE,
-        "CONNECT" => Method::CONNECT,
-        "OPTIONS" => Method::OPTIONS,
-        "PATCH" => Method::PATCH,
-        _ => Method::new(text).map_err(|_| ":method is not a token")?,
+// A pseudo-header field's value as text.
+fn text(value: &[u8]) -> Result<&str, &'static str> {
+    std::str::from_utf8(value).map_err(|_| "pseudo-header field is not text")
+}
+
+// Common values are matched as bytes, against constants of known length, so
+// that neither validating them as text nor comparing them depends on where
+// they are; such methods and schemes use the shared constants, allocating
+// nothing.
+fn method(value: &[u8]) -> Result<Method, &'static str> {
+    Ok(match value {
+        b"GET" => Method::GET,
+        b"POST" => Method::POST,
+        b"HEAD" => Method::HEAD,
+        b"PUT" => Method::PUT,
+        b"DELETE" => Method::DELETE,
+        b"CONNECT" => Method::CONNECT,
+        b"OPTIONS" => Method::OPTIONS,
+        b"PATCH" => Method::PATCH,
+        _ => Method::new(text(value)?).map_err(|_| ":method is not a token")?,
+    })
+}
+
+fn scheme(value: &[u8]) -> Result<Scheme, &'static str> {
+    Ok(match value {
+        b"http" => Scheme::HTTP,
+        b"https" => Scheme::HTTPS,
+        _ => Scheme::from(text(value)?),
+    })
+}
+
+fn path(value: &[u8]) -> Result<Path, &'static str> {
+    Ok(match value {
+        b"/" => Path::from("/"),
+        _ => Path::from(text(value)?),
     })
 }
 

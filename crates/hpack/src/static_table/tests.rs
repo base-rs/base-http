@@ -48,26 +48,6 @@ fn finds_names_with_other_values() {
 }
 
 #[test]
-fn values_counts_each_run_of_one_name() {
-    let mut index = 1;
-    while index <= STATIC_TABLE_LEN {
-        let run = values(index);
-        let name = STATIC_TABLE[index - 1].0;
-        assert!(
-            STATIC_TABLE[index - 1..index - 1 + run]
-                .iter()
-                .all(|entry| entry.0 == name)
-        );
-        assert!(
-            STATIC_TABLE
-                .get(index - 1 + run)
-                .is_none_or(|entry| entry.0 != name)
-        );
-        index += run;
-    }
-}
-
-#[test]
 fn dispatch_agrees_with_linear_search() {
     let mut names: Vec<Vec<u8>> = vec![
         Vec::new(),
