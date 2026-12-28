@@ -309,7 +309,7 @@ impl<I: ReadableBody, C: Clock + ?Sized> Reader<'_, I, C> {
             }
         }
         // Whether the session is open is the state's to say, under its lock.
-        match control::<WHOLE>(self.decoder, true) {
+        match control(self.decoder, true) {
             // Every ping is answered, in order, as the session unsplit
             // answers them: a ping read while the last pong waits for the
             // writer waits with it.

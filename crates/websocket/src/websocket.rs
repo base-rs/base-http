@@ -19,8 +19,8 @@ use base_scheduler::{Cancellation, Clock};
 use crate::{
     session::{self, GIVEN_COPIED},
     wire::{
-        CloseCode, Decoder, Encoder, Event, FrameHeader, Message, MessageKind, ProtocolError, Role,
-        Sendable, apply_mask, message::Token,
+        CloseCode, ControlKind, Decoder, Encoder, Event, FrameHeader, Message, MessageKind,
+        ProtocolError, Role, Sendable, apply_mask, close_frame, message::Token,
     },
 };
 
@@ -413,7 +413,7 @@ impl<'c, I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'c, I, O
                 }
                 Err(error) => return Err(self.fail(error, true, cancellation).await),
             }
-            match control::<WHOLE>(&self.decoder, self.closing == Closing::Open) {
+            match control(&self.decoder, self.closing == Closing::Open) {
                 // Answered before the next frame is decoded, and not after
                 // this side's close.
                 Control::Ping(pong) => self.pong = Some(pong),
@@ -495,7 +495,15 @@ impl<'c, I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'c, I, O
         if self.closing == Closing::Open {
             self.queue_pong();
         }
-        self.hand_over(cancellation).await?;
+        // As `hand_over` does, here rather than through its future, which
+        // every flush would otherwise poll.
+        if !self.out.queue.is_empty() {
+            let written = self
+                .output
+                .write(&mut self.out.queue, None, cancellation)
+                .await;
+            written.map_err(|error| self.output_failed(error, cancellation))?;
+        }
         self.output
             .flush(cancellation)
             .await
@@ -778,11 +786,12 @@ impl<'c, I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'c, I, O
     // a write dropped leaves the rest queued, in order, and a write cancelled
     // leaves them queued but ends the output; a client's output abandons its
     // exchange on a started write cancelled or dropped, leaving the queue
-    // empty.
+    // empty. `flush` does the same itself, without this future.
     async fn hand_over(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
-        if self.out.queue.is_empty() {
-            return Ok(());
-        }
+        debug_assert!(
+            !self.out.queue.is_empty(),
+            "only frames queued are handed over"
+        );
         let written = self
             .output
             .write(&mut self.out.queue, None, cancellation)
@@ -856,23 +865,12 @@ pub(crate) enum Control {
 // What the decoder found asks of the session, which is `open` until it
 // sends its close.
 #[inline]
-pub(crate) fn control<const WHOLE: bool>(decoder: &Decoder, open: bool) -> Control {
-    let (ping, close) = if WHOLE {
-        match decoder.message() {
-            Some(Message::Ping(payload)) => (Some(payload), None),
-            Some(Message::Close(frame)) => (None, Some(frame.map(|frame| frame.code))),
-            _ => return Control::None,
+pub(crate) fn control(decoder: &Decoder, open: bool) -> Control {
+    match decoder.found_control() {
+        Some((ControlKind::Ping, payload)) if open => Control::Ping(pong(payload)),
+        Some((ControlKind::Close, payload)) => {
+            Control::Close(close_frame(payload).map(|frame| frame.code))
         }
-    } else {
-        match decoder.event() {
-            Some(Event::Ping(payload)) => (Some(payload), None),
-            Some(Event::Close(frame)) => (None, Some(frame.map(|frame| frame.code))),
-            _ => return Control::None,
-        }
-    };
-    match (ping, close) {
-        (Some(payload), _) if open => Control::Ping(pong(payload)),
-        (_, Some(code)) => Control::Close(code),
         _ => Control::None,
     }
 }
