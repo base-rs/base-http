@@ -191,6 +191,9 @@ pub struct Connection {
     // yet returned.
     receive_window: i64,
     unreleased: u32,
+    // The DATA bytes received, padding included, whose credit the
+    // application has not yet released.
+    unread_size: usize,
     send_window: i64,
     // Sent: streams above this are ignored. Received: no more streams open.
     local_goaway: Option<StreamId>,
@@ -220,7 +223,7 @@ impl fmt::Debug for Connection {
 }
 
 /// The initial window size of every stream and the connection.
-pub(crate) const INITIAL_WINDOW: i64 = 65_535;
+const INITIAL_WINDOW: i64 = 65_535;
 
 /// The payload of the PING between a graceful shutdown's GOAWAY frames.
 const DRAIN_PING: [u8; 8] = *b"draining";
@@ -281,6 +284,7 @@ impl Connection {
             local_count: 0,
             receive_window: INITIAL_WINDOW,
             unreleased: 0,
+            unread_size: 0,
             send_window: INITIAL_WINDOW,
             local_goaway: None,
             remote_goaway: None,
@@ -965,6 +969,7 @@ impl Connection {
             ));
         }
         self.receive_window -= flow;
+        self.unread_size += flow_size as usize;
         // Padding is returned at once.
         let padding = flow_size as usize - data_size;
         let Some(stream) = self.streams.get_mut(&id) else {
@@ -1066,7 +1071,16 @@ impl Connection {
         self.release_connection(size);
     }
 
+    /// The DATA bytes received on the connection, padding included, whose
+    /// credit has not been released: those waiting in streams' queues, and
+    /// those the application has read whose release has yet to reach the
+    /// connection.
+    pub(crate) fn unread_size(&self) -> usize {
+        self.unread_size
+    }
+
     fn release_connection(&mut self, size: usize) {
+        self.unread_size -= size;
         self.unreleased += size as u32;
         let target = i64::from(self.options.connection_window_size.min(WINDOW_SIZE_LIMIT));
         if i64::from(self.unreleased) >= target / 2 && self.unreleased != 0 {

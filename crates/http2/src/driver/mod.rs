@@ -30,7 +30,6 @@ pub use client::Answer;
 
 use crate::{
     Connection, ConnectionError, ErrorCode, Event, Options, Role, SendError,
-    connection::INITIAL_WINDOW,
     frame::{self, StreamId},
     stream_map::StreamMap,
 };
@@ -66,8 +65,17 @@ const OUTPUT_SIZE_LIMIT: usize = 64 << 10;
 /// application rather than copied.
 const INPUT_SLOT_SIZE: usize = 32 << 10;
 
-/// The most slots in the input's pool: a slab of 16 MiB.
-const INPUT_SLOT_COUNT_LIMIT: usize = 512;
+/// Unread DATA on the connection beyond which the reader lets the
+/// application run after each read before it reads again: 16 frames of the
+/// default maximum size.
+const UNREAD_SIZE_LIMIT: usize = 16 * frame::INITIAL_FRAME_SIZE_LIMIT as usize;
+
+/// The slots in the input's pool, a slab of 576 KiB: one for each frame of
+/// the default maximum size the unread limit admits, since a slot holds one
+/// such frame and the start of the next, which moves on; one for the frame
+/// being read; and one the pool keeps free, so that payloads are shared
+/// rather than copied.
+const INPUT_SLOT_COUNT: usize = UNREAD_SIZE_LIMIT / frame::INITIAL_FRAME_SIZE_LIMIT as usize + 2;
 
 /// A read of at least this many bytes gives the input its pool.
 const BULK_READ_SIZE: usize = 8 << 10;
@@ -186,17 +194,14 @@ struct Shared {
     state: Mutex<State>,
     signal: Arc<Signal>,
     cancellation: Cancellation,
-    // The slots of the input's pool: one for each 16 KiB frame the
-    // connection's receive window admits, and two for the frame being read
-    // and the read after it.
-    input_slot_count: usize,
     // What the reader did with its input, for tests to check.
     #[cfg(test)]
     probe: Mutex<Probe>,
 }
 
 // What the reader did with its input: the pools it gave it, the releases it
-// put off and made, and the largest storage it read into.
+// put off and made, the reads after which it let the application run first,
+// and the largest storage it read into.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Probe {
@@ -204,6 +209,7 @@ struct Probe {
     deferrals: usize,
     releases: usize,
     reads: usize,
+    yields: usize,
     largest_capacity: usize,
     // The input's capacity after its last release.
     released_capacity: usize,
@@ -326,9 +332,6 @@ impl Driver {
     /// A driver of a new connection, its preface queued. Streams'
     /// cancellations are children of `cancellation`.
     pub fn new(role: Role, options: Options, now: Instant, cancellation: &Cancellation) -> Self {
-        // The connection's receive window is never below its initial size.
-        let window = (options.connection_window_size as usize).max(INITIAL_WINDOW as usize);
-        let input_slot_count = (window / (INPUT_SLOT_SIZE / 2) + 2).min(INPUT_SLOT_COUNT_LIMIT);
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
@@ -344,7 +347,6 @@ impl Driver {
                 }),
                 signal: Arc::default(),
                 cancellation: cancellation.clone(),
-                input_slot_count,
                 #[cfg(test)]
                 probe: Mutex::default(),
             }),
@@ -361,15 +363,16 @@ impl Driver {
     /// or once the connection has ended otherwise.
     ///
     /// From a read of 8 KiB or more, the input takes its storage from a
-    /// pool of 32 KiB slots, one for each 16 KiB frame the connection's
-    /// receive window admits and two more, at most 512: a DATA frame's
-    /// payload is then handed to the application in its slot, without an
-    /// allocation, a copy or zeroed storage. While the frame the input holds
-    /// the start of fits a slot, a read fills at most the room left in a slot
-    /// after it, so that the frame and the read share one. Once no read has
-    /// come for 250 ms, the
-    /// input returns to the heap, and the pool is freed with the last piece of
-    /// it the application holds.
+    /// pool of eighteen 32 KiB slots: a DATA frame's payload is then handed
+    /// to the application in its slot, without an allocation, a copy or
+    /// zeroed storage, while the pool has a slot free, and copied otherwise.
+    /// While the frame the input holds the start of fits a slot, a read fills
+    /// at most the room left in a slot after it, so that the frame and the
+    /// read share one. While more than 256 KiB of DATA wait unread, the
+    /// reader lets the application run after each read before it reads
+    /// again, so that the payloads its handlers read release their slots.
+    /// Once no read has come for 250 ms, the input returns to the heap, and
+    /// the pool is freed with the last piece of it the application holds.
     pub async fn read<R: ReadableStream, C: Clock>(
         &self,
         reader: &mut R,
@@ -495,15 +498,26 @@ impl Driver {
                         probe.reads += 1;
                         probe.largest_capacity = probe.largest_capacity.max(input.capacity());
                     });
-                    self.receive(input, now)?;
+                    let unread = self.receive(input, now)?;
                     read_at = now;
                     if release.is_none() && n >= BULK_READ_SIZE {
-                        let pool = SlotPool::new(self.shared.input_slot_count, INPUT_SLOT_SIZE)
-                            .expect("an input pool's options are valid");
-                        *input = std::mem::take(input).with_provider(pool);
+                        Self::take_pool(input);
                         release = Some(now + INPUT_IDLE_PERIOD);
                         #[cfg(test)]
                         self.note(|probe| probe.pools += 1);
+                    }
+                    // Unread data pins the slots it was read into, so the
+                    // handlers that read it run first. The reader yields
+                    // rather than stops: other streams' frames, PING and
+                    // SETTINGS are still read, one read a turn, and flow
+                    // control bounds what a handler that stopped reading
+                    // holds. The count includes data read whose release
+                    // the writer has yet to make, as yielding then costs no
+                    // more than counting exactly.
+                    if unread > UNREAD_SIZE_LIMIT {
+                        #[cfg(test)]
+                        self.note(|probe| probe.yields += 1);
+                        send::yield_now().await;
                     }
                 }
                 Step::Read(Err(error)) => {
@@ -527,18 +541,34 @@ impl Driver {
         *lock(&self.shared.probe)
     }
 
+    // Read the input into a new pool of slots from now on. This and
+    // `return_to_heap` run once for each idle period at most, and are kept out
+    // of line, so that the buffers they drop do not change how the drops on
+    // every request's path are inlined.
+    #[cold]
+    #[inline(never)]
+    fn take_pool(input: &mut StreamBuffer) {
+        let pool = SlotPool::new(INPUT_SLOT_COUNT, INPUT_SLOT_SIZE)
+            .expect("an input pool's options are valid");
+        *input = std::mem::take(input).with_provider(pool);
+    }
+
     // Move the input's data, a partial frame if any, to storage from the heap,
     // so that its pool is freed once the application drops the pieces it holds.
+    #[cold]
+    #[inline(never)]
     fn return_to_heap(input: &mut StreamBuffer) {
         let mut heap = StreamBuffer::with_read_size(input.read_size());
         heap.extend(input.data());
         *input = heap;
     }
 
-    fn receive(&self, input: &mut StreamBuffer, now: Instant) -> Result<(), Error> {
+    // Process the input, returning the DATA bytes then unread.
+    fn receive(&self, input: &mut StreamBuffer, now: Instant) -> Result<usize, Error> {
         let mut state = self.lock();
         let result = state.connection.receive(input, now);
-        self.settle(&mut state, result)
+        self.settle(&mut state, result)?;
+        Ok(state.connection.unread_size())
     }
 
     // Dispatch the connection's events, and end it on its error.

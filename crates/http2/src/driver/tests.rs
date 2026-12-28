@@ -1029,6 +1029,58 @@ fn the_reader_s_timer_does_not_keep_the_connection_s_state() {
 }
 
 #[test]
+fn the_reader_lets_the_application_run_while_too_much_data_waits_unread() {
+    let clock = TestClock::new();
+    let driver = server(Options::default(), &clock);
+    let mut peer = Peer::new(Options::default());
+    let (release, stalled) = futures_channel::oneshot::channel::<()>();
+    let stalled = Mutex::new(Some(stalled));
+    let pipes = pipes(&peer);
+    let served = serve(&driver, pipes, &clock, |incoming| {
+        let driver = driver.clone();
+        let stalled = lock(&stalled).take().unwrap();
+        async move {
+            // Read nothing until released.
+            let _ = stalled.await;
+            echo(&driver, incoming).await;
+        }
+    });
+    // More than the pool's slots hold, so that some payloads are copied.
+    let body: Vec<u8> = (0..800_000u32).map(|i| (i % 247) as u8).collect();
+    let scenario = async {
+        let id = peer.open("/echo", Some(body.len() as u64), false);
+        peer.until(|peer| peer.connection.send_capacity(id) >= body.len())
+            .await;
+        // Within the limit, the reader reads on.
+        peer.send(id, &body[..UNREAD_SIZE_LIMIT], false);
+        delivered(&peer).await;
+        assert_eq!(driver.probe().yields, 0);
+        // Beyond it, it yields after each read, but still reads: a PING
+        // sent after the data is answered.
+        peer.send(id, &body[UNREAD_SIZE_LIMIT..], true);
+        peer.connection.ping(*b"unread!!");
+        peer.until(|peer| {
+            peer.events
+                .iter()
+                .any(|event| matches!(event, Event::Pong { .. }))
+        })
+        .await;
+        assert!(driver.probe().yields > 0);
+        assert!(!peer.ended(id));
+        // Released, the handler reads the body whole.
+        release.send(()).unwrap();
+        peer.until(|peer| peer.ended(id)).await;
+        assert_eq!(peer.status(id), Some(Status::OK));
+        assert_eq!(peer.received[&id], body);
+        peer.to_server.close();
+    };
+    let (served, ()) = block_on(zip(served, scenario));
+    assert!(matches!(served.read, Some(Ok(()))));
+    assert!(served.write.is_ok());
+    assert!(driver.error().is_none());
+}
+
+#[test]
 fn a_body_received_whole_before_its_request_is_accepted_is_echoed_and_retired() {
     let clock = TestClock::new();
     let driver = server(Options::default(), &clock);
