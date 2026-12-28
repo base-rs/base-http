@@ -1,5 +1,7 @@
 # Built 16 bytes and the remaining session misses, hana, 2026-12-24 21:51–22:07
 
+> Corrected on 2026-12-28: `FANOUT_SHIFT` moved nothing, so the shifts below did not move the data; see [the correction](../readme.md#correction-2026-12-28).
+
 base-buffer f0896c7 with base-http 71b05d41 (new), base-http main 0.5 (main) and main with only the held branch's WebSocket crate (mainws). Run by [`diag4.sh`](diag4.sh) under the host's lock, pinned to CPU 3, falcon and jellyfin stopped while measuring and both active afterwards ([`run.log`](run.log)); three alternating runs, each case and each group of three events, with cycles and instructions, in a process of its own; every event counted 100% of the time. Tables in [`tables.md`](tables.md), made by [`tables.py`](tables.py); counts in [results](results); precise samples' symbol profiles and the copies' operands in [regs](regs).
 
 ## Built 16 bytes, gathered, per send, main → new
