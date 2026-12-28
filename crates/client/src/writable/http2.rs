@@ -384,12 +384,7 @@ fn factory<'scope>() -> Factory<'scope> {
                     future: answer(driver, id, input, interim, receive_cancel, lifetime),
                 });
                 Ok(WritableRequest {
-                    output: RequestBodyWriter {
-                        sink: Some(Reused::new(writing)),
-                        exchange: completion,
-                        ended: false,
-                        completion: None,
-                    },
+                    output: RequestBodyWriter::new(Reused::new(writing), completion),
                     response: PendingResponse {
                         stream: Some(Reused::new(receiving)),
                         cancellation: exchange,

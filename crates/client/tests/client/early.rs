@@ -649,22 +649,26 @@ impl Drop for Release {
     }
 }
 
-// A server that reads the request as fast as the client writes it never
-// makes the client's writes wait, and the client still sees, within the 128
-// writes after which an upload yields, the response that stops the upload,
-// rather than writing until the body ends, which this one never does. The
-// server reads at most `LIMIT`, then closes the connection, so that a client
-// that misses the response fails the test rather than hanging it.
-#[test]
-fn a_response_that_closes_the_connection_stops_an_upload_that_never_waits() {
-    const LIMIT: usize = 16 << 20;
+/// The most a [`lockstep`] server reads before it closes the connection.
+const LIMIT: usize = 16 << 20;
+
+/// A [`lockstep`] server.
+struct Server {
+    address: std::net::SocketAddr,
+    peer: std::thread::JoinHandle<()>,
+    /// How much the server has read.
+    read: Arc<AtomicUsize>,
+    /// How much the server read in all, and whether the client ended its
+    /// output first.
+    ending: mpsc::Receiver<(usize, bool)>,
+}
+
+// A server that answers that it closes the connection at once, then reads
+// the request as fast as the client writes it, until the client ends its
+// output or `LIMIT` is read, when it closes the connection and reports.
+fn lockstep() -> Server {
     let read = Arc::new(AtomicUsize::new(0));
-    let closes = Arc::new(AtomicUsize::new(0));
-    let upload = Lockstep {
-        given: 0,
-        read: read.clone(),
-        closes: closes.clone(),
-    };
+    let counter = read.clone();
     let (ended, ending) = mpsc::channel::<(usize, bool)>();
     let (address, peer) = peer(move |listener| {
         // Release a read waiting on what is left unread, even if this
@@ -688,6 +692,55 @@ fn a_response_that_closes_the_connection_stops_an_upload_that_never_waits() {
         };
         ended.send((total, end)).unwrap();
     });
+    Server {
+        address,
+        peer,
+        read: counter,
+        ending,
+    }
+}
+
+// Wait for a `lockstep` server's report, and check that the client ended its
+// output within about the 128 writes, of 1 KiB and a few bytes of framing
+// each, after which output gives way: within `SEEN`, which is twice that,
+// so that it admits only the first give-way, and so well before the server
+// stops reading at `LIMIT`.
+async fn stopped_early(ending: &mpsc::Receiver<(usize, bool)>) {
+    let mut received = None;
+    until(|| {
+        // A server that failed fails the test at once.
+        received = match ending.try_recv() {
+            Err(mpsc::TryRecvError::Disconnected) => panic!("the server failed"),
+            result => result.ok(),
+        };
+        received.is_some()
+    })
+    .await;
+    let (total, end) = received.unwrap();
+    const SEEN: usize = 256 << 10;
+    assert!(end && total < SEEN, "the server read {total} bytes");
+}
+
+// A server that reads the request as fast as the client writes it never
+// makes the client's writes wait, and the client still sees, within the 128
+// writes after which an upload yields, the response that stops the upload,
+// rather than writing until the body ends, which this one never does. The
+// server reads at most `LIMIT`, then closes the connection, so that a client
+// that misses the response fails the test rather than hanging it.
+#[test]
+fn a_response_that_closes_the_connection_stops_an_upload_that_never_waits() {
+    let Server {
+        address,
+        peer,
+        read,
+        ending,
+    } = lockstep();
+    let closes = Arc::new(AtomicUsize::new(0));
+    let upload = Lockstep {
+        given: 0,
+        read,
+        closes: closes.clone(),
+    };
     let scheduler = NativeScheduler::new().unwrap();
     run(&scheduler, address, Options::default(), async |client| {
         let request = Request::new(Method::POST, "/", upload);
@@ -697,20 +750,61 @@ fn a_response_that_closes_the_connection_stops_an_upload_that_never_waits() {
             1,
             "the upload stops with the head"
         );
-        let mut received = None;
-        until(|| {
-            // A server that failed fails the test at once.
-            received = match ending.try_recv() {
-                Err(mpsc::TryRecvError::Disconnected) => panic!("the server failed"),
-                result => result.ok(),
-            };
-            received.is_some()
-        })
-        .await;
-        let (total, end) = received.unwrap();
-        assert!(end && total < LIMIT, "the server read {total} bytes");
+        stopped_early(&ending).await;
         assert_eq!(body_of(&mut response).await, b"rrrrr");
         drop(response);
+        until(|| client.pool_stats().total() == 0).await;
+        client.begin_close();
+    });
+    peer.join().unwrap();
+}
+
+// As above, through the imperative output: writes in a loop, polled in the
+// same task as the response, against a server that never makes them wait,
+// stop when the response says the server wants none of the rest.
+#[test]
+fn a_response_that_closes_the_connection_stops_writes_that_never_wait() {
+    let Server {
+        address,
+        peer,
+        read,
+        ending,
+    } = lockstep();
+    let scheduler = NativeScheduler::new().unwrap();
+    run(&scheduler, address, Options::default(), async |client| {
+        let never = Cancellation::never();
+        let request = client.open(Method::POST, "/", &never).await.unwrap();
+        let (mut output, response) = request.split();
+        let chunk = [b'u'; 1 << 10];
+        let writes = async {
+            let (mut sent, mut given) = (0, 0);
+            loop {
+                // Each write waits until the server has read all but the
+                // last, so that the connection's buffers take it at once.
+                // The last is not waited for: a write that finds the rest
+                // declined discards its data, which never arrives.
+                while read.load(Ordering::SeqCst) < sent {
+                    std::thread::yield_now();
+                }
+                sent = given;
+                given += chunk.len();
+                if let Err(error) = output.write_all(&chunk, &never).await {
+                    return error;
+                }
+            }
+        };
+        let (error, response) = zip(writes, response).await;
+        stopped_early(&ending).await;
+        // The write after the response's head discards its data and
+        // succeeds; later writes report the output closed.
+        assert!(
+            matches!(error, base_http_client::Error::Closed),
+            "{error:?}"
+        );
+        let mut response = response.unwrap();
+        assert_eq!(body_of(&mut response).await, b"rrrrr");
+        drop(response);
+        drop(output);
         until(|| client.pool_stats().total() == 0).await;
         client.begin_close();
     });
