@@ -856,21 +856,21 @@ fn the_input_keeps_its_pool_while_reads_come_and_returns_a_partial_frame_to_the_
                 .is_some_and(|data| data.len() == 40_000)
         })
         .await;
-        let probe = |pools, deferrals, releases| Probe {
-            pools,
-            deferrals,
-            releases,
+        let probe = |pool_count, deferral_count, release_count| Probe {
+            pool_count,
+            deferral_count,
+            release_count,
             ..driver.probe()
         };
         assert_eq!(driver.probe(), probe(1, 0, 0));
         // Every read of the bulk fitted a slot, frames and reads alike.
-        assert_eq!(driver.probe().largest_capacity, INPUT_SLOT_SIZE);
-        // Half a frame comes 100 ms on, so that at 250 ms the release is
-        // put off until 250 ms after it.
+        assert_eq!(driver.probe().largest_storage_size, INPUT_SLOT_SIZE);
+        // Most of a frame comes 100 ms on, in a bulk read, so that at 250 ms
+        // the release is put off until 250 ms after it.
         clock.advance(Duration::from_millis(100));
         let size = peer
             .connection
-            .send_data_exact(id, 10_000, false, |list, size| {
+            .send_data_exact(id, 12_000, false, |list, size| {
                 list.extend(&body[40_000..40_000 + size]);
                 true
             })
@@ -878,7 +878,7 @@ fn the_input_keeps_its_pool_while_reads_come_and_returns_a_partial_frame_to_the_
         let output = peer.connection.output();
         let frame: Vec<u8> = output.segments().flatten().copied().collect();
         output.clear();
-        peer.to_server.push(&frame[..5_000]);
+        peer.to_server.push(&frame[..9_000]);
         delivered(&peer).await;
         clock.advance(Duration::from_millis(200));
         delivered(&peer).await;
@@ -888,16 +888,116 @@ fn the_input_keeps_its_pool_while_reads_come_and_returns_a_partial_frame_to_the_
         delivered(&peer).await;
         assert_eq!(driver.probe(), probe(1, 1, 1));
         // Its storage is the heap's, holding the partial frame.
-        let released = driver.probe().released_capacity;
-        assert!((5_000..INPUT_SLOT_SIZE).contains(&released), "{released}");
+        let released = driver.probe().released_storage_size;
+        assert!((9_000..INPUT_SLOT_SIZE).contains(&released), "{released}");
         // The rest of the frame completes it, and the bulk after it gives
         // the input a pool again.
-        peer.to_server.push(&frame[5_000..]);
+        peer.to_server.push(&frame[9_000..]);
         peer.send(id, &body[40_000 + size..], true);
         peer.until(|peer| peer.ended(id)).await;
         assert_eq!(peer.status(id), Some(Status::OK));
         assert_eq!(peer.received[&id], body);
         assert_eq!(driver.probe(), probe(2, 1, 1));
+        peer.to_server.close();
+    };
+    let (served, ()) = block_on(zip(served, scenario));
+    assert!(matches!(served.read, Some(Ok(()))));
+    assert!(served.write.is_ok());
+    assert!(driver.error().is_none());
+}
+
+// A handler that has not read its body yet, while the peer sends a bulk
+// read in each idle period: the input returns to the heap each time, but the
+// pool, its slots held by the payloads waiting, is kept and used again, so
+// the connection builds one slab rather than one for each period; it is
+// dropped once the handler has read them all.
+#[test]
+fn a_pool_whose_slots_are_held_is_used_again_rather_than_built_beside() {
+    let clock = TestClock::new();
+    let driver = server(Options::default(), &clock);
+    let mut peer = Peer::new(Options::default());
+    let (release, stalled) = futures_channel::oneshot::channel::<()>();
+    let stalled = Mutex::new(Some(stalled));
+    let pipes = pipes(&peer);
+    let served = serve(&driver, pipes, &clock, |incoming| {
+        let driver = driver.clone();
+        let stalled = lock(&stalled).take().unwrap();
+        async move {
+            let _ = stalled.await;
+            echo(&driver, incoming).await;
+        }
+    });
+    let body: Vec<u8> = (0..16 * 32_768u32).map(|i| (i % 241) as u8).collect();
+    let scenario = async {
+        let id = peer.open("/echo", Some(body.len() as u64), false);
+        peer.until(|peer| peer.connection.send_capacity(id) >= body.len())
+            .await;
+        for (period, part) in body.chunks(32_768).enumerate() {
+            peer.send(id, part, false);
+            delivered(&peer).await;
+            clock.advance(Duration::from_millis(300));
+            delivered(&peer).await;
+            let probe = driver.probe();
+            assert_eq!(probe.pool_count, 1, "{probe:?}");
+            assert_eq!(probe.release_count, period + 1, "{probe:?}");
+            assert_eq!(probe.drop_count, 0, "{probe:?}");
+        }
+        assert!(driver.probe().hold_count >= 16);
+        // Once the handler has read every payload, the pool is dropped.
+        release.send(()).unwrap();
+        peer.send(id, &[], true);
+        peer.until(|peer| peer.ended(id)).await;
+        assert_eq!(peer.received[&id], body);
+        clock.advance(Duration::from_millis(300));
+        delivered(&peer).await;
+        let probe = driver.probe();
+        assert_eq!((probe.pool_count, probe.drop_count), (1, 1), "{probe:?}");
+        peer.to_server.close();
+    };
+    let (served, ()) = block_on(zip(served, scenario));
+    assert!(matches!(served.read, Some(Ok(()))));
+    assert!(served.write.is_ok());
+    assert!(driver.error().is_none());
+}
+
+// Reads smaller than a bulk read, such as PING, do not put off the input's
+// return to the heap.
+#[test]
+fn small_reads_do_not_keep_the_pool() {
+    let clock = TestClock::new();
+    let driver = server(Options::default(), &clock);
+    let mut peer = Peer::new(Options::default());
+    let pipes = pipes(&peer);
+    let served = serve(&driver, pipes, &clock, |incoming| {
+        let driver = driver.clone();
+        async move { echo(&driver, incoming).await }
+    });
+    let body: Vec<u8> = (0..40_000u32).map(|i| (i % 239) as u8).collect();
+    let scenario = async {
+        let id = peer.open("/echo", Some(body.len() as u64), false);
+        peer.send(id, &body, true);
+        peer.until(|peer| peer.ended(id)).await;
+        assert_eq!(driver.probe().pool_count, 1);
+        // A PING every 100 ms.
+        for ping in 0..3u8 {
+            clock.advance(Duration::from_millis(100));
+            peer.connection.ping([ping; 8]);
+            peer.until(|peer| {
+                peer.events
+                    .iter()
+                    .filter(|event| matches!(event, Event::Pong { .. }))
+                    .count()
+                    > usize::from(ping)
+            })
+            .await;
+        }
+        let probe = driver.probe();
+        assert_eq!(
+            (probe.deferral_count, probe.release_count),
+            (0, 1),
+            "{probe:?}"
+        );
+        assert_eq!(probe.drop_count, 1, "{probe:?}");
         peer.to_server.close();
     };
     let (served, ()) = block_on(zip(served, scenario));
@@ -945,8 +1045,8 @@ fn a_partial_frame_and_the_read_after_it_share_a_slot() {
         assert_eq!(peer.received[&id], body);
         // The partial frame and the read after it shared a slot, rather than
         // moving to larger storage.
-        assert!(driver.probe().pools > 0);
-        assert_eq!(driver.probe().largest_capacity, INPUT_SLOT_SIZE);
+        assert!(driver.probe().pool_count > 0);
+        assert_eq!(driver.probe().largest_storage_size, INPUT_SLOT_SIZE);
         peer.to_server.close();
     };
     let (served, ()) = block_on(zip(served, scenario));
@@ -992,9 +1092,9 @@ fn a_frame_larger_than_a_slot_is_read_whole() {
         assert_eq!(peer.received[&id], body);
         // The frame larger than a slot was read into larger storage, in a
         // few reads rather than one for each byte past a slot.
-        assert!(driver.probe().pools > 0);
-        assert!(driver.probe().largest_capacity > INPUT_SLOT_SIZE);
-        assert!(driver.probe().reads < 100, "{:?}", driver.probe());
+        assert!(driver.probe().pool_count > 0);
+        assert!(driver.probe().largest_storage_size > INPUT_SLOT_SIZE);
+        assert!(driver.probe().read_count < 100, "{:?}", driver.probe());
         peer.to_server.close();
     };
     let (served, ()) = block_on(zip(served, scenario));
@@ -1054,7 +1154,7 @@ fn the_reader_lets_the_application_run_while_too_much_data_waits_unread() {
         // Within the limit, the reader reads on.
         peer.send(id, &body[..UNREAD_SIZE_LIMIT], false);
         delivered(&peer).await;
-        assert_eq!(driver.probe().yields, 0);
+        assert_eq!(driver.probe().yield_count, 0);
         // Beyond it, it yields after each read, but still reads: a PING
         // sent after the data is answered.
         peer.send(id, &body[UNREAD_SIZE_LIMIT..], true);
@@ -1065,7 +1165,7 @@ fn the_reader_lets_the_application_run_while_too_much_data_waits_unread() {
                 .any(|event| matches!(event, Event::Pong { .. }))
         })
         .await;
-        assert!(driver.probe().yields > 0);
+        assert!(driver.probe().yield_count > 0);
         assert!(!peer.ended(id));
         // Released, the handler reads the body whole.
         release.send(()).unwrap();

@@ -1051,6 +1051,8 @@ impl Connection {
 
     /// Return credit for `size` bytes of `stream`'s data that the application
     /// has read, sending WINDOW_UPDATE once half a window has been read.
+    /// `size` is at most the stream's data received and not yet released;
+    /// credit beyond it would let the peer send more than the windows admit.
     pub fn release(&mut self, id: StreamId, size: usize) {
         if self.closed.is_some() {
             return;
@@ -1080,7 +1082,9 @@ impl Connection {
     }
 
     fn release_connection(&mut self, size: usize) {
-        self.unread_size -= size;
+        // Saturating, so that a caller releasing more than it received
+        // leaves the count at 0 rather than overflowing.
+        self.unread_size = self.unread_size.saturating_sub(size);
         self.unreleased += size as u32;
         let target = i64::from(self.options.connection_window_size.min(WINDOW_SIZE_LIMIT));
         if i64::from(self.unreleased) >= target / 2 && self.unreleased != 0 {

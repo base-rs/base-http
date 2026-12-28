@@ -77,12 +77,14 @@ const UNREAD_SIZE_LIMIT: usize = 16 * frame::INITIAL_FRAME_SIZE_LIMIT as usize;
 /// rather than copied.
 const INPUT_SLOT_COUNT: usize = UNREAD_SIZE_LIMIT / frame::INITIAL_FRAME_SIZE_LIMIT as usize + 2;
 
-/// A read of at least this many bytes gives the input its pool.
+/// A read of at least this many bytes gives the input its pool, and puts off
+/// its return to the heap.
 const BULK_READ_SIZE: usize = 8 << 10;
 
-/// How long the input keeps its pool after its last read, before its storage
-/// returns to the heap and the pool's slab is freed with the last piece of it
-/// the application holds.
+/// How long the input keeps its pool after its last read of at least
+/// `BULK_READ_SIZE`, before its storage returns to the heap; and how often,
+/// after that, the reader looks whether the application still holds a slot,
+/// keeping the pool until it holds none.
 const INPUT_IDLE_PERIOD: Duration = Duration::from_millis(250);
 
 /// The most slices one vectored write gathers.
@@ -199,20 +201,23 @@ struct Shared {
     probe: Mutex<Probe>,
 }
 
-// What the reader did with its input: the pools it gave it, the releases it
-// put off and made, the reads after which it let the application run first,
-// and the largest storage it read into.
+// What the reader did with its input: the pools it built and dropped, the
+// returns to the heap it put off and made, the periods it kept a pool whose
+// slots the application held, its reads and those after which it let the
+// application run first, and the largest storage it read into.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Probe {
-    pools: usize,
-    deferrals: usize,
-    releases: usize,
-    reads: usize,
-    yields: usize,
-    largest_capacity: usize,
-    // The input's capacity after its last release.
-    released_capacity: usize,
+    pool_count: usize,
+    deferral_count: usize,
+    release_count: usize,
+    hold_count: usize,
+    drop_count: usize,
+    read_count: usize,
+    yield_count: usize,
+    largest_storage_size: usize,
+    // The size of the input's storage after its last return to the heap.
+    released_storage_size: usize,
 }
 
 /// Why the connection ended.
@@ -362,17 +367,19 @@ impl Driver {
     /// those preface detection inspected. Ends at the peer's end of input,
     /// or once the connection has ended otherwise.
     ///
-    /// From a read of 8 KiB or more, the input takes its storage from a
-    /// pool of eighteen 32 KiB slots: a DATA frame's payload is then handed
-    /// to the application in its slot, without an allocation, a copy or
-    /// zeroed storage, while the pool has a slot free, and copied otherwise.
+    /// After a read of 8 KiB or more, the input takes its storage from a
+    /// pool of eighteen 32 KiB slots once its storage must move: a DATA
+    /// frame's payload is then handed to the application in its slot,
+    /// without an allocation or a copy, while the pool has a slot free, and
+    /// copied otherwise.
     /// While the frame the input holds the start of fits a slot, a read fills
     /// at most the room left in a slot after it, so that the frame and the
     /// read share one. While more than 256 KiB of DATA wait unread, the
     /// reader lets the application run after each read before it reads
     /// again, so that the payloads its handlers read release their slots.
-    /// Once no read has come for 250 ms, the input returns to the heap, and
-    /// the pool is freed with the last piece of it the application holds.
+    /// Once no read of 8 KiB or more has come for 250 ms, the input returns
+    /// to the heap; the pool is kept, and used again by the next such read,
+    /// until the application holds none of its slots, when it is dropped.
     pub async fn read<R: ReadableStream, C: Clock>(
         &self,
         reader: &mut R,
@@ -398,10 +405,14 @@ impl Driver {
             rang: AtomicBool::new(false),
         });
         let alarm_waker = Waker::from(alarm.clone());
-        // While the input has its pool, when to look again whether a read
-        // has come since `read_at`: the connection's timer meets it with the
-        // connection's deadlines, once for each idle period however many
-        // reads come.
+        // The input's pool, while the input reads into it or the
+        // application holds any of its slots; whether the input reads into
+        // it; and when to look again whether a bulk read has come since
+        // `read_at`, or whether the application still holds a slot. The
+        // connection's timer meets that with the connection's deadlines, once
+        // for each idle period however many reads come.
+        let mut pool: Option<SlotPool> = None;
+        let mut pooled = false;
         let mut release = None;
         let mut read_at = clock.now();
         loop {
@@ -409,9 +420,10 @@ impl Driver {
                 // A partial frame that fits a slot and the read after it
                 // share one, rather than moving to larger storage, whose
                 // pieces are copied. The data begins with the frame's header,
-                // once received processed what came before it; a frame larger
-                // than a slot, or a preface, is read without the limit. The
-                // limit is never 0, which would read as the end of input.
+                // once `receive` has processed what came before it, so it is
+                // less than a frame; a frame larger than a slot, or a preface,
+                // is read without the limit. The limit is kept above 0, which
+                // would read as the end of input, should that ever not hold.
                 let frame_size = match input.data() {
                     [high, middle, low, ..] => {
                         frame::HEADER_SIZE + u32::from_be_bytes([0, *high, *middle, *low]) as usize
@@ -464,17 +476,37 @@ impl Driver {
                 Step::Expired => {
                     let now = clock.now();
                     if release.is_some_and(|release| now >= release) {
-                        let idle_at = read_at + INPUT_IDLE_PERIOD;
-                        release = (now < idle_at).then_some(idle_at);
-                        #[cfg(test)]
-                        self.note(|probe| match release {
-                            Some(_) => probe.deferrals += 1,
-                            None => probe.releases += 1,
-                        });
-                        if release.is_none() {
-                            Self::return_to_heap(input);
-                            #[cfg(test)]
-                            self.note(|probe| probe.released_capacity = input.capacity());
+                        release = None;
+                        if pooled {
+                            let idle_at = read_at + INPUT_IDLE_PERIOD;
+                            if now < idle_at {
+                                release = Some(idle_at);
+                                #[cfg(test)]
+                                self.note(|probe| probe.deferral_count += 1);
+                            } else {
+                                Self::return_to_heap(input);
+                                pooled = false;
+                                #[cfg(test)]
+                                self.note(|probe| {
+                                    probe.release_count += 1;
+                                    probe.released_storage_size = input.capacity();
+                                });
+                            }
+                        }
+                        // A pool whose slots the application holds is kept,
+                        // so that the next bulk read uses it rather than
+                        // building another beside it, and dropped once it
+                        // holds none.
+                        if !pooled && let Some(kept) = &pool {
+                            if kept.available_count() < kept.buffer_count() {
+                                release = Some(now + INPUT_IDLE_PERIOD);
+                                #[cfg(test)]
+                                self.note(|probe| probe.hold_count += 1);
+                            } else {
+                                pool = None;
+                                #[cfg(test)]
+                                self.note(|probe| probe.drop_count += 1);
+                            }
                         }
                     }
                     let mut state = self.lock();
@@ -495,16 +527,25 @@ impl Driver {
                     let now = clock.now();
                     #[cfg(test)]
                     self.note(|probe| {
-                        probe.reads += 1;
-                        probe.largest_capacity = probe.largest_capacity.max(input.capacity());
+                        probe.read_count += 1;
+                        probe.largest_storage_size =
+                            probe.largest_storage_size.max(input.capacity());
                     });
                     let unread = self.receive(input, now)?;
-                    read_at = now;
-                    if release.is_none() && n >= BULK_READ_SIZE {
-                        Self::take_pool(input);
-                        release = Some(now + INPUT_IDLE_PERIOD);
-                        #[cfg(test)]
-                        self.note(|probe| probe.pools += 1);
+                    // Smaller reads, such as PING or a small message, gain
+                    // nothing from the pool, which they copy out of, and do
+                    // not keep it.
+                    if n >= BULK_READ_SIZE {
+                        read_at = now;
+                        if !pooled {
+                            #[cfg(test)]
+                            let built = pool.is_none();
+                            Self::take_pool(input, &mut pool);
+                            pooled = true;
+                            release.get_or_insert(now + INPUT_IDLE_PERIOD);
+                            #[cfg(test)]
+                            self.note(|probe| probe.pool_count += usize::from(built));
+                        }
                     }
                     // Unread data pins the slots it was read into, so the
                     // handlers that read it run first. The reader yields
@@ -516,7 +557,7 @@ impl Driver {
                     // more than counting exactly.
                     if unread > UNREAD_SIZE_LIMIT {
                         #[cfg(test)]
-                        self.note(|probe| probe.yields += 1);
+                        self.note(|probe| probe.yield_count += 1);
                         send::yield_now().await;
                     }
                 }
@@ -541,20 +582,24 @@ impl Driver {
         *lock(&self.shared.probe)
     }
 
-    // Read the input into a new pool of slots from now on. This and
-    // `return_to_heap` run once for each idle period at most, and are kept out
-    // of line, so that the buffers they drop do not change how the drops on
-    // every request's path are inlined.
+    // Read the input into its pool from now on: the one kept, or a new one.
+    // This and `return_to_heap` run once for each idle period at most, and
+    // are kept out of line, so that the buffers they drop do not change how
+    // the drops on every request's path are inlined.
     #[cold]
     #[inline(never)]
-    fn take_pool(input: &mut StreamBuffer) {
-        let pool = SlotPool::new(INPUT_SLOT_COUNT, INPUT_SLOT_SIZE)
-            .expect("an input pool's options are valid");
+    fn take_pool(input: &mut StreamBuffer, pool: &mut Option<SlotPool>) {
+        let pool = pool
+            .get_or_insert_with(|| {
+                SlotPool::new(INPUT_SLOT_COUNT, INPUT_SLOT_SIZE)
+                    .expect("an input pool's options are valid")
+            })
+            .clone();
         *input = std::mem::take(input).with_provider(pool);
     }
 
     // Move the input's data, a partial frame if any, to storage from the heap,
-    // so that its pool is freed once the application drops the pieces it holds.
+    // so that the input holds none of its pool's slots.
     #[cold]
     #[inline(never)]
     fn return_to_heap(input: &mut StreamBuffer) {
