@@ -309,6 +309,8 @@ fn transient_accept_errors_are_survived_and_counted() {
     assert_eq!(statistics.requests, 1);
     assert_eq!(statistics.failed_connections, 0);
     assert_eq!(statistics.accept_errors, 4);
+    assert_eq!(statistics.resource_exhaustion_stalls, 1);
+    assert_eq!(statistics.connection_limit_stalls, 0);
     // Only descriptor exhaustion paused acceptance, for the whole backoff.
     assert_eq!(served.sleeps, [false]);
     assert!(started.elapsed() >= Duration::from_millis(100));
@@ -324,6 +326,8 @@ fn persistent_per_peer_accept_errors_back_off_instead_of_spinning() {
     assert!(served.peer.ends_with(b"\r\n\r\nhello"));
     assert_eq!((statistics.connections, statistics.requests), (1, 1));
     assert_eq!(statistics.accept_errors, 40);
+    // Per-peer failures back off without counting as resource exhaustion.
+    assert_eq!(statistics.resource_exhaustion_stalls, 0);
     // Each run of 17 consecutive failures ends in one backoff.
     assert_eq!(served.sleeps, [false, false]);
 }
@@ -337,6 +341,8 @@ fn connections_progress_during_an_accept_backoff() {
     assert!(served.peer.ends_with(b"\r\n\r\nhello"));
     assert_eq!((statistics.connections, statistics.requests), (1, 1));
     assert!(statistics.accept_errors >= 1);
+    // However many attempts fail, one exhaustion is one stall.
+    assert_eq!(statistics.resource_exhaustion_stalls, 1);
     // The connection completed before cancellation, so it closed first here.
     assert_eq!(served.closed, [Closed::Connection, Closed::Listener]);
     assert!(served.listener_closed);
@@ -356,10 +362,248 @@ fn cancellation_interrupts_an_accept_backoff() {
     let statistics = served.result.unwrap();
     assert_eq!(statistics.connections, 0);
     assert_eq!(statistics.accept_errors, served.sleeps.len() as u64);
+    assert_eq!(statistics.resource_exhaustion_stalls, 1);
     // The wait in progress at cancellation ended early rather than expiring.
     assert_eq!(served.sleeps.last(), Some(&true));
     assert_eq!(served.closed, [Closed::Listener]);
     assert!(served.listener_closed);
+}
+
+// What a scripted peer does before it cancels the server.
+#[derive(Clone, Copy)]
+enum Step {
+    // Open this many connections, then send one request on each and read every response, so that every one is queued before the server can finish any.
+    Exchange(usize),
+    // Pause, so that the server records its last completions before it is cancelled.
+    Quiet,
+}
+
+fn steps(
+    steps: &'static [Step],
+) -> impl FnOnce(SocketAddr, Cancellation, Arc<AtomicBool>) -> Vec<Vec<u8>> {
+    move |address, cancellation, _| {
+        let mut responses = Vec::new();
+        for step in steps {
+            match *step {
+                Step::Exchange(count) => {
+                    let mut peers: Vec<_> = (0..count).map(|_| connect(address)).collect();
+                    for peer in &mut peers {
+                        peer.get_mut()
+                            .write_all(
+                                b"GET / HTTP/1.1\r\nHost: example\r\nConnection: close\r\n\r\n",
+                            )
+                            .unwrap();
+                    }
+                    for peer in &mut peers {
+                        let mut response = Vec::new();
+                        peer.read_to_end(&mut response).unwrap();
+                        responses.push(response);
+                    }
+                }
+                Step::Quiet => std::thread::sleep(Duration::from_millis(500)),
+            }
+        }
+        cancellation.cancel();
+        responses
+    }
+}
+
+// The events a closure emits on this thread, as each one's level, message and other fields.
+#[cfg(feature = "tracing")]
+fn events<T>(body: impl FnOnce() -> T) -> (T, Vec<capture::Event>) {
+    let capture = capture::Capture::default();
+    let events = capture.events.clone();
+    let result = tracing::subscriber::with_default(capture, body);
+    let events = std::mem::take(&mut *events.lock().unwrap());
+    (result, events)
+}
+
+#[cfg(not(feature = "tracing"))]
+fn events<T>(body: impl FnOnce() -> T) -> (T, ()) {
+    (body(), ())
+}
+
+#[cfg(feature = "tracing")]
+mod capture {
+    use std::sync::{Arc, Mutex};
+    use tracing::{
+        Level, Metadata, Subscriber,
+        field::{Field, Visit},
+        span,
+    };
+
+    #[derive(Debug, PartialEq)]
+    pub struct Event {
+        pub level: Level,
+        pub message: String,
+        pub fields: Vec<(&'static str, String)>,
+    }
+
+    #[derive(Default)]
+    pub struct Capture {
+        pub events: Arc<Mutex<Vec<Event>>>,
+    }
+
+    struct Fields<'a>(&'a mut Event);
+    impl Visit for Fields<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0.message = format!("{value:?}");
+            } else {
+                self.0.fields.push((field.name(), format!("{value:?}")));
+            }
+        }
+    }
+
+    impl Subscriber for Capture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target().starts_with("base_http_server")
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut captured = Event {
+                level: *event.metadata().level(),
+                message: String::new(),
+                fields: Vec::new(),
+            };
+            event.record(&mut Fields(&mut captured));
+            self.events.lock().unwrap().push(captured);
+        }
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+}
+
+#[test]
+fn a_stall_for_resource_exhaustion_lasts_until_an_accept_succeeds() {
+    use Step::*;
+    // Each step queues two peers. After the first is accepted, exhaustion for two attempts is one stall, which the second peer's acceptance ends; after the third peer, exhaustion and the fourth are another.
+    let script = [
+        None,
+        Some(too_many_open_files()),
+        Some(too_many_open_files()),
+        None,
+        None,
+        Some(too_many_open_files()),
+        None,
+    ];
+    let peer = steps(&[Exchange(2), Exchange(2)]);
+    let (served, events) = events(|| serve_scripted(script, false, peer));
+    let statistics = served.result.unwrap();
+    assert_eq!(served.peer.len(), 4);
+    assert!(
+        served
+            .peer
+            .iter()
+            .all(|response| response.ends_with(b"\r\n\r\nhello"))
+    );
+    assert_eq!((statistics.connections, statistics.requests), (4, 4));
+    assert_eq!(statistics.accept_errors, 3);
+    assert_eq!(statistics.resource_exhaustion_stalls, 2);
+    assert_eq!(statistics.connection_limit_stalls, 0);
+    #[cfg(feature = "tracing")]
+    {
+        use tracing::Level;
+        let began = capture::Event {
+            level: Level::WARN,
+            message: "acceptance backing off: accepting failed for lack of descriptors, buffers or memory; pending connections wait in the listen backlog".into(),
+            fields: vec![("error", too_many_open_files().to_string())],
+        };
+        let ended = capture::Event {
+            level: Level::DEBUG,
+            message: "resource exhaustion stall ended: an accept succeeded".into(),
+            fields: Vec::new(),
+        };
+        assert_eq!(
+            events.iter().collect::<Vec<_>>(),
+            [&began, &ended, &began, &ended]
+        );
+    }
+    #[cfg(not(feature = "tracing"))]
+    let () = events;
+}
+
+// Serve `peer` with a connection count limit of `limit`.
+fn serve_limited(
+    limit: usize,
+    peer: impl FnOnce(SocketAddr, Cancellation, Arc<AtomicBool>) -> Vec<Vec<u8>> + Send + 'static,
+) -> (Statistics, Vec<Vec<u8>>) {
+    let options = Options {
+        close_time: Duration::ZERO,
+        connection_count_limit: limit,
+        ..Options::default()
+    };
+    let served = serve_scripted_with([], false, peer, &options, |endpoint| endpoint);
+    (served.result.unwrap(), served.peer)
+}
+
+// The warning on reaching `limit` and the debug event on catching up after it.
+#[cfg(feature = "tracing")]
+fn limit_events(limit: usize) -> (capture::Event, capture::Event) {
+    use tracing::Level;
+    let fields = vec![("connection_count_limit", limit.to_string())];
+    let reached = capture::Event {
+        level: Level::WARN,
+        message: "acceptance stopped at the connection count limit; new connections wait in the listen backlog until a connection closes".into(),
+        fields: fields.clone(),
+    };
+    let caught_up = capture::Event {
+        level: Level::DEBUG,
+        message:
+            "connection count limit stall ended: connections fell to seven eighths of the limit"
+                .into(),
+        fields,
+    };
+    (reached, caught_up)
+}
+
+#[test]
+fn a_server_held_at_its_connection_count_limit_stalls_once() {
+    use Step::*;
+    // Forty queued peers against a limit of sixteen keep the server at fifteen or sixteen connections until all are accepted, then it falls to fourteen, seven eighths of its limit.
+    let ((statistics, responses), events) =
+        events(|| serve_limited(16, steps(&[Exchange(40), Quiet])));
+    assert_eq!(responses.len(), 40);
+    assert!(
+        responses
+            .iter()
+            .all(|response| response.ends_with(b"\r\n\r\nhello"))
+    );
+    assert_eq!((statistics.connections, statistics.requests), (40, 40));
+    assert_eq!(statistics.connection_limit_stalls, 1);
+    assert_eq!(statistics.resource_exhaustion_stalls, 0);
+    #[cfg(feature = "tracing")]
+    {
+        let (reached, caught_up) = limit_events(16);
+        assert_eq!(events.iter().collect::<Vec<_>>(), [&reached, &caught_up]);
+    }
+    #[cfg(not(feature = "tracing"))]
+    let () = events;
+}
+
+#[test]
+fn a_server_whose_connections_fall_stalls_again_at_its_connection_count_limit() {
+    use Step::*;
+    // At a limit of one, seven eighths of it is no connection, so each connection is a stall.
+    let peer = steps(&[Exchange(1), Exchange(1), Quiet]);
+    let ((statistics, responses), events) = events(|| serve_limited(1, peer));
+    assert_eq!(responses.len(), 2);
+    assert_eq!((statistics.connections, statistics.requests), (2, 2));
+    assert_eq!(statistics.connection_limit_stalls, 2);
+    #[cfg(feature = "tracing")]
+    {
+        let (reached, caught_up) = limit_events(1);
+        assert_eq!(
+            events.iter().collect::<Vec<_>>(),
+            [&reached, &caught_up, &reached, &caught_up]
+        );
+    }
+    #[cfg(not(feature = "tracing"))]
+    let () = events;
 }
 
 #[test]

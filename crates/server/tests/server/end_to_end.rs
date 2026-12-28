@@ -914,6 +914,8 @@ fn listener_bounds_connections_and_joins_them_on_shutdown() {
         .unwrap();
         peer.join().unwrap().unwrap();
         assert_eq!(statistics.connections, 2);
+        // The server reached the limit once and stayed there until shutdown.
+        assert_eq!(statistics.connection_limit_stalls, 1);
         assert_eq!(handler.maximum.load(Ordering::SeqCst), 2);
         assert_eq!(handler.active.load(Ordering::SeqCst), 0);
     });
