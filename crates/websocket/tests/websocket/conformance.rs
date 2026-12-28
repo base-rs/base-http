@@ -87,7 +87,12 @@ impl<B: ReadableBody> ReadableBody for Body<B> {
     ) -> std::io::Result<base_http::body::Read> {
         match self {
             Self::Session(session) => session.read(buffer, limit, cancellation).await,
-            Self::Empty(empty) => Ok(empty.read(buffer, limit, cancellation).await.unwrap()),
+            // Cancelled when the test stops the server, which may be while it still
+            // reads a declined response's empty body.
+            Self::Empty(empty) => empty
+                .read(buffer, limit, cancellation)
+                .await
+                .map_err(std::io::Error::other),
         }
     }
 

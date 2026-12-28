@@ -200,11 +200,10 @@ fn a_declining_response_is_returned_with_its_body() {
 
 #[test]
 fn a_failed_request_is_a_client_error() {
-    // Nothing listens.
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // Nothing listens on port 1, which no test binds and the OS never assigns
+    // for port 0; a port bound and released here could be taken by another
+    // test's server in the meantime.
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
     native(|scheduler| {
         ClientFixture::new(Endpoint::new(address)).run_on(scheduler, async |client| {
             let error = connect(
@@ -249,11 +248,8 @@ fn a_connection_closed_before_the_response_is_a_client_error() {
 
 #[test]
 fn an_offered_subprotocol_must_be_a_token() {
-    // Refused before anything is sent: nothing listens.
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // Refused before anything is sent: nothing listens on port 1.
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
     native(|scheduler| {
         ClientFixture::new(Endpoint::new(address)).run_on(scheduler, async |client| {
             for protocols in [
