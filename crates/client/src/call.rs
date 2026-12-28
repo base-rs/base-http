@@ -27,6 +27,19 @@ struct Upload<'scope, B> {
     cancellation: Cancellation,
 }
 
+/// How many writes in a row an upload makes without waiting before it
+/// yields, so that a transport that takes every write at once, as from a
+/// server reading as fast as loopback allows, neither keeps the call from
+/// its response head, nor its worker from other tasks and timers, for as
+/// long as the body lasts, which for a stream may be forever. A yield costs
+/// a poll of the head and a turn of the executor, thousands of instructions,
+/// so that yielding every 128 writes, as tokio's per-task budget does after
+/// 128 operations in a poll, adds about 1% to a long upload's user-space
+/// instructions, against about 4–5% every 16. A body of fewer reads than
+/// this never yields, such as one in memory of fewer chunks, each of which
+/// is read whole.
+const UNWAITED_WRITES: usize = 128;
+
 /// Why an upload stopped before its end.
 struct Halt {
     error: Error,
@@ -41,11 +54,25 @@ impl<B: ReadableBody> Upload<'_, B> {
     /// read's result. Dropping this future loses nothing: a read's data and
     /// any end it returned stay in the sink until they are written, the sink
     /// retains a write in progress, and a pending read consumes nothing. It
-    /// never yields: it returns `Pending` only when the transport or the
-    /// source makes it wait.
+    /// returns `Pending` when the transport or the source makes it wait, and
+    /// yields once it has started [`UNWAITED_WRITES`] writes without waiting,
+    /// before it drives the last of them.
     async fn run(&mut self) -> Result<(), Halt> {
+        let mut unwaited = 0;
         loop {
-            let writable = poll_fn(|cx| self.sink.poll_writable(cx, &self.cancellation)).await;
+            let writable = poll_fn(|cx| {
+                if unwaited == UNWAITED_WRITES {
+                    unwaited = 0;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let writable = self.sink.poll_writable(cx, &self.cancellation);
+                if writable.is_pending() {
+                    unwaited = 0;
+                }
+                writable
+            })
+            .await;
             if let Err(error) = writable {
                 return Err(Halt {
                     error,
@@ -70,8 +97,9 @@ impl<B: ReadableBody> Upload<'_, B> {
             // stops a read waiting then.
             let (buffer, end, exchange) = self.sink.upload();
             debug_assert!(buffer.is_empty() && end.is_none());
-            // Each read takes what the body gives: memory whole, without a
-            // copy, and a source a buffer's read size at a time.
+            // Each read takes what the body gives: memory a whole chunk at a
+            // time, without a copy, and a source a buffer's read size at a
+            // time.
             let read = match self.source.try_read(buffer, usize::MAX) {
                 Ok(Some(read)) => Ok(read),
                 Ok(None) => {
@@ -106,6 +134,7 @@ impl<B: ReadableBody> Upload<'_, B> {
             }
             *end = read.end;
             self.sink.start(&self.cancellation);
+            unwaited += 1;
         }
     }
 
@@ -137,19 +166,19 @@ enum Uploaded {
 /// copy the head's result once more.
 ///
 /// Each poll polls the upload before the head, so the head is first polled
-/// once the upload waits, ends or fails: the request's head went out only as
-/// the exchange opened, so a head polled sooner has rarely arrived, and
-/// polling it for nothing cost 4–6% of an HTTP/1 1 KiB or 64 KiB request's
-/// instructions. A server that answers before the request is complete
+/// once the upload waits, yields, ends or fails: the request's head went out
+/// only as the exchange opened, so a head polled sooner has rarely arrived,
+/// and polling it for nothing cost 4–6% of an HTTP/1 1 KiB or 64 KiB
+/// request's instructions. A server that answers before the request is complete
 /// (RFC 9110 §7.5) is seen once its transport pushes back, as when it stops
 /// reading or closes the connection, and that ends the poll, which lets
 /// other tasks run. A transport that accepts every write at once, as from a
-/// server reading as fast as loopback allows, takes the whole body before
-/// the head is seen, in one poll, while the worker's other tasks and its
-/// sockets' readiness wait. A request that should not send its body before
-/// the server agrees to take it asks with `Expect: 100-continue`
-/// (RFC 9110 §10.1.1). An HTTP/2 upload waits for the connection's driver
-/// to take each write, so its head is polled at each write.
+/// server reading as fast as loopback allows, is seen when the upload
+/// yields, after [`UNWAITED_WRITES`] such writes. A request that should not
+/// send its body before the server agrees to take it asks with
+/// `Expect: 100-continue` (RFC 9110 §10.1.1). An HTTP/2 upload waits for the
+/// connection's driver to take each write, so its head is polled at each
+/// write.
 ///
 /// A transport failure of the upload leaves the head to arrive, since a
 /// server may answer before the request is complete: its response is
@@ -159,7 +188,8 @@ enum Uploaded {
 /// cancellation, is returned at once, even after the head arrived, since it
 /// abandons the exchange. Once the head has its result, the upload is polled
 /// once more, so that one that can finish without waiting does so here
-/// rather than on the client's driver.
+/// rather than on the client's driver, unless it yields then, which leaves
+/// it to the driver and costs the caller a needless wake.
 async fn alongside<B: ReadableBody, T>(
     upload: &mut Upload<'_, B>,
     work: impl Future<Output = Result<T, Error>>,
