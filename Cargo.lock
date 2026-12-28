@@ -455,6 +455,7 @@ dependencies = [
  "futures-util",
  "libc",
  "rustls",
+ "tracing",
 ]
 
 [[package]]

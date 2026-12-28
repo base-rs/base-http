@@ -19,6 +19,8 @@ base-http2 = { version = "0.8.0", path = "../http2", optional = true }
 base-buffer = "0.5"
 base-scheduler = "0.9.0"
 futures-util = { version = "0.3.31", default-features = false, features = ["alloc", "async-await"] }
+# Reports acceptance stalling and resuming, with the `tracing` feature.
+tracing = { version = "0.1.44", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.172"
@@ -28,12 +30,17 @@ base-endpoint = { version = "0.8.0", features = ["rustls"] }
 base-http-fixtures = { path = "../fixtures" }
 base-scheduler-native = "0.9.0"
 futures-lite = "2.6.1"
+# Captures the events the `tracing` feature emits, on the test's thread.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 # Independent TLS peers and protocol-version limits. Name aws-lc-rs, as base-endpoint does, so that a test build has one crypto provider feature of its own.
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 
 [features]
+default = ["tracing"]
 # HTTP/2, negotiated with ALPN, by prior knowledge, or by preface detection.
 http2 = ["dep:base-http2", "base-http-protocol/http2"]
+# Report through `tracing` when acceptance stalls, at the connection count limit or on resource exhaustion, and when it resumes.
+tracing = ["dep:tracing"]
 
 [[example]]
 name = "http2"

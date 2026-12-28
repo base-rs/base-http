@@ -60,6 +60,36 @@ pub struct Options {
     pub http2: base_http2::Options,
     /// HTTP engine selection, shared by plain and encrypted establishment.
     pub protocols: base_http_protocol::HttpProtocols,
+    /// How many connections the server holds at once, 4,096 by default; zero
+    /// is refused when serving starts. A connection counts from its acceptance until it has
+    /// closed, including its close time.
+    ///
+    /// At the limit the server stops accepting, and new connections wait in
+    /// the kernel's listen backlog, whose length [`Endpoint::bind`] requests as
+    /// [`BACKLOG`] and the system may cap, as Linux's `net.core.somaxconn`
+    /// does. To a client in the backlog, its TCP connection is established and
+    /// it may have sent its request, but nothing answers until a connection
+    /// closes, so the wait shows as response latency and may reach the client's timeout.
+    /// Once the backlog is full, Linux by default drops further connection
+    /// attempts, which clients retry at growing intervals, and other systems
+    /// may refuse them. Linux also drops the last handshake packet of a client
+    /// the backlog has no room for, so such a client may consider itself
+    /// connected, and send its request, before the server can accept it.
+    ///
+    /// Reaching the limit begins a stall, counted once in
+    /// [`Statistics::connection_limit_stalls`] and reported, with the `tracing`
+    /// feature, by one warning. The stall lasts until the server's connections
+    /// fall to seven eighths of the limit, rounded down, and then ends with a
+    /// debug event, so a server hovering at its limit warns once rather than
+    /// for each connection. Below a limit of nine, that is one under the limit.
+    /// A server that stays above seven eighths stays in the one stall, however
+    /// often it returns to the limit, and reports nothing more until it falls.
+    ///
+    /// Each connection also holds a file descriptor, and a process's
+    /// descriptor limit, often 1,024 by default on Linux, can stop acceptance
+    /// first: accepting fails with `EMFILE`, and the server backs off as
+    /// [`Server::run`] describes, leaving new connections in the backlog in
+    /// the same way. Raise the process's limit to serve more connections.
     pub connection_count_limit: usize,
     /// Disable Nagle's algorithm on each accepted connection, so small writes
     /// such as streamed frames are not held back waiting for acknowledgement.
@@ -101,7 +131,7 @@ impl Default for Options {
             #[cfg(feature = "http2")]
             http2: base_http2::Options::default(),
             protocols: base_http_protocol::HttpProtocols::default(),
-            connection_count_limit: 256,
+            connection_count_limit: 4096,
             tcp_nodelay: true,
             close_time: Duration::from_secs(2),
         }
@@ -385,6 +415,19 @@ pub struct Statistics {
     /// Transient accept failures which the listener survived, such as a peer
     /// aborting before acceptance or descriptor exhaustion.
     pub accept_errors: u64,
+    /// Times acceptance stalled because the server held
+    /// [`Options::connection_count_limit`] connections. A stall is counted when
+    /// the server reaches the limit and lasts, however often it returns there,
+    /// until its connections fall to seven eighths of the limit or fewer,
+    /// rounded down.
+    pub connection_limit_stalls: u64,
+    /// Times acceptance stalled because accepting failed for lack of
+    /// descriptors, buffers or memory, such as `EMFILE`. A stall is counted at
+    /// the first such failure and lasts, however many accepts fail, until one
+    /// succeeds, so a server whose descriptors run out again after each
+    /// acceptance counts a stall each time. Each failed attempt is also among
+    /// [`accept_errors`](Self::accept_errors).
+    pub resource_exhaustion_stalls: u64,
     /// Connections whose exchange in progress, from a complete request head
     /// until its response was written and its request body returned, was cut off when a
     /// stop was forced, at its deadline or by [`Cancellation::cancel`]. Idle
@@ -469,19 +512,36 @@ mod os {
     pub const BACKOFF: &[i32] = &[];
 }
 
+/// What acceptance counts apart from [`Statistics`], which connection completions update while an accept is pending.
+#[derive(Default)]
+struct AcceptCounts {
+    errors: u64,
+    resource_exhaustion_stalls: u64,
+}
+
 /// Accept one peer, surviving transient failures. Cancellation and scheduler
 /// closure arrive as errors from the accept or the backoff wait; a failed
 /// backoff wait also ends acceptance, since retrying without one could spin.
+///
+/// Backing off for resource exhaustion begins a stall, which ends when this
+/// accept succeeds. The stall is tracked by this future alone, so the accept
+/// in the common case is as it would be without stalls.
 async fn accept<S: SocketAccept + Clock>(
     scheduler: &S,
     listener: &S::Socket,
-    accept_errors: &mut u64,
+    counts: &mut AcceptCounts,
     cancellation: &Cancellation,
 ) -> Result<S::Socket, OperationError> {
     let mut retries = 0;
+    let mut exhausted = false;
     loop {
         let error = match scheduler.socket_accept(listener, cancellation).await {
-            Ok((socket, _)) => return Ok(socket),
+            Ok((socket, _)) => {
+                if exhausted {
+                    stall::resource_exhaustion_ended();
+                }
+                return Ok(socket);
+            }
             Err(OperationError::Io(error)) => error,
             Err(error) => return Err(error),
         };
@@ -490,14 +550,111 @@ async fn accept<S: SocketAccept + Clock>(
                 retries += 1;
                 retries > ACCEPT_RETRY_COUNT_LIMIT
             }
-            AcceptFailure::Backoff => true,
+            AcceptFailure::Backoff => {
+                if !exhausted {
+                    exhausted = true;
+                    counts.resource_exhaustion_stalls += 1;
+                    stall::resource_exhaustion_began(&error);
+                }
+                true
+            }
             AcceptFailure::Fatal => return Err(error.into()),
         };
-        *accept_errors += 1;
+        counts.errors += 1;
         if backoff {
             retries = 0;
             scheduler.sleep(ACCEPT_BACKOFF, cancellation).await?;
         }
+    }
+}
+
+/// Whether the server is in a stall at its connection count limit, which
+/// begins when it reaches the limit and ends once its connections fall to
+/// seven eighths of it, so that a server hovering at its limit reports one
+/// stall. Outside a stall, a completion costs one test of `stalled`, in
+/// [`record_completion`].
+struct LimitStall {
+    limit: usize,
+    stalled: bool,
+}
+
+impl LimitStall {
+    /// The server holds its limit of connections: begin a stall, unless one is in progress.
+    #[cold]
+    #[inline(never)]
+    fn reached(&mut self, statistics: &mut Statistics) {
+        if !self.stalled {
+            self.stalled = true;
+            statistics.connection_limit_stalls += 1;
+            stall::connection_limit_reached(self.limit);
+        }
+    }
+
+    /// A connection completed during a stall, leaving `count`.
+    #[cold]
+    #[inline(never)]
+    fn completed_in_stall(&mut self, count: usize) {
+        if count <= stall_end_count(self.limit) {
+            self.stalled = false;
+            stall::connection_limit_left(self.limit);
+        }
+    }
+}
+
+/// The connection count at or below which a stall at `limit` ends: seven eighths of it, rounded down.
+fn stall_end_count(limit: usize) -> usize {
+    limit - limit.div_ceil(8)
+}
+
+/// Reports, with the `tracing` feature, when acceptance stalls and when it resumes: a warning on each entry into a stall and a debug event on leaving it. The two causes have their own messages and fields. A stall still open when serving ends has no debug event.
+mod stall {
+    use std::io;
+
+    /// The server holds `limit` connections, so it stops accepting until one closes.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn connection_limit_reached(limit: usize) {
+        #[cfg(feature = "tracing")]
+        tracing::warn!(
+            connection_count_limit = limit,
+            "acceptance stopped at the connection count limit; new connections wait in the listen backlog until a connection closes"
+        );
+        #[cfg(not(feature = "tracing"))]
+        let _ = limit;
+    }
+
+    /// Connections fell to seven eighths of `limit`, ending the stall.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn connection_limit_left(limit: usize) {
+        #[cfg(feature = "tracing")]
+        tracing::debug!(
+            connection_count_limit = limit,
+            "connection count limit stall ended: connections fell to seven eighths of the limit"
+        );
+        #[cfg(not(feature = "tracing"))]
+        let _ = limit;
+    }
+
+    /// Accepting failed with `error` for lack of descriptors, buffers or memory, so acceptance backs off.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn resource_exhaustion_began(error: &io::Error) {
+        #[cfg(feature = "tracing")]
+        tracing::warn!(
+            %error,
+            "acceptance backing off: accepting failed for lack of descriptors, buffers or memory; pending connections wait in the listen backlog"
+        );
+        #[cfg(not(feature = "tracing"))]
+        let _ = error;
+    }
+
+    /// An accept succeeded after backing off for resource exhaustion, ending the stall.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn resource_exhaustion_ended() {
+        #[cfg(feature = "tracing")]
+        tracing::debug!("resource exhaustion stall ended: an accept succeeded");
     }
 }
 
@@ -781,7 +938,12 @@ impl<'h, H, Socket, Sec> Server<'h, H, Socket, Sec> {
     /// exhaustion, such as `EMFILE`, pauses acceptance briefly on the scheduler's
     /// clock while existing connections continue. Repeated per-peer failures also
     /// pause after a few immediate retries, so a persistent one cannot spin. Both
-    /// are counted in [`Statistics::accept_errors`]. Any other accept failure,
+    /// are counted in [`Statistics::accept_errors`]. Resource exhaustion
+    /// outside a stall begins one, which lasts until an accept succeeds; each
+    /// stall is counted once in
+    /// [`Statistics::resource_exhaustion_stalls`] and, with the `tracing`
+    /// feature, reported by a warning when it begins and a debug event when it
+    /// ends, as the stall at [`Options::connection_count_limit`] is. Any other accept failure,
     /// including scheduler closure or a failed backoff wait, is returned after the
     /// same shutdown sequence, in preference to a listener close failure, as is a
     /// failure to spawn a connection.
@@ -883,8 +1045,11 @@ where
     let connections_io = deferred(&connections_cancel);
     let mut connections = FuturesUnordered::new();
     let mut statistics = Statistics::default();
-    // Counted apart from `statistics`, which completions update while an accept is pending.
-    let mut accept_errors = 0;
+    let mut accept_counts = AcceptCounts::default();
+    let mut limit_stall = LimitStall {
+        limit: options.connection_count_limit,
+        stalled: false,
+    };
     let result = async {
         options.http1.validate()?;
         if options.connection_count_limit == 0 {
@@ -892,12 +1057,11 @@ where
         }
         loop {
             if connections.len() == options.connection_count_limit {
-                record(
-                    &mut statistics,
-                    cancellable(connections.next(), cancellation)
-                        .await?
-                        .unwrap(),
-                );
+                limit_stall.reached(&mut statistics);
+                let placed = cancellable(connections.next(), cancellation)
+                    .await?
+                    .unwrap();
+                record_completion(&mut statistics, &mut limit_stall, connections.len(), placed);
                 continue;
             }
             // Keep this accept alive while existing connections complete. A
@@ -907,7 +1071,7 @@ where
                 let mut accept = pin!(accept(
                     scheduler,
                     &listener,
-                    &mut accept_errors,
+                    &mut accept_counts,
                     cancellation
                 ));
                 loop {
@@ -920,7 +1084,14 @@ where
                     });
                     match select(accept.as_mut(), completed).await {
                         Either::Left((result, _)) => break result,
-                        Either::Right((result, _)) => record(&mut statistics, result),
+                        Either::Right((result, _)) => {
+                            record_completion(
+                                &mut statistics,
+                                &mut limit_stall,
+                                connections.len(),
+                                result,
+                            );
+                        }
                     }
                 }
             };
@@ -935,7 +1106,8 @@ where
         }
     }
     .await;
-    statistics.accept_errors = accept_errors;
+    statistics.accept_errors = accept_counts.errors;
+    statistics.resource_exhaustion_stalls = accept_counts.resource_exhaustion_stalls;
     // Close the listener first, so new peers are refused rather than left
     // queued in a backlog which nothing accepts while connections retire.
     let closed = scheduler.socket_close(listener).await;
@@ -975,6 +1147,22 @@ where
             Ok(statistics)
         }
         Err(error) => Err(error),
+    }
+}
+
+/// Record a connection's completion while serving, leaving `count`
+/// connections. It is out of line, with the stall check, so that a stall
+/// adds nothing to the serving loop but this call's arguments.
+#[inline(never)]
+fn record_completion(
+    statistics: &mut Statistics,
+    limit_stall: &mut LimitStall,
+    count: usize,
+    placed: Result<Outcome, TaskError>,
+) {
+    record(statistics, placed);
+    if limit_stall.stalled {
+        limit_stall.completed_in_stall(count);
     }
 }
 
@@ -1119,6 +1307,15 @@ impl From<base_http_protocol::NegotiationError> for Error {
 mod tests {
     use super::*;
     use std::{error::Error as _, io};
+
+    #[test]
+    fn a_stall_at_the_limit_ends_at_seven_eighths_of_it_rounded_down() {
+        let ends: Vec<_> = [1, 2, 7, 8, 9, 16, 17, 4096]
+            .into_iter()
+            .map(stall_end_count)
+            .collect();
+        assert_eq!(ends, [0, 1, 6, 7, 7, 14, 14, 3584]);
+    }
 
     #[test]
     fn protocol_errors_are_transparent_and_io_errors_have_context() {

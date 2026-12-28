@@ -199,6 +199,7 @@ dependencies = [
  "base-scheduler",
  "futures-util",
  "libc",
+ "tracing",
 ]
 
 [[package]]
