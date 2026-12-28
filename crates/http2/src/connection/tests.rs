@@ -1065,13 +1065,11 @@ fn frames_on_closed_streams_are_discarded_with_the_table_and_window_intact() {
         let output = test.take_output();
         assert_eq!(output.len(), 1);
         assert_eq!(output[0].code(), ErrorCode::CANCEL);
-        // Late data and trailers on the reset stream, and a skipped lower
-        // identifier, are discarded.
+        // Late data and trailers on the reset stream are discarded.
         let mut bytes = data(3, &[0; 16000], false);
         bytes.extend(data(3, &[0; 16000], false));
         bytes.extend(data(3, &[0; 8000], false));
         bytes.extend(peer.headers(3, &[("x-late", "1")], true));
-        bytes.extend(peer.headers(1, REQUEST, true));
         bytes.extend(word(FrameType::WINDOW_UPDATE, 3, 1));
         bytes.extend(word(FrameType::RST_STREAM, 3, 0));
         test.feed(&bytes).unwrap();
@@ -1089,6 +1087,204 @@ fn frames_on_closed_streams_are_discarded_with_the_table_and_window_intact() {
         // The table is intact.
         test.feed(&peer.headers(5, REQUEST, true)).unwrap();
         assert!(matches!(&test.events()[..], [Event::Request { .. }]));
+        format!("{events:?}")
+    });
+}
+
+#[test]
+fn headers_on_a_closed_stream_not_reset_here_are_connection_errors() {
+    // A skipped identifier, a stream closed both ways, and one the peer
+    // reset.
+    let scenarios: [fn(&mut Test, &mut Peer) -> u32; 3] = [
+        |test, peer| {
+            test.feed(&peer.headers(5, REQUEST, true)).unwrap();
+            3
+        },
+        |test, peer| {
+            test.feed(&peer.headers(1, REQUEST, true)).unwrap();
+            test.connection
+                .respond(S1, &ResponseMetadata::new(Status::OK), Some(0), true)
+                .unwrap();
+            assert!(test.connection.is_idle());
+            1
+        },
+        |test, peer| {
+            test.feed(&peer.headers(1, &refs(&post(None)), false))
+                .unwrap();
+            test.feed(&word(FrameType::RST_STREAM, 1, 8)).unwrap();
+            1
+        },
+    ];
+    for scenario in scenarios {
+        both(Role::Server, Options::default(), |test| {
+            server(test);
+            let mut peer = Peer::new();
+            let stream = scenario(test, &mut peer);
+            let error = test
+                .feed(&peer.headers(stream, &[("x-late", "1")], true))
+                .unwrap_err();
+            assert_eq!(
+                (error.code(), error.reason()),
+                (ErrorCode::PROTOCOL_ERROR, "HEADERS on a closed stream")
+            );
+            String::new()
+        });
+    }
+}
+
+#[test]
+fn data_on_a_closed_stream_not_reset_here_resets_it_once() {
+    both(Role::Server, Options::default(), |test| {
+        server(test);
+        let mut peer = Peer::new();
+        // Stream 1 closes both ways; the peer resets stream 3.
+        test.feed(&peer.headers(1, REQUEST, true)).unwrap();
+        test.connection
+            .respond(S1, &ResponseMetadata::new(Status::OK), Some(0), true)
+            .unwrap();
+        test.feed(&peer.headers(3, &refs(&post(None)), false))
+            .unwrap();
+        test.feed(&word(FrameType::RST_STREAM, 3, 8)).unwrap();
+        test.take_output();
+        let mut bytes = data(1, b"late", false);
+        bytes.extend(data(3, b"late", false));
+        test.feed(&bytes).unwrap();
+        let output = test.take_output();
+        assert_eq!(
+            output
+                .iter()
+                .map(|frame| (frame.kind, frame.stream, frame.code()))
+                .collect::<Vec<_>>(),
+            [
+                (FrameType::RST_STREAM, 1, ErrorCode::STREAM_CLOSED),
+                (FrameType::RST_STREAM, 3, ErrorCode::STREAM_CLOSED),
+            ]
+        );
+        // The resets are recorded, so the streams' later frames are ignored,
+        // trailers decoded for the table only.
+        let mut bytes = data(1, b"later", true);
+        bytes.extend(data(3, b"later", false));
+        bytes.extend(peer.headers(3, &[("x-late", "1")], true));
+        test.feed(&bytes).unwrap();
+        assert!(test.take_output().is_empty());
+        test.feed(&peer.headers(5, REQUEST, true)).unwrap();
+        let events = test.events();
+        assert!(matches!(
+            &events[..],
+            [
+                Event::Request { .. },
+                Event::Request { .. },
+                Event::Reset { remote: true, .. },
+                Event::Request { .. },
+            ]
+        ));
+        format!("{events:?}")
+    });
+}
+
+#[test]
+fn every_reset_of_a_peer_stream_is_recorded() {
+    let refusing = Options {
+        concurrent_stream_count_limit: 1,
+        ..Options::default()
+    };
+    let small = Options {
+        header_list_size_limit: 200,
+        ..Options::default()
+    };
+    let long = "v".repeat(200);
+    // Each resets stream 3, by: a refusal for the stream limit, a 431 to a
+    // request still open, abandoned input once the response is complete,
+    // HEADERS after END_STREAM, and DATA after END_STREAM.
+    type Scenario = fn(&mut Test, &mut Peer, &str);
+    let scenarios: [(Options, Scenario); 5] = [
+        (refusing, |test, peer, _| {
+            test.feed(&peer.headers(1, &refs(&post(None)), false))
+                .unwrap();
+            test.feed(&peer.headers(3, &refs(&post(None)), false))
+                .unwrap();
+        }),
+        (small, |test, peer, long| {
+            let head = post(None);
+            let mut fields = refs(&head);
+            fields.push(("x-long", long));
+            test.feed(&peer.headers(3, &fields, false)).unwrap();
+        }),
+        (Options::default(), |test, peer, _| {
+            test.feed(&peer.headers(3, &refs(&post(None)), false))
+                .unwrap();
+            test.connection.abandon(S3);
+            test.connection
+                .respond(S3, &ResponseMetadata::new(Status::OK), Some(0), true)
+                .unwrap();
+        }),
+        (Options::default(), |test, peer, _| {
+            test.feed(&peer.headers(3, REQUEST, true)).unwrap();
+            test.feed(&peer.headers(3, &[("x", "y")], true)).unwrap();
+        }),
+        (Options::default(), |test, peer, _| {
+            test.feed(&peer.headers(3, REQUEST, true)).unwrap();
+            test.feed(&data(3, b"late", false)).unwrap();
+        }),
+    ];
+    for (options, scenario) in scenarios {
+        both(Role::Server, options, |test| {
+            server(test);
+            let mut peer = Peer::new();
+            scenario(test, &mut peer, &long);
+            let output = test.take_output();
+            assert_eq!(
+                output
+                    .iter()
+                    .filter(|frame| frame.kind == FrameType::RST_STREAM)
+                    .map(|frame| frame.stream)
+                    .collect::<Vec<_>>(),
+                [3]
+            );
+            // The stream's late frames are ignored.
+            let mut bytes = data(3, b"late", false);
+            bytes.extend(data(3, b"late", false));
+            bytes.extend(peer.headers(3, &[("x-late", "1")], true));
+            test.feed(&bytes).unwrap();
+            assert!(test.take_output().is_empty());
+            String::new()
+        });
+    }
+}
+
+#[test]
+fn the_reset_record_forgets_its_oldest_stream_first() {
+    // Twice 10 concurrent streams is below the record's least length, 50.
+    let options = Options {
+        concurrent_stream_count_limit: 10,
+        ..Options::default()
+    };
+    both(Role::Server, options, |test| {
+        server(test);
+        let mut peer = Peer::new();
+        let head = post(None);
+        for stream in (1..=101).step_by(2) {
+            test.feed(&peer.headers(stream, &refs(&head), false))
+                .unwrap();
+            test.connection
+                .cancel(StreamId::new(stream), ErrorCode::CANCEL);
+        }
+        assert_eq!(test.take_output().len(), 51);
+        // Stream 3's data is ignored; stream 1 is forgotten, so its data is
+        // the peer's error, whose reset is recorded in turn.
+        let mut bytes = data(3, b"late", false);
+        bytes.extend(data(1, b"late", false));
+        test.feed(&bytes).unwrap();
+        let output = test.take_output();
+        assert_eq!(
+            output
+                .iter()
+                .map(|frame| (frame.kind, frame.stream, frame.code()))
+                .collect::<Vec<_>>(),
+            [(FrameType::RST_STREAM, 1, ErrorCode::STREAM_CLOSED)]
+        );
+        let events = test.events();
+        assert_eq!(events.len(), 51);
         format!("{events:?}")
     });
 }
@@ -1305,6 +1501,31 @@ fn too_many_settings_or_control_frames_enhance_calm() {
         test.feed(&data(1, b"", false)).unwrap();
         test.feed(&data(1, b"", false)).unwrap();
         assert_eq!(test.events().len(), 1);
+        let error = test.feed(&data(1, b"", false)).unwrap_err();
+        assert_eq!(error.reason(), "too many control frames");
+        String::new()
+    });
+    // So it is on a closed stream, whether its reset is recorded or not:
+    // the first resets the stream, recording it, and the second is ignored.
+    both(Role::Server, options.clone(), |test| {
+        server(test);
+        let mut peer = Peer::new();
+        test.feed(&peer.headers(1, REQUEST, true)).unwrap();
+        test.connection
+            .respond(S1, &ResponseMetadata::new(Status::OK), Some(0), true)
+            .unwrap();
+        test.take_output();
+        test.feed(&data(1, b"", false)).unwrap();
+        let output = test.take_output();
+        assert_eq!(
+            output
+                .iter()
+                .map(|frame| (frame.kind, frame.stream, frame.code()))
+                .collect::<Vec<_>>(),
+            [(FrameType::RST_STREAM, 1, ErrorCode::STREAM_CLOSED)]
+        );
+        test.feed(&data(1, b"", false)).unwrap();
+        assert!(test.take_output().is_empty());
         let error = test.feed(&data(1, b"", false)).unwrap_err();
         assert_eq!(error.reason(), "too many control frames");
         String::new()
@@ -1565,7 +1786,13 @@ fn a_local_goaway_ignores_later_streams() {
             (output[0].word(), output[0].code()),
             (1, ErrorCode::NO_ERROR)
         );
-        test.feed(&peer.headers(3, REQUEST, true)).unwrap();
+        // Streams above the GOAWAY's last are ignored, their data and
+        // trailers included.
+        test.feed(&peer.headers(3, &refs(&post(None)), false))
+            .unwrap();
+        let mut bytes = data(3, b"ignored", false);
+        bytes.extend(peer.headers(3, &[("x-late", "1")], true));
+        test.feed(&bytes).unwrap();
         let events = test.events();
         assert_eq!(events.len(), 1);
         assert!(test.take_output().is_empty());
@@ -1730,9 +1957,16 @@ fn a_client_opens_streams_and_receives_responses() {
             ]
         ));
         assert!(test.connection.is_idle());
-        // A late frame for a completed stream is discarded.
-        test.feed(&peer.headers(1, &[("x", "y")], true)).unwrap();
+        // Late frames for a completed stream of a client's are discarded.
+        let mut bytes = peer.headers(1, &[("x", "y")], true);
+        bytes.extend(data(1, b"late", false));
+        test.feed(&bytes).unwrap();
         assert!(test.events().is_empty());
+        assert!(
+            test.take_output()
+                .iter()
+                .all(|frame| frame.kind != FrameType::RST_STREAM)
+        );
         format!("{events:?}")
     });
 }
