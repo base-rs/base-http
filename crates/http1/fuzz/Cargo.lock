@@ -22,11 +22,13 @@ checksum = "0cf188803ea46b30f4e13296a0227ac19306de0408089fe6c90f6dd38f48cdc9"
 
 [[package]]
 name = "base-endpoint"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a39b48228387d98c73d0f12f8051086ae2224295fb0fce81a41ced566fa0ca9"
+checksum = "8b29457752301c31ed08f1b28d322e413f5f086212a6d5d8a9014285a15b3fd8"
 dependencies = [
  "base-scheduler",
+ "rustls-pki-types",
+ "zeroize",
 ]
 
 [[package]]
@@ -165,6 +167,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "rustls-pki-types"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -175,3 +186,9 @@ name = "smallvec"
 version = "1.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
+
+[[package]]
+name = "zeroize"
+version = "1.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"

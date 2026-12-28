@@ -27,6 +27,17 @@ jobs:
       - name: Install coverage tool
         run: cargo install cargo-llvm-cov --locked
       - run: cargo fmt --all -- --check
+      - name: Require that every lockfile is current
+        run: |
+          # The fuzz, interoperability and benchmark packages stay outside the workspace with their own lockfiles, most of which no other job resolves; recorded benchmark results keep theirs as they were. Resolving each workspace again under `--locked` fails if its lockfile would change, and reads only the registry index, not the packages' sources. The assignment, unlike a `for` list, stops the step if `git ls-files` fails, and the test if it finds nothing.
+          lockfiles=$(git ls-files ':(glob)**/Cargo.lock' ':(exclude,glob)benchmarks/**/results/**')
+          test -n "$lockfiles"
+          for lockfile in $lockfiles; do
+            if ! cargo update --workspace --locked --manifest-path "$(dirname "$lockfile")/Cargo.toml"; then
+              echo "$lockfile is out of date; regenerate it." >&2
+              exit 1
+            fi
+          done
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Check API documentation
         env:
