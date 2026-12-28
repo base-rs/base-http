@@ -353,12 +353,12 @@ impl<'a> Message<'a> {
     }
 }
 
-/// A received close frame's code and reason.
+/// A close frame's code and reason, as received, or built to send a close.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloseFrame<'a> {
-    /// Why the peer is closing.
+    /// Why the connection is closing.
     pub code: CloseCode,
-    /// The peer's explanation, possibly empty.
+    /// An explanation, possibly empty.
     pub reason: &'a str,
 }
 

@@ -45,6 +45,7 @@ pub enum Event<'a> {
 /// frame or one that ends within a character, so that the ends of frames and
 /// messages are reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Data<'a> {
     /// The piece's bytes, or its text. Checked text pieces are whole
     /// characters: a character split between reads or frames joins the next

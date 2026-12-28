@@ -33,6 +33,7 @@ pub type ClientWebSocket<'scope, 'c, C> =
     WebSocket<'c, StreamingResponseBody<'scope>, RequestBodyWriter<'scope>, C>;
 
 /// A WebSocket [`connect`] opened, with the server's response.
+#[non_exhaustive]
 pub struct Connected<'scope, 'c, C: ?Sized> {
     /// The session.
     pub websocket: ClientWebSocket<'scope, 'c, C>,

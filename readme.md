@@ -12,6 +12,8 @@ cargo add base-http
 
 Add `base-http-client` or `base-http-server` for the client and server, which speak HTTP/1 and, with their `http2` feature, HTTP/2. Either encrypts through base-endpoint's TLS traits, so it takes base-endpoint's default `tls::Connector` or `tls::Acceptor`, or any other implementation. Those two need a direct dependency on base-endpoint with its `tls` feature, `cargo add base-endpoint --features tls`; build them from a `tls::Configuration` with `tls::Connector::new(&configuration)?` or `tls::Acceptor::new(&configuration)?`, or through the other constructors base-endpoint documents. Add `base-http-content` to read request bodies into forms declared with [`base-web-content`](https://github.com/base-rs/base-web-content), streaming uploads to storage.
 
+Add `base-http-websocket` for WebSockets ([RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html)) over HTTP/1: a server accepts one in its handler with `server::accept`, and a client opens one with `client::connect`, behind the crate's `client` feature.
+
 Messages carry public metadata and an arbitrary body owner, and body mapping preserves the metadata:
 
 ```rust
