@@ -944,9 +944,10 @@ fn a_pool_whose_slots_are_held_is_used_again_rather_than_built_beside() {
             assert_eq!(probe.drop_count, 0, "{probe:?}");
         }
         assert!(driver.probe().hold_count >= 16);
-        // With no bulk read, each look that finds the slots held doubles the
-        // wait for the next, from 500 ms after the last: in 100 ms steps,
-        // the looks come at steps 3, 8, 18 and 38.
+        // With no bulk read, the first look comes 250 ms after the last
+        // period's, and each look that finds the slots held doubles the wait
+        // for the next: in 100 ms steps, the looks come at steps 3, 8, 18
+        // and 38.
         let mut looks = Vec::new();
         for step in 1..=40 {
             let before = driver.probe().hold_count;
