@@ -1,5 +1,23 @@
 # Releases
 
+## v0.8.0
+
+**Breaking changes**
+
+- the server's `Endpoint` and `Server` gain a security type parameter, `Endpoint<Socket, Security = Plaintext>` and `Server<'h, H, Socket, Security = Plaintext>`, and `Endpoint::with_tls` now takes a provider-neutral acceptor and returns `Endpoint<Socket, Tls<A>>`, instead of taking an `Arc<rustls::ServerConfig>` and returning `Self`. Pass `base_endpoint::tls::Acceptor::new(&configuration)?`, or `Acceptor::from_rustls(config)` with base-endpoint's `rustls` feature. Plaintext code that names `Endpoint<Socket>` or `Server<'h, H, Socket>` is unchanged; code that assigned `endpoint = endpoint.with_tls(..)` in one branch now runs the server in each branch, and code generic over the security names the sealed `SecurityFor<S>`. ([#145](https://github.com/base-rs/base-http/pull/145))
+- `serve_tls_connection` is generic over the connection, `C: TlsDuplex<S, Transport = S::Socket>`, instead of taking a `base_endpoint::tls::rustls::RustlsConnection<S::Socket>`; pass base-endpoint 0.8's `tls::Connection`, which `Acceptor` yields. Callers that name its type parameters add `C`. ([#145](https://github.com/base-rs/base-http/pull/145))
+- the client's `Endpoint` gains a security type parameter, `Endpoint<Security = Plaintext>`, and `Endpoint::with_tls(connector, server_name)` now takes a provider-neutral connector and returns `Endpoint<Tls<C>>`, instead of taking an `Arc<rustls::ClientConfig>` and returning `Self`. Pass `base_endpoint::tls::Connector::new(&configuration)?`, or `Connector::from_rustls(config)` with base-endpoint's `rustls` feature. To choose http or https at runtime, use `with_optional_tls(Option<Tls<C>>)` with `Tls::new(connector, server_name)`. `Client::new` gains the endpoint's security as a type parameter, `Sec: SecurityFor<S>`, for callers that name its type parameters. ([#145](https://github.com/base-rs/base-http/pull/145))
+- the client's `Endpoint` has a private security field, so the struct literal `Endpoint { address, authority }`, which compiled without the `rustls` feature, no longer compiles; use `Endpoint::new(address)` and then set `authority`. ([#145](https://github.com/base-rs/base-http/pull/145))
+- `Client::endpoint()` is replaced by `Client::address()`, `Client::authority()` and `Client::scheme()`, since `Client` keeps no endpoint type. ([#145](https://github.com/base-rs/base-http/pull/145))
+- the `rustls` features of base-http-server and base-http-client are removed, along with their rustls dependencies; enable base-endpoint's `tls` feature (or `rustls`, for rustls's own types) in your own manifest instead. Those dependencies also enabled rustls's `ring` feature, so a crate that relied on it through feature unification must enable it itself. ([#145](https://github.com/base-rs/base-http/pull/145))
+- base-http1, base-http-server and base-http-client now require base-endpoint 0.8, whose stream traits, TLS types and traits appear in their signatures; see base-endpoint 0.8's release notes for its own renames. Its `tls` feature encrypts with aws-lc-rs, built from C sources by aws-lc-sys, rather than the ring provider that base-http's old features enabled, unless the application installs a process-default provider or passes its own through `from_rustls`. ([#145](https://github.com/base-rs/base-http/pull/145))
+- the server's and the client's `Error` each gain an `Alpn` variant, for a TLS acceptor or connector that refuses the enabled protocols' ALPN identifiers, with the acceptor's or connector's reason as its source: the server closes its listener and `Server::run` returns it, and `Client::new` returns it. base-http's own protocols' identifiers are always accepted, so only a custom acceptor or connector, or an enabled list too long for ALPN, reaches it. ([#145](https://github.com/base-rs/base-http/pull/145))
+
+**Changes**
+
+- Add the HPACK conformance suite, `base-http-hpack-conformance`: the whole of hpack-test-case and RFC 7541's cases, run against `base-http-hpack`, with a check that its crate stays within crates.io's size limit. ([#146](https://github.com/base-rs/base-http/pull/146))
+- Reach TLS through base-endpoint 0.8's provider-neutral traits. ([#145](https://github.com/base-rs/base-http/pull/145))
+
 ## v0.7.0
 
 **Breaking changes**

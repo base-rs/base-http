@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "base-http"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "arrayvec",
  "base-buffer",
@@ -131,14 +131,14 @@ dependencies = [
 
 [[package]]
 name = "base-http-protocol"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base-http1",
 ]
 
 [[package]]
 name = "base-http-server"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base-buffer",
  "base-endpoint",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "base-http1"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base-buffer",
  "base-endpoint",

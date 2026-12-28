@@ -1,6 +1,6 @@
 [package]
 name = "base-http-client"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -11,10 +11,10 @@ keywords = ["http", "client", "pool", "tls"]
 categories = ["web-programming::http-client", "network-programming"]
 
 [dependencies]
-base-http-protocol = { version = "0.7.0", path = "../protocol" }
+base-http-protocol = { version = "0.8.0", path = "../protocol" }
 base-endpoint = "0.8.0"
-base-http = { version = "0.7.0", path = "../.." }
-base-http1 = { version = "0.7.0", path = "../http1" }
+base-http = { version = "0.8.0", path = "../.." }
+base-http1 = { version = "0.8.0", path = "../http1" }
 base-pool = "0.9.0"
 base-buffer = "0.5"
 base-scheduler = "0.9.0"
@@ -27,7 +27,7 @@ futures-util = { version = "0.3.31", default-features = false, features = ["allo
 [dev-dependencies]
 base-endpoint = { version = "0.8.0", features = ["rustls"] }
 base-http-fixtures = { path = "../fixtures" }
-base-http-server = { version = "0.7.0", path = "../server" }
+base-http-server = { version = "0.8.0", path = "../server" }
 base-scheduler-native = "0.9.0"
 futures-lite = "2.6.1"
 rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs", "pem"] }
