@@ -1,8 +1,10 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-// A server scripted from the sans-I/O HTTP/2 connection.
+// A server scripted from the sans-I/O HTTP/2 connection, named by its path so
+// that the `allocations` target, which includes this file by its path, finds it.
 #[cfg(feature = "http2")]
+#[path = "support/http2.rs"]
 pub mod http2;
 
 use base_http_client::{Client, Endpoint, Options, SecurityFor};

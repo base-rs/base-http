@@ -300,7 +300,11 @@ fn fixed_length_errors_retire_instead_of_replaying_partial_writes() {
             metadata.path = Some("/".into());
             metadata.content_length = Some(length);
             let mut request = client.open_request(metadata, &cancel).await.unwrap();
-            let result = request.write_all(bytes, &cancel).await;
+            let mut buffer = BufferList::from(bytes.to_vec());
+            let result = request.write(&mut buffer, None, &cancel).await;
+            // Sent or failed, the write leaves the buffer empty: what a
+            // failed write did not send is discarded.
+            assert!(buffer.is_empty());
             if result.is_ok() {
                 assert!(request.finish(&cancel).await.is_err());
             } else {
@@ -737,6 +741,8 @@ fn dropping_a_pending_direct_write_retires_the_connection() {
         let mut writing = Box::pin(request.write(&mut data, None, &cancel));
         assert!(poll_once(&mut writing).await.is_none());
         drop(writing);
+        // What the dropped write did not send is discarded with the output.
+        assert!(data.is_empty());
         drop(request);
         ready.send(()).unwrap();
         assert!(

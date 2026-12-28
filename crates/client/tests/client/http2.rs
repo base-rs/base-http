@@ -210,6 +210,7 @@ fn closing_the_output_ends_the_stream_and_the_response_follows() {
         let mut data = BufferList::new();
         data.extend(b"x");
         let error = request.write(&mut data, None, &never).await.unwrap_err();
+        assert!(data.is_empty());
         let chain = crate::support::chain(&error);
         assert!(
             chain

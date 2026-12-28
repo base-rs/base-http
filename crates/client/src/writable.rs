@@ -11,7 +11,7 @@ use crate::{
     driver::{CancelOnDrop, Pending, checked, lock},
     observer::{Interim, Observer},
     reuse::{Cache, Entry, Recycle, Reused},
-    sink::{BoxedWrite, IdleOwner, Owner, owned_sink},
+    sink::{IdleOwner, Owner, owned_sink},
 };
 use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
@@ -37,29 +37,17 @@ use std::{
 trait Push: Sink<Cancellation, Error = Error> + IdleOwner + Recycle {}
 impl<T: Sink<Cancellation, Error = Error> + IdleOwner + Recycle> Push for T {}
 
-/// The request writer a sink owns, with the buffer `call`'s upload writes from
-/// and the end, when its data is the body's last: filled while the sink is idle, and moved into
-/// the write, so that a write in progress keeps its data and the end however
-/// its caller's future is dropped. An imperative write instead sends from its
-/// caller's buffer, through [`Owner::write_from`].
+/// The request writer a sink owns, with the buffer its writes send and the
+/// end, when its data is the body's last: filled while the sink is idle, by
+/// `call`'s upload or with an imperative write's buffer, and moved into the
+/// write, so that a write in progress keeps its data and the end however its
+/// caller's future is dropped.
 struct Writer<'scope, W> {
     output: Return<'scope, RequestWriter<W>>,
     buffer: BufferList,
     end: Option<End>,
     /// The client's lifetime, checked around each write.
     lifetime: Cancellation,
-}
-
-impl<W: WritableStream> Writer<'_, W> {
-    // Write the caller's `buffer`, then `end`.
-    async fn write(
-        &mut self,
-        buffer: &mut BufferList,
-        end: Option<End>,
-        cancellation: &Cancellation,
-    ) -> Result<(), Error> {
-        send(&mut self.output, &self.lifetime, buffer, end, cancellation).await
-    }
 }
 
 // Write `buffer`, then `end`, checking the client's lifetime and the write's
@@ -113,14 +101,6 @@ pub(crate) fn is_transport(error: &base_http1::Error) -> bool {
 impl<W: WritableStream> Owner for Writer<'_, W> {
     fn upload(&mut self) -> (&mut BufferList, &mut Option<End>) {
         (&mut self.buffer, &mut self.end)
-    }
-    fn write_from<'a>(
-        &'a mut self,
-        buffer: &'a mut BufferList,
-        end: Option<End>,
-        cancellation: &'a Cancellation,
-    ) -> BoxedWrite<'a> {
-        Box::pin(self.write(buffer, end, cancellation))
     }
 }
 /// A response's input: its head read first, then its body, whose reads are
@@ -563,8 +543,8 @@ impl<'scope> RequestBodyWriter<'scope> {
     /// Write all of the buffer's data, advancing the buffer, and finish the
     /// request when `end` is given, with its trailers. The data is sent
     /// from the caller's buffer, with its chunk's framing in one vectored
-    /// write. A write that is cancelled or dropped, or fails for the
-    /// exchange's own reasons, abandons the exchange. One whose transport
+    /// write, which allocates nothing. A write that is cancelled or dropped,
+    /// or fails for the exchange's own reasons, abandons the exchange. One whose transport
     /// fails, or whose stream the peer resets or whose connection ends, ends
     /// the output instead and leaves the response to be read, as a server
     /// may answer before the request is complete (RFC 9110 §7.5); later
@@ -576,6 +556,8 @@ impl<'scope> RequestBodyWriter<'scope> {
     /// response that says its server closes the connection, although the
     /// request would have kept it (RFC 9112 §9.5), even for a write already
     /// waiting, and the connection's session then ends its sending side.
+    /// Once started, a write that fails or is dropped leaves the buffer
+    /// empty: what it did not send is discarded with the output.
     pub async fn write(
         &mut self,
         buffer: &mut BufferList,
@@ -614,29 +596,38 @@ impl<'scope> RequestBodyWriter<'scope> {
             .as_mut()
             .expect("unended output retains its sink until the exchange is cancelled");
         // Each write returns once it is sent, and one that fails or is
-        // dropped takes the sink, so the sink is idle. The data is sent from
-        // the caller's buffer, through one boxed write, as an erased body's
-        // reads are.
+        // dropped takes the sink, so the sink is idle. The caller's buffer is
+        // exchanged for the idle owner's, which is empty, and sent by the
+        // sink's write in place, so that a write allocates nothing; the
+        // caller has its buffer back, emptied, once the write is sent.
+        let (upload, slot) = sink.idle_owner().upload();
+        debug_assert!(upload.is_empty() && slot.is_none());
+        std::mem::swap(upload, buffer);
+        *slot = end;
+        sink.start_send_unpin(cancellation.clone())
+            .expect("an idle sink accepts a write");
         let written = guard
             .exchange
-            .unless_rest_declined(sink.idle_owner().write_from(buffer, end, cancellation))
+            .unless_rest_declined(std::future::poll_fn(|cx| sink.poll_flush_unpin(cx)))
             .await;
         let Some(result) = written else {
             // The server declined the rest: the write is dropped unfinished,
-            // which does not cancel the exchange, and what it did not send is
-            // discarded.
+            // with the sink, which does not cancel the exchange, and what it
+            // did not send is discarded.
             drop(guard);
-            buffer.clear();
             self.cease();
             return Ok(());
         };
-        if let Err(error) = result {
-            drop(guard);
-            if self.exchange.is_failed() {
-                self.ended = true;
-                self.completion = Some(Err(error.clone()));
+        match result {
+            Ok(()) => std::mem::swap(sink.idle_owner().upload().0, buffer),
+            Err(error) => {
+                drop(guard);
+                if self.exchange.is_failed() {
+                    self.ended = true;
+                    self.completion = Some(Err(error.clone()));
+                }
+                return Err(error);
             }
-            return Err(error);
         }
         guard.armed = false;
         drop(guard);
