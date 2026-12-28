@@ -104,6 +104,14 @@ fn requests_map_into_metadata() {
         let head = check(Kind::Request, &fields, false).unwrap();
         assert!(head.contains(&format!("Method(\"{method}\")")), "{head}");
     }
+    // A scheme other than the two matched as bytes is taken as text, which
+    // the scheme lowercases.
+    for (scheme, taken) in [("HTTPS", "https"), ("ftp", "ftp")] {
+        let mut fields = request(&[]);
+        fields[1].1 = scheme;
+        let head = check(Kind::Request, &fields, false).unwrap();
+        assert!(head.contains(&format!("Scheme(\"{taken}\")")), "{head}");
+    }
 }
 
 #[test]
@@ -291,11 +299,21 @@ fn malformed_requests() {
 #[test]
 fn values_that_are_not_text() {
     let cases: &[(&[u8], &str)] = &[
+        (b":authority", "pseudo-header field is not text"),
+        (b":method", "pseudo-header field is not text"),
         (b":path", "pseudo-header field is not text"),
+        (b":protocol", "pseudo-header field is not text"),
+        (b":scheme", "pseudo-header field is not text"),
         (b"host", "host is not text"),
     ];
     for (name, reason) in cases {
-        let mut fields: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":scheme", b"https")];
+        // The request carries the other fields it needs, but no second copy
+        // of the one tested.
+        let others: [(&[u8], &[u8]); 2] = [(b":method", b"GET"), (b":scheme", b"https")];
+        let mut fields: Vec<(&[u8], &[u8])> = others
+            .into_iter()
+            .filter(|(other, _)| other != name)
+            .collect();
         fields.push((name, b"\xff"));
         assert_eq!(
             decode(Kind::Request, &literal_block(&fields), false),

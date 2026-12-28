@@ -34,6 +34,34 @@ fn finds_every_entry_exactly() {
 }
 
 #[test]
+fn matches_values_exactly_as_the_table_does() {
+    // Every name with every value in the table, each value one byte shorter
+    // and one longer, the empty value and one in no entry: the exact match is
+    // the first entry with both, by linear search.
+    let mut values: Vec<String> = vec![String::new(), "x".to_string()];
+    for (_, value) in STATIC_TABLE {
+        values.push(value.to_string());
+        if let Some(shorter) = value.get(..value.len().saturating_sub(1)) {
+            values.push(shorter.to_string());
+        }
+        values.push(format!("{value}x"));
+    }
+    for (name, _) in STATIC_TABLE {
+        for value in &values {
+            let exact = STATIC_TABLE
+                .iter()
+                .position(|entry| *entry == (name, value.as_str()))
+                .map(|position| position + 1);
+            assert_eq!(
+                find(name.as_bytes(), value.as_bytes()).unwrap().exact,
+                exact,
+                "{name}: {value}"
+            );
+        }
+    }
+}
+
+#[test]
 fn finds_names_with_other_values() {
     for (name, _) in STATIC_TABLE {
         let found = find(name.as_bytes(), b"other").unwrap();
@@ -44,26 +72,6 @@ fn finds_names_with_other_values() {
                 exact: None
             }
         );
-    }
-}
-
-#[test]
-fn values_counts_each_run_of_one_name() {
-    let mut index = 1;
-    while index <= STATIC_TABLE_LEN {
-        let run = values(index);
-        let name = STATIC_TABLE[index - 1].0;
-        assert!(
-            STATIC_TABLE[index - 1..index - 1 + run]
-                .iter()
-                .all(|entry| entry.0 == name)
-        );
-        assert!(
-            STATIC_TABLE
-                .get(index - 1 + run)
-                .is_none_or(|entry| entry.0 != name)
-        );
-        index += run;
     }
 }
 

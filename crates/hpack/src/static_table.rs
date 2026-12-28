@@ -86,131 +86,150 @@ pub(crate) struct TableMatch {
 
 /// Finds the static table entries matching `name` and `value`.
 ///
-/// The name is dispatched on its length and first byte before the few candidates are compared, without hashing, as the HTTP/2 requirements for static table indices require.
+/// The name is dispatched on its length and first byte before the few candidates are compared, without hashing, as the HTTP/2 requirements for static table indices require. Every comparison is with a constant whose size the compiler knows, which it compares inline, so that its cost does not depend on where the table's text is placed.
 pub(crate) fn find(name: &[u8], value: &[u8]) -> Option<TableMatch> {
     let index = name_index(name)?;
-    let exact =
-        (index..index + values(index)).find(|&index| STATIC_TABLE[index - 1].1.as_bytes() == value);
-    Some(TableMatch { name: index, exact })
+    Some(TableMatch {
+        name: index,
+        exact: exact_index(index, value),
+    })
 }
 
-/// The number of consecutive entries, starting at `index`, that share its name.
-fn values(index: usize) -> usize {
-    match index {
-        // `:method`, `:path` and `:scheme`.
-        2 | 4 | 6 => 2,
-        // `:status`.
-        8 => 7,
-        _ => 1,
+/// Finds the entry whose value is `value` among those sharing the name of the entry at `index`, the first with that name. The names with several values, and `accept-encoding`, compare `value` with each of their values; every other entry's value is empty.
+fn exact_index(index: usize, value: &[u8]) -> Option<usize> {
+    match (index, value) {
+        (2, b"GET") => Some(2),
+        (2, b"POST") => Some(3),
+        (4, b"/") => Some(4),
+        (4, b"/index.html") => Some(5),
+        (6, b"http") => Some(6),
+        (6, b"https") => Some(7),
+        (8, b"200") => Some(8),
+        (8, b"204") => Some(9),
+        (8, b"206") => Some(10),
+        (8, b"304") => Some(11),
+        (8, b"400") => Some(12),
+        (8, b"404") => Some(13),
+        (8, b"500") => Some(14),
+        (16, b"gzip, deflate") => Some(16),
+        (2 | 4 | 6 | 8 | 16, _) => None,
+        (_, b"") => Some(index),
+        _ => None,
     }
 }
 
-/// The first index of the entry named `name`, among `candidates`.
-fn one_of(name: &[u8], candidates: &[usize]) -> Option<usize> {
-    candidates
-        .iter()
-        .copied()
-        .find(|&index| STATIC_TABLE[index - 1].0.as_bytes() == name)
+/// The first of the entries at the indices given whose name is `name`: each compared with a constant, the entry's name, so that the compiler compares it inline rather than calling `bcmp` with a size it learns only as it runs.
+macro_rules! one_of {
+    ($name:expr, $($index:literal),+) => {
+        'found: {
+            $(
+                if $name == const { STATIC_TABLE[$index - 1].0.as_bytes() } {
+                    break 'found Some($index);
+                }
+            )+
+            None
+        }
+    };
 }
 
 /// The first index of the entry named `name`.
 fn name_index(name: &[u8]) -> Option<usize> {
     match name.len() {
         3 => match name[0] {
-            b'a' => one_of(name, &[21]),
-            b'v' => one_of(name, &[60]),
+            b'a' => one_of!(name, 21),
+            b'v' => one_of!(name, 60),
             _ => None,
         },
         4 => match name[0] {
-            b'd' => one_of(name, &[33]),
-            b'e' => one_of(name, &[34]),
-            b'f' => one_of(name, &[37]),
-            b'h' => one_of(name, &[38]),
-            b'l' => one_of(name, &[45]),
-            b'v' => one_of(name, &[59]),
+            b'd' => one_of!(name, 33),
+            b'e' => one_of!(name, 34),
+            b'f' => one_of!(name, 37),
+            b'h' => one_of!(name, 38),
+            b'l' => one_of!(name, 45),
+            b'v' => one_of!(name, 59),
             _ => None,
         },
         5 => match name[0] {
-            b':' => one_of(name, &[4]),
-            b'a' => one_of(name, &[22]),
-            b'r' => one_of(name, &[50]),
+            b':' => one_of!(name, 4),
+            b'a' => one_of!(name, 22),
+            b'r' => one_of!(name, 50),
             _ => None,
         },
         6 => match name[0] {
-            b'a' => one_of(name, &[19]),
-            b'c' => one_of(name, &[32]),
-            b'e' => one_of(name, &[35]),
-            b's' => one_of(name, &[54]),
+            b'a' => one_of!(name, 19),
+            b'c' => one_of!(name, 32),
+            b'e' => one_of!(name, 35),
+            b's' => one_of!(name, 54),
             _ => None,
         },
         7 => match name[0] {
-            b':' => one_of(name, &[2, 6, 8]),
-            b'e' => one_of(name, &[36]),
-            b'r' => one_of(name, &[51, 52]),
+            b':' => one_of!(name, 2, 6, 8),
+            b'e' => one_of!(name, 36),
+            b'r' => one_of!(name, 51, 52),
             _ => None,
         },
         8 => match name[0] {
-            b'i' => one_of(name, &[39, 42]),
-            b'l' => one_of(name, &[46]),
+            b'i' => one_of!(name, 39, 42),
+            b'l' => one_of!(name, 46),
             _ => None,
         },
         10 => match name[0] {
-            b':' => one_of(name, &[1]),
-            b's' => one_of(name, &[55]),
-            b'u' => one_of(name, &[58]),
+            b':' => one_of!(name, 1),
+            b's' => one_of!(name, 55),
+            b'u' => one_of!(name, 58),
             _ => None,
         },
         11 => match name[0] {
-            b'r' => one_of(name, &[53]),
+            b'r' => one_of!(name, 53),
             _ => None,
         },
         12 => match name[0] {
-            b'c' => one_of(name, &[31]),
-            b'm' => one_of(name, &[47]),
+            b'c' => one_of!(name, 31),
+            b'm' => one_of!(name, 47),
             _ => None,
         },
         13 => match name[0] {
-            b'a' => one_of(name, &[18, 23]),
-            b'c' => one_of(name, &[24, 30]),
-            b'i' => one_of(name, &[41]),
-            b'l' => one_of(name, &[44]),
+            b'a' => one_of!(name, 18, 23),
+            b'c' => one_of!(name, 24, 30),
+            b'i' => one_of!(name, 41),
+            b'l' => one_of!(name, 44),
             _ => None,
         },
         14 => match name[0] {
-            b'a' => one_of(name, &[15]),
-            b'c' => one_of(name, &[28]),
+            b'a' => one_of!(name, 15),
+            b'c' => one_of!(name, 28),
             _ => None,
         },
         15 => match name[0] {
-            b'a' => one_of(name, &[16, 17]),
+            b'a' => one_of!(name, 16, 17),
             _ => None,
         },
         16 => match name[0] {
-            b'c' => one_of(name, &[26, 27, 29]),
-            b'w' => one_of(name, &[61]),
+            b'c' => one_of!(name, 26, 27, 29),
+            b'w' => one_of!(name, 61),
             _ => None,
         },
         17 => match name[0] {
-            b'i' => one_of(name, &[40]),
-            b't' => one_of(name, &[57]),
+            b'i' => one_of!(name, 40),
+            b't' => one_of!(name, 57),
             _ => None,
         },
         18 => match name[0] {
-            b'p' => one_of(name, &[48]),
+            b'p' => one_of!(name, 48),
             _ => None,
         },
         19 => match name[0] {
-            b'c' => one_of(name, &[25]),
-            b'i' => one_of(name, &[43]),
-            b'p' => one_of(name, &[49]),
+            b'c' => one_of!(name, 25),
+            b'i' => one_of!(name, 43),
+            b'p' => one_of!(name, 49),
             _ => None,
         },
         25 => match name[0] {
-            b's' => one_of(name, &[56]),
+            b's' => one_of!(name, 56),
             _ => None,
         },
         27 => match name[0] {
-            b'a' => one_of(name, &[20]),
+            b'a' => one_of!(name, 20),
             _ => None,
         },
         _ => None,
