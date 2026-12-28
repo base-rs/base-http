@@ -115,7 +115,7 @@ flowchart TD
     SERVER --> IO
     IO -. optional .-> TLS[base-endpoint: TLS]
     TLS --> RUSTLS[rustls]
-    QUIC --> RUSTLS
+    QUIC --> TLS
     QUIC --> SCHED
     QUIC --> WIRE[base-quic-wire]
     ROUTER[base-quic-router] --> WIRE
@@ -367,7 +367,7 @@ Drive transport I/O directly through scheduler capabilities and retain ownership
 
 Preserve the same semantic messages, body contracts and multiplex selection boundary. Do not route HTTP/3 through the TCP byte-stream abstraction. QUIC supplies streams, transport credit, packet processing and timers; HTTP/3 also needs its control streams and QPACK. [RFC 9114](https://www.rfc-editor.org/rfc/rfc9114.html).
 
-The reviewed Ruby implementation wraps native ngtcp2/nghttp3. Implement the transport in `base-quic` and the HTTP mapping in `base-http3`. The QUIC crate owns transport state, reliable streams, acknowledgments/loss recovery, congestion/flow control, packet protection and lifecycle. Keep its protocol core driven by explicit packet/time inputs, with a scheduler-driven UDP/timer owner alongside it. Use rustls's QUIC handshake/key interface. The TLS byte-stream driver, currently in `base-endpoint::tls`, remains a separate path.
+The reviewed Ruby implementation wraps native ngtcp2/nghttp3. Implement the transport in `base-quic` and the HTTP mapping in `base-http3`. The QUIC crate owns transport state, reliable streams, acknowledgments/loss recovery, congestion/flow control, packet protection and lifecycle. Keep its protocol core driven by explicit packet/time inputs, with a scheduler-driven UDP/timer owner alongside it. Reach TLS through `base_endpoint::tls::quic`, which the default provider implements with rustls's QUIC handshake and keys. The TLS byte-stream driver, currently in `base-endpoint::tls`, remains a separate path.
 
 The [component evaluation](components.md) retains `quinn-proto`, ngtcp2 and quiche as implementation references and interoperability peers. Loss recovery and congestion control are implemented natively from RFC 9002, without copied code, as the [QUIC requirements](http3.md#quic-transport-core-and-driver) describe. Settle packet-buffer ownership, connection routing/migration, shutdown and the relevant `Send`/driver contracts through the native QUIC implementation. This is an independently scoped transport project rather than a small HTTP/3 adapter.
 
