@@ -6,16 +6,16 @@ The suite ports Autobahn's sections 1 to 10, 12 and 13, and keeps Autobahn's num
 
 ## Install the runner
 
-The runner is the crate's binary, behind its `runner` feature, and its `tls` feature for a server at a `wss://` URL, as `--features runner,tls`, which builds rustls with aws-lc-rs. The crate is not yet published; until it is, install it from a checkout of base-http:
-
-```sh
-cargo install --locked --path crates/websocket-conformance --features runner
-```
-
-Once it is published:
+The runner is the crate's binary, behind its `runner` feature, and its `tls` feature for a server at a `wss://` URL, as `--features runner,tls`, which builds rustls with aws-lc-rs. Install it from crates.io:
 
 ```sh
 cargo install --locked base-http-websocket-conformance --features runner
+```
+
+or from a checkout of base-http:
+
+```sh
+cargo install --locked --path crates/websocket-conformance --features runner
 ```
 
 `base-http-websocket-conformance list` prints every case with its identifier, its Autobahn number, the requirement it checks and its steps.

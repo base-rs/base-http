@@ -44,7 +44,7 @@ The high-level client currently uses a resolved `AddressEndpoint`. `Endpoint::wi
 
 **Scope:** the public interfaces, dependencies and features of base-http-server and base-http-client, and their connection paths.
 
-**Validation:** inspect both crates' `[dependencies]` and features. A crate can only name a type of a crate it depends on, so CI lists the published crates' normal and build dependencies with every feature and for every target and fails when they include rustls, ring, aws-lc-rs, aws-lc-sys, openssl or native-tls, directly or through base-endpoint's `rustls` feature. base-endpoint always depends on rustls-pki-types, which it uses privately; review the public signatures for that crate's types. Tests serve and dial through base-endpoint's default implementation and through `from_rustls` with independent rustls peers, and cover refused ALPN protocols on both sides.
+**Validation:** inspect both crates' `[dependencies]` and features. A crate can only name a type of a crate it depends on, so CI lists the published crates' normal and build dependencies with every feature and for every target and fails when they include rustls, ring, aws-lc-rs, aws-lc-sys, openssl or native-tls, directly or through base-endpoint's `rustls` feature. The WebSocket conformance suite is excepted: it is a test tool, whose runner's optional TLS, for a server under test at a `wss://` URL, is not one of base-http's standard interfaces. base-endpoint always depends on rustls-pki-types, which it uses privately; review the public signatures for that crate's types. Tests serve and dial through base-endpoint's default implementation and through `from_rustls` with independent rustls peers, and cover refused ALPN protocols on both sides.
 
 ## TLS progress over a socket
 
