@@ -38,6 +38,9 @@ dependencies = [
  "base-buffer",
  "base-http",
  "base-scheduler",
+ "event-listener",
+ "getrandom",
+ "sha1_smol",
  "tungstenite",
 ]
 
@@ -214,6 +217,12 @@ name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "shlex"

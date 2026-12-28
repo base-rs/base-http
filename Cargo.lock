@@ -457,8 +457,15 @@ version = "0.0.0"
 dependencies = [
  "base-buffer",
  "base-http",
+ "base-http-client",
+ "base-http-fixtures",
+ "base-http-server",
  "base-scheduler",
+ "base-scheduler-native",
+ "event-listener",
  "futures-lite",
+ "getrandom 0.4.3",
+ "sha1_smol",
  "tungstenite",
 ]
 
@@ -1684,6 +1691,12 @@ checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
 ]
+
+[[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "sha2"

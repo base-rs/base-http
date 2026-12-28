@@ -57,6 +57,62 @@ FANOUT_CASE=shared/65536/256 taskset -c 3 target/release/fanout 1
 FANOUT_VIA=http1 taskset -c 3 target/release/fanout 1
 ```
 
+## Send
+
+`send` measures a client session's sending of borrowed binary messages of 125 bytes, 16 KiB and 1 MiB, each copied into the output's buffer and the copy masked in place, as RFC 6455 §5.3 requires of a client, to an output that takes whatever it is given at once: with the session's `send` (**unsplit**) and with a duplex run's sender (**duplex**). Each case runs in a process of its own and prints nanoseconds per message; with `SEND_MESSAGES=n` it sends exactly `n` messages, so that two counts of `perf stat -e instructions:u`, at `n` and `2n`, give the instructions per message:
+
+```sh
+cargo build --release --locked --bin send
+taskset -c 3 target/release/send 0.5
+SEND_CASE=unsplit/125 SEND_MESSAGES=200000 taskset -c 3 perf stat -e instructions:u target/release/send
+```
+
+## Results: send, local, 2026-12-28
+
+Ryzen 9 9950X3D, CPU 3, the median of 5 rounds alternating the two builds: user instructions and nanoseconds per message. [`results/send-20261228/masked-copy.patch`](results/send-20261228/masked-copy.patch) masks each payload straight into the buffer's spare room, a piece at a time as `spare_up_to` offers it, in one pass, in place of copying it with `extend` and masking the copy in place. It is not slower by the clock, but it costs 40 to 88 more instructions at 125 bytes, for `spare_up_to` and `filled` around each piece, and gains nothing at 16 KiB or 1 MiB, where copying and then masking in place, from the cache, costs as much as the single pass. So it is not applied. The rounds are in [`results/send-20261228`](results/send-20261228).
+
+| Case | Instructions, copy then mask | Instructions, masked copy | ns, copy then mask | ns, masked copy |
+| --- | --- | --- | --- | --- |
+| unsplit/125 | 537 | 577 | 29.5 | 27.4 |
+| unsplit/16384 | 5,722 | 5,722 | 305.8 | 306.8 |
+| unsplit/1048576 | 300,128 | 300,127 | 30,959 | 31,101 |
+| duplex/125 | 1,634 | 1,722 | 143.9 | 143.6 |
+| duplex/16384 | 6,818 | 6,866 | 423.0 | 423.7 |
+| duplex/1048576 | 301,171 | 301,219 | 31,084 | 31,010 |
+
+## Echo
+
+`echo-server` and `echo-load` measure a WebSocket server end to end over loopback TCP: [`src/echo_server.rs`](src/echo_server.rs) runs one of three servers on one thread, each sending every message back as it arrived, and [`src/echo_load.rs`](src/echo_load.rs) is the same client for all of them, a closed loop per connection sending one masked binary message and waiting for its echo, its frames made by hand so that it costs every server the same. **base** is `base-http-websocket`'s session as the switching response's body of base-http-server on base-scheduler-native with one worker, the server spawned onto the worker, keeping each message with `into_owned` and sending it with `send`; **tungstenite** is tokio-tungstenite 0.30 and **fastwebsockets** fastwebsockets 0.10, each on tokio's current-thread runtime. [`echo.py`](echo.py) pins the server to one CPU and the client to two others, interleaves the subjects round by round, and with `--perf` counts the server's CPU time, cycles, instructions, context switches and page faults per message with `perf stat`.
+
+```sh
+cargo build --release --bin echo-server --bin echo-load
+python3 echo.py --rounds 3 --seconds 3 --perf --output results/echo.jsonl
+```
+
+## Results: echo, local, 2026-12-27
+
+Ryzen 9 9950X3D, server on CPU 6, client on CPUs 8 and 9, 3 rounds of 3 seconds, the median of each: the server's cycles per message, and messages per second. The machine was shared, at a load average of 4 to 22, so cycles per message is the measure to compare; messages per second is noisy, fastwebsockets' at 16 bytes and 64 connections most of all. Raw lines are in [`results/echo-20261227/first.jsonl`](results/echo-20261227/first.jsonl).
+
+| Connections | Size | base | tungstenite | fastwebsockets |
+| --- | --- | --- | --- | --- |
+| 1 | 16 | 27.0k, 90k/s | 28.9k, 83k/s | 25.0k, 87k/s |
+| 1 | 125 | 27.6k, 95k/s | 29.1k, 92k/s | 24.9k, 89k/s |
+| 1 | 1024 | 28.5k, 86k/s | 29.9k, 90k/s | 25.5k, 91k/s |
+| 1 | 16384 | 43.2k, 60k/s | 45.1k, 48k/s | 38.6k, 56k/s |
+| 1 | 70000 | 89.9k, 32k/s | 100.1k, 33k/s | 83.7k, 32k/s |
+| 16 | 16 | 18.0k, 297k/s | 22.4k, 239k/s | 17.2k, 312k/s |
+| 16 | 125 | 18.5k, 294k/s | 23.3k, 219k/s | 17.3k, 300k/s |
+| 16 | 1024 | 19.8k, 274k/s | 23.8k, 228k/s | 18.2k, 299k/s |
+| 16 | 16384 | 28.8k, 188k/s | 33.3k, 163k/s | 25.7k, 210k/s |
+| 16 | 70000 | 81.9k, 64k/s | 94.2k, 57k/s | 86.7k, 38k/s |
+| 64 | 16 | 17.7k, 294k/s | 22.7k, 239k/s | 16.5k, 319k/s |
+| 64 | 125 | 18.2k, 301k/s | 23.1k, 227k/s | 16.4k, 319k/s |
+| 64 | 1024 | 18.5k, 284k/s | 22.8k, 231k/s | 17.9k, 305k/s |
+| 64 | 16384 | 28.5k, 189k/s | 32.7k, 162k/s | 25.6k, 203k/s |
+| 64 | 70000 | 81.0k, 65k/s | 87.9k, 59k/s | 79.2k, 65k/s |
+
+Base costs 3 to 12% more cycles per message than fastwebsockets below 70 KB, and within 7% of it either way at 70 KB, and 4 to 22% fewer than tungstenite at every size. Profiles with `perf record` at 16 bytes and 16 connections put 81% of base's cycles in the kernel, against 85% for fastwebsockets, and 12.6% in user space, against 6 to 7%: the difference, about a thousand cycles, is spread over the futures between the session and the socket, the session's read, base-http1's lent lane, the reader, and the server's set of connections, none above 2%; the buffer's operations, `lend_up_to`, `restore_from` and `fill_io_slices`, take 0.45% together. At 70 KB both spend 88% in the kernel, a quarter of it zeroing the pages TCP sends from; base unmasks in 3.5% of its cycles, against fastwebsockets' 5.1%, and pays 1.3% for the fresh storage its input takes for a message when the last one's is still shared out, zeroed by `lend_up_to`, with 0.13 to 0.29 page faults per message, where fastwebsockets has none.
+
 ## Results: `BufferList`, own data anywhere, hana, 2026-12-24
 
 The buffer model's step 1 against `main` 0.5, `main` with only the held branch's WebSocket crate (`mainws`) and the held branch, in [`results/buffer-list-20261224`](results/buffer-list-20261224/readme.md), with four diagnostic runs: of the gathered 125-byte cases, built 16 bytes and the session's misses.

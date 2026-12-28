@@ -73,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        benchmark: [hello, client, bodies]
+        benchmark: [hello, client, bodies, websocket]
     defaults:
       run:
         working-directory: benchmarks/${{ matrix.benchmark }}

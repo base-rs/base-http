@@ -9,8 +9,16 @@
 // read on purpose.
 #![deny(unsafe_code)]
 
+#[cfg(feature = "client")]
+pub mod client;
+mod duplex;
+pub mod server;
 pub mod session;
+mod websocket;
 pub mod wire;
+
+pub use duplex::{Reader, Sender};
+pub use websocket::{Error, Options, WebSocket};
 
 #[cfg(any(test, fuzzing))]
 mod oracle;

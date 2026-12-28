@@ -33,6 +33,7 @@ mod decoder;
 pub(crate) mod encoder;
 mod error;
 mod frame;
+mod handshake;
 mod input;
 mod mask;
 pub(crate) mod message;
@@ -42,12 +43,15 @@ pub use close::{CloseCode, ClosePayload};
 pub use decoder::{Data, Decoder, Event, Payload};
 pub use encoder::{Encoder, FrameHeader};
 pub use error::ProtocolError;
+#[cfg(feature = "client")]
+pub(crate) use handshake::is_token;
+pub use handshake::{Accept, InvalidToken, Key, Tokens, VERSION, tokens};
 pub use input::Input;
 pub use mask::{apply_mask, mask_into};
 pub use message::{Bytes, CloseFrame, Message, OwnedMessage, Sendable, Text};
 
 /// The bytes of a message kept beyond the next read, from base-buffer.
-pub use base_buffer::SharedBuffer;
+pub use base_buffer::{OwnedBuffer, SharedBuffer};
 
 /// Which end of a connection this is. It decides masking: a client masks every
 /// frame it sends and a server none, and each rejects frames masked the other

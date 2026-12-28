@@ -4,6 +4,10 @@
 #[path = "../support/mod.rs"]
 mod shared;
 
+#[path = "../support/echoing.rs"]
+mod echoing;
+
+pub use echoing::{Echoing, open};
 pub use shared::{KEY, frame};
 
 pub const FIN: u8 = 0x80;

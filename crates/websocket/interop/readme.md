@@ -1,0 +1,35 @@
+# Interoperability
+
+Two independent peers exercise Base's WebSocket server and client over HTTP/1, as the [design](../../../design/websocket.md#conformance-interoperability-and-performance-evidence) requires: Python's [`websockets`](https://websockets.readthedocs.io/) and the Ruby [async-websocket](https://github.com/socketry/async-websocket) over Async::HTTP. Each script runs the same cases in both directions:
+
+- as a **client** of [`examples/echo.rs`](../examples/echo.rs), unsplit at `/` and full duplex at `/duplex`;
+- as a **server** for [`examples/autobahn_client.rs`](../examples/autobahn_client.rs), which speaks Autobahn's fuzzingserver URLs (`/getCaseCount`, `/runCase?case=N`, `/updateReports`) and echoes each case's data messages through `connect`, full duplex with `BASE_HTTP_DUPLEX=1`.
+
+The cases: text, including multi-byte characters; binary of 0 bytes to 8 MiB across the length encodings' edges; a message of exactly the 16 MiB limit; fragmented text and binary with a ping between fragments; pings with payloads; 1,000 messages pipelined; 64 MiB each way while reading; closing with 1000 and with an application's 4000; a message over the limit, closed with 1009; invalid UTF-8 text, closed with 1007. As a client, each script also checks subprotocol selection and 64 connections at once. Both peers offer permessage-deflate, which Base declines until WS step 3, so every case also checks that the connection runs uncompressed.
+
+```sh
+cargo build --release --features client --example echo --example autobahn_client
+BASE_HTTP_ADDRESS=127.0.0.1:9101 ../../../target/release/examples/echo &
+
+python3 -m venv /tmp/websockets && /tmp/websockets/bin/pip install websockets
+/tmp/websockets/bin/python websockets_peer.py client ws://127.0.0.1:9101
+ruby async_websocket_peer.rb client http://127.0.0.1:9101
+
+/tmp/websockets/bin/python websockets_peer.py server 127.0.0.1:9102 &
+BASE_HTTP_ADDRESS=127.0.0.1:9102 ../../../target/release/examples/autobahn_client
+ruby async_websocket_peer.rb server http://127.0.0.1:9103 &
+BASE_HTTP_ADDRESS=127.0.0.1:9103 ../../../target/release/examples/autobahn_client
+```
+
+Each case prints one line, and each script exits with the number of failures.
+
+## Results, 2026-12-27
+
+websockets 17.4 on Python 3.14.10, and async-websocket 0.30.1 with protocol-websocket 0.21.2 and io-stream 0.14.0 on Ruby 4.0.5: every case passed in every direction, 26 cases as each client and 11 as each server, against Base's client both unsplit and full duplex.
+
+What the runs found, each fixed and covered by a Rust test:
+
+- **A failed session's close was lost to a reset.** Failing at the header of a frame over the limit, the session sent 1009 and closed while most of the frame was still unread, so TCP reset the connection and the peer read `ECONNRESET` instead of the close. A failed session now lingers, discarding input until the peer ends it, within the close timeout, and ending a switched HTTP/1 output sends the FIN at once, so that a client waiting for the server to close first closes too; without the FIN, both sides waited 10 seconds.
+- **The full-duplex run answered only the latest of several pings,** and **dropped a message queued just before a violation** read in the same chunk. RFC 6455 permits the first, but Autobahn checks both (cases 2.10, and 3.2 to 5.15), and the unsplit session did neither. A ping read while the last pong waits for the writer now waits with it, and a failure's close goes after what is queued.
+
+The Ruby peer bounds its 64 MiB both-ways case to 1 MiB in flight. io-stream flushes the output before every read (`IO::Stream::Readable#fill_read_buffer`), under the lock that a blocked write holds. While its writes wait for Base to read, it can't read either, and Base stops reading once its echoes go unread. So an unbounded transfer deadlocks with any peer that buffers a bounded amount, which is a limit of io-stream, not of the protocol. Python's peer has no such limit.
