@@ -34,6 +34,29 @@ fn finds_every_entry_exactly() {
 }
 
 #[test]
+fn matches_values_exactly_as_the_table_does() {
+    // Every name with every value in the table, and with none: the exact
+    // match is the first entry with both, by linear search.
+    for (name, _) in STATIC_TABLE {
+        for value in STATIC_TABLE
+            .iter()
+            .map(|entry| entry.1)
+            .chain(["", "other"])
+        {
+            let exact = STATIC_TABLE
+                .iter()
+                .position(|entry| *entry == (name, value))
+                .map(|position| position + 1);
+            assert_eq!(
+                find(name.as_bytes(), value.as_bytes()).unwrap().exact,
+                exact,
+                "{name}: {value}"
+            );
+        }
+    }
+}
+
+#[test]
 fn finds_names_with_other_values() {
     for (name, _) in STATIC_TABLE {
         let found = find(name.as_bytes(), b"other").unwrap();

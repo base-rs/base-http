@@ -329,15 +329,15 @@ fn check_value(value: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-// A pseudo-header field's value as text.
+// Return a pseudo-header field's value as text, or why it is not.
 fn text(value: &[u8]) -> Result<&str, &'static str> {
     std::str::from_utf8(value).map_err(|_| "pseudo-header field is not text")
 }
 
-// Common values are matched as bytes, against constants of known length, so
-// that neither validating them as text nor comparing them depends on where
-// they are; such methods and schemes use the shared constants, allocating
-// nothing.
+// The common methods are matched as bytes against constants, whose sizes the
+// compiler knows, so that they are neither validated as text nor compared
+// through a call, and use the shared constants, allocating nothing. Any other
+// method is validated as text, then as a token.
 fn method(value: &[u8]) -> Result<Method, &'static str> {
     Ok(match value {
         b"GET" => Method::GET,
@@ -352,6 +352,8 @@ fn method(value: &[u8]) -> Result<Method, &'static str> {
     })
 }
 
+// The two schemes HTTP defines are matched as the common methods are; any
+// other is validated as text.
 fn scheme(value: &[u8]) -> Result<Scheme, &'static str> {
     Ok(match value {
         b"http" => Scheme::HTTP,
@@ -360,6 +362,8 @@ fn scheme(value: &[u8]) -> Result<Scheme, &'static str> {
     })
 }
 
+// The root path, the static table's common value, is matched as the common
+// methods are; any other is validated as text.
 fn path(value: &[u8]) -> Result<Path, &'static str> {
     Ok(match value {
         b"/" => Path::from("/"),

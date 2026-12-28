@@ -86,7 +86,7 @@ pub(crate) struct TableMatch {
 
 /// Finds the static table entries matching `name` and `value`.
 ///
-/// The name is dispatched on its length and first byte before the few candidates are compared, without hashing, as the HTTP/2 requirements for static table indices require. Every comparison is with a constant of known length, which the compiler compares inline, so that its cost does not depend on where the table's text is placed.
+/// The name is dispatched on its length and first byte before the few candidates are compared, without hashing, as the HTTP/2 requirements for static table indices require. Every comparison is with a constant whose size the compiler knows, which it compares inline, so that its cost does not depend on where the table's text is placed.
 pub(crate) fn find(name: &[u8], value: &[u8]) -> Option<TableMatch> {
     let index = name_index(name)?;
     Some(TableMatch {
@@ -95,7 +95,7 @@ pub(crate) fn find(name: &[u8], value: &[u8]) -> Option<TableMatch> {
     })
 }
 
-/// The index of the entry named as the entry at `index` is, the first with that name, whose value is `value`: the values of the names with several, and of `accept-encoding`, are compared with each; every other entry's value is empty.
+/// Finds the entry whose value is `value` among those sharing the name of the entry at `index`, the first with that name. The names with several values, and `accept-encoding`, compare `value` with each of their values; every other entry's value is empty.
 fn exact_index(index: usize, value: &[u8]) -> Option<usize> {
     match (index, value) {
         (2, b"GET") => Some(2),
@@ -118,7 +118,7 @@ fn exact_index(index: usize, value: &[u8]) -> Option<usize> {
     }
 }
 
-/// The first of the entries at the indices given whose name is `name`: each compared with a constant, the entry's name, so that the compiler compares it inline rather than calling `bcmp` with a length it learns only as it runs.
+/// The first of the entries at the indices given whose name is `name`: each compared with a constant, the entry's name, so that the compiler compares it inline rather than calling `bcmp` with a size it learns only as it runs.
 macro_rules! one_of {
     ($name:expr, $($index:literal),+) => {
         'found: {
