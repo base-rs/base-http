@@ -11,8 +11,6 @@ readme = "readme.md"
 keywords = ["websocket", "conformance", "rfc6455", "autobahn"]
 categories = ["web-programming::websocket", "development-tools::testing"]
 include = ["src/**", "data/**", "context/**", "scripts/cases.py", "Cargo.toml", "readme.md", "license.md", "license-autobahn.md"]
-# Unpublished until base-http-websocket is published.
-publish = false
 
 [package.metadata.conformance]
 # The suite is its own reference model: it never reaches an implementation of any Base protocol.

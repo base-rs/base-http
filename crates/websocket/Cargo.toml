@@ -10,7 +10,8 @@ readme = "readme.md"
 keywords = ["websocket", "http", "codec", "rfc6455"]
 categories = ["web-programming::websocket", "network-programming"]
 # The tests, examples, interop peers and fuzz targets serve only this repository:
-# the tests need its unpublished fixtures and conformance suite.
+# the tests need its unpublished fixtures, and its conformance suite, which they
+# take by path.
 include = ["src/**", "/Cargo.toml", "/readme.md", "/license.md"]
 
 [dependencies]
