@@ -234,6 +234,11 @@ pub struct ResponseWriter<W> {
     // Whether every message begun has been written whole.
     complete: bool,
     continue_sent: bool,
+    // Whether a switched exchange's output failed or was closed with an
+    // error, so that the connection ends abruptly after it.
+    switch_failed: bool,
+    // Whether the output has been ended, as `finish` does once.
+    finished: bool,
 }
 
 impl<W: WritableStream> ResponseWriter<W> {
@@ -249,6 +254,8 @@ impl<W: WritableStream> ResponseWriter<W> {
             usable: true,
             complete: true,
             continue_sent: false,
+            switch_failed: false,
+            finished: false,
         }
     }
 
@@ -571,6 +578,97 @@ impl<W: WritableStream> ResponseWriter<W> {
         Ok(persistent)
     }
 
+    /// Whether `response` switches `exchange`'s connection to another
+    /// protocol: a 101, or a 2xx to CONNECT. Its head is written with
+    /// [`write_switch`](Self::write_switch) when its body streams itself.
+    pub fn switches(exchange: &Exchange, response: &ResponseMetadata) -> bool {
+        response.status == Status::SWITCHING_PROTOCOLS
+            || (exchange.is_connect() && response.status.is_success())
+    }
+
+    /// Write and flush the head of a switching response, as
+    /// [`write_response`](Self::write_response) does, then switch the
+    /// exchange and lend the output raw, for a body that streams itself to
+    /// write the switched protocol's bytes. The output is never reused: the
+    /// connection ends after the switched exchange, cleanly, as
+    /// [`finish`](Self::finish) ends it, only when the lent output was ended
+    /// without an error.
+    ///
+    /// A response that does not switch is refused before any of it is
+    /// written, leaving output usable.
+    pub async fn write_switch(
+        &mut self,
+        exchange: &Exchange,
+        response: &ResponseMetadata,
+        cancellation: &Cancellation,
+    ) -> Result<SwitchedOutput<'_, W>, Error> {
+        let plan = self.switch_plan(exchange, response, cancellation)?;
+        if response.status == Status::SWITCHING_PROTOCOLS
+            && !self.continue_sent
+            && exchange.expects_continue()
+        {
+            self.interim(Version::Http11)
+                .on_interim_response(ResponseMetadata::new(Status::CONTINUE), cancellation)
+                .await?;
+        }
+        self.usable = false;
+        self.complete = false;
+        self.continue_sent = false;
+        let written = async {
+            self.write_plan(&plan, cancellation).await?;
+            self.flush(cancellation).await
+        }
+        .await;
+        if written.is_err() {
+            self.discard_batch();
+        }
+        written?;
+        exchange.switch();
+        self.switch_failed = false;
+        Ok(SwitchedOutput {
+            output: self,
+            ended: false,
+        })
+    }
+
+    /// Whether [`write_switch`](Self::write_switch) would write `response`,
+    /// returning the error it would refuse it with otherwise, having written
+    /// nothing, as for a response over an unread request body.
+    pub fn check_switch(
+        &self,
+        exchange: &Exchange,
+        response: &ResponseMetadata,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
+        self.switch_plan(exchange, response, cancellation).map(drop)
+    }
+
+    fn switch_plan<'a>(
+        &self,
+        exchange: &Exchange,
+        response: &'a ResponseMetadata,
+        cancellation: &Cancellation,
+    ) -> Result<Plan<'a>, Error> {
+        cancellation.check()?;
+        if !self.usable {
+            return Err(Error::Invalid("response output is not reusable"));
+        }
+        let plan = plan(exchange, response, None, false)?;
+        if !plan.tunnel {
+            return Err(Error::Invalid(
+                "streamed body on a response that does not switch",
+            ));
+        }
+        Ok(plan)
+    }
+
+    /// End a switched exchange whose streaming body finished: cleanly, so
+    /// that [`finish`](Self::finish) may end the output, unless its output
+    /// failed or was closed with an error.
+    pub fn end_switch(&mut self) {
+        self.complete = !self.switch_failed;
+    }
+
     pub(crate) fn begin(&mut self) -> Result<(), Error> {
         if !self.usable {
             return Err(Error::Invalid("output is not reusable"));
@@ -748,17 +846,125 @@ impl<W: WritableStream> ResponseWriter<W> {
     /// which left its message incomplete; it is discarded, as by `close`. Check
     /// [`is_complete`](Self::is_complete) first, since ending output after an
     /// incomplete message can make it look complete. No further message can be
-    /// written.
+    /// written. Once it has succeeded, later calls do nothing, as when a
+    /// switched exchange's body ended the output itself.
     pub async fn finish(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         self.usable = false;
         self.discard_batch();
-        Ok(self.writer.finish(cancellation).await?)
+        if !self.finished {
+            self.writer.finish(cancellation).await?;
+            self.finished = true;
+        }
+        Ok(())
     }
 
     pub async fn close(&mut self) -> io::Result<()> {
         self.usable = false;
         self.discard_batch();
         self.writer.close().await
+    }
+}
+
+/// A switched exchange's output, lent raw by
+/// [`ResponseWriter::write_switch`] to a body that streams itself: each write
+/// sends its buffer's segments as they are, in vectored writes, with no
+/// framing.
+///
+/// A write with an end ends the output at once, as
+/// [`ResponseWriter::finish`] does: the peer is told that no more follows
+/// while the body may still read, as a switched protocol lingering for its
+/// peer needs; a stream that cannot end its output alone ends it as the
+/// connection closes. Otherwise the connection ends its output once the switched
+/// exchange is over, as [`ResponseWriter::end_switch`] decides: cleanly,
+/// unless a write failed or the output was closed with an error or aborted,
+/// when it ends abruptly. Ending it, by a write with an end or by
+/// [`close_write`](base_http::body::WritableBody::close_write), refuses later writes.
+pub struct SwitchedOutput<'a, W> {
+    output: &'a mut ResponseWriter<W>,
+    ended: bool,
+}
+
+impl<W> std::fmt::Debug for SwitchedOutput<'_, W> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SwitchedOutput")
+            .field("ended", &self.ended)
+            .finish_non_exhaustive()
+    }
+}
+
+// The slices of one vectored write of a switched output's buffer, on the
+// stack; a buffer with more segments is written in turns.
+const SWITCHED_SLICES: usize = 16;
+
+impl<W: WritableStream> base_http::body::WritableBody for SwitchedOutput<'_, W> {
+    type Error = Error;
+
+    /// Send all of the buffer's data, advancing the buffer past what each
+    /// transfer takes, so that a write cancelled or dropped leaves only what
+    /// was not sent, then, with an end, end the output. An end carrying
+    /// trailers is refused, since a switched protocol has none.
+    async fn write(
+        &mut self,
+        buffer: &mut BufferList,
+        end: Option<End>,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
+        if self.ended {
+            return Err(Error::Invalid("switched output has ended"));
+        }
+        if end.as_ref().is_some_and(|end| end.trailers().is_some()) {
+            return Err(Error::Invalid("trailers on a switched exchange"));
+        }
+        while !buffer.is_empty() {
+            let written = {
+                let mut slices = [IoSlice::new(&[]); SWITCHED_SLICES];
+                let filled = buffer.fill_io_slices(&mut slices);
+                write_slices(&mut self.output.writer, &slices[..filled], cancellation).await
+            };
+            match progressed(written) {
+                Ok(n) => buffer.advance(n),
+                Err(error) => {
+                    self.close_write(Some(Error::Invalid("switched output failed")));
+                    return Err(error);
+                }
+            }
+        }
+        if end.is_some() {
+            match self.output.finish(cancellation).await {
+                Ok(()) => {}
+                // A stream that cannot end its output alone ends it as the
+                // connection closes.
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::Unsupported => {}
+                Err(error) => {
+                    self.close_write(Some(Error::Invalid("switched output failed")));
+                    return Err(error);
+                }
+            }
+            self.close_write(None);
+        }
+        Ok(())
+    }
+
+    /// Deliver what was written; an output ended has delivered it all.
+    async fn flush(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
+        if self.output.finished {
+            return Ok(());
+        }
+        Ok(self.output.writer.flush(cancellation).await?)
+    }
+
+    fn close_write(&mut self, error: Option<Error>) {
+        if !self.ended {
+            self.ended = true;
+            self.output.switch_failed = error.is_some();
+        }
+    }
+
+    /// End the output abruptly: the connection closes without ending its
+    /// output cleanly.
+    fn abort(&mut self) {
+        self.close_write(Some(Error::Invalid("switched output aborted")));
     }
 }
 

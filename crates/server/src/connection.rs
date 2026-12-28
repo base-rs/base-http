@@ -4,10 +4,13 @@
 //! Inbound connections speaking the selected protocol.
 use crate::{Error, Handler, Options, Peer, ServerContext, cancellable};
 use base_endpoint::stream::{ReadableStream, WritableStream};
-use base_http::{InterimHandler, InterimRelay, Scheme, Status};
+use base_http::{
+    InterimHandler, InterimRelay, Scheme, Status,
+    body::{ReadableBody, Streamable},
+};
 use base_http_protocol::HttpProtocol;
 use base_http1::{LentInput, RequestReader, ResponseWriter};
-use base_scheduler::{Cancellation, Clock};
+use base_scheduler::{Cancellation, Clock, Parent};
 use futures_util::{
     FutureExt,
     future::{Either, select},
@@ -101,7 +104,8 @@ impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
     /// Serve requests with `handler` until the connection ends, counting them
     /// in `count`, then retire the connection's directions. The caller closes
     /// the transport.
-    pub(crate) async fn serve<'scope, H, C>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn serve<'scope, H, C, P>(
         self,
         handler: &H,
         peer: &Arc<Peer>,
@@ -109,16 +113,19 @@ impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
         progress: &mut Progress,
         scheme: &Scheme,
         clock: &C,
+        parent: P,
     ) -> Result<(), Error>
     where
         R: 'scope,
         H: Handler<'scope, ServerContext>,
         C: Clock,
+        P: Parent<'scope> + 'scope,
+        P::Scheduler: Clock + Sync,
     {
         match self {
             Self::Http1(connection) => {
                 connection
-                    .serve(handler, peer, signals, progress, scheme, clock)
+                    .serve(handler, peer, signals, progress, scheme, clock, parent)
                     .await
             }
             #[cfg(feature = "http2")]
@@ -160,7 +167,8 @@ pub(crate) struct Http1Connection<R, W> {
 
 impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
     /// Serve requests until the connection ends, then retire both directions.
-    async fn serve<'scope, H, C>(
+    #[allow(clippy::too_many_arguments)]
+    async fn serve<'scope, H, C, P>(
         mut self,
         handler: &H,
         peer: &Arc<Peer>,
@@ -168,18 +176,24 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
         progress: &mut Progress,
         scheme: &Scheme,
         clock: &C,
+        parent: P,
     ) -> Result<(), Error>
     where
         R: 'scope,
         H: Handler<'scope, ServerContext>,
         C: Clock,
+        P: Parent<'scope> + 'scope,
+        P::Scheduler: Clock + Sync,
     {
         let Self {
             input,
             output,
             close_time,
         } = &mut self;
-        let result = exchanges(input, output, handler, peer, signals, progress, scheme).await;
+        let result = exchanges(
+            input, output, handler, peer, signals, progress, scheme, parent,
+        )
+        .await;
         // After a normal end, wait for the last request body before retiring input,
         // so work still reading it, such as a forwarded upload, can finish.
         // Cancellation, or any failure, takes the input back from the body at once.
@@ -255,7 +269,8 @@ pub(crate) async fn within_close_time<C: Clock>(
     }
 }
 
-async fn exchanges<'scope, R, W, H>(
+#[allow(clippy::too_many_arguments)]
+async fn exchanges<'scope, R, W, H, P>(
     input: &mut LentInput<R>,
     output: &mut ResponseWriter<W>,
     handler: &H,
@@ -263,11 +278,14 @@ async fn exchanges<'scope, R, W, H>(
     signals: Signals<'_>,
     progress: &mut Progress,
     scheme: &Scheme,
+    parent: P,
 ) -> Result<(), Error>
 where
     R: ReadableStream + Send + 'scope,
     W: WritableStream,
     H: Handler<'scope, ServerContext>,
+    P: Parent<'scope> + 'scope,
+    P::Scheduler: Clock + Sync,
 {
     let Signals { stop, io } = signals;
     let relay = InterimRelay::new();
@@ -348,6 +366,56 @@ where
         // A connection asked to stop closes after this exchange, and says so if it still can.
         if stop.is_cancelled() {
             response.persistent = Some(false);
+        }
+        // A switching response whose body streams itself is given the
+        // connection's output once its head is written, and its input, since
+        // the connection reads no further request. The connection ends after
+        // it.
+        if ResponseWriter::<W>::switches(&exchange, &response.metadata)
+            && let Some(streamable) = response.body.take_streamable()
+        {
+            // The input is taken back before the switch is written, from when
+            // a read of the request body would read raw input owed to the
+            // session. A switch the writer accepts has its request body read,
+            // and an ended body reads without its input, so the input comes
+            // back as soon as any read that ended it returns. One it refuses,
+            // as over an unread body, is refused first: the response may hold
+            // a read of that body, which only dropping the response, below,
+            // lets go of.
+            let written = async {
+                output.check_switch(&exchange, &response.metadata, io)?;
+                input.reclaim().await;
+                output.write_switch(&exchange, &response.metadata, io).await
+            }
+            .await;
+            let switched = match written {
+                Ok(switched) => switched,
+                Err(error) => {
+                    drop(streamable);
+                    drop(response);
+                    if output.is_usable() && !matches!(error, base_http1::Error::Cancelled) {
+                        // Taken back from the request body, so the connection
+                        // can linger after the refusal.
+                        input.reclaim().await;
+                        let _ = output.reject(Status::INTERNAL_SERVER_ERROR, io).await;
+                        return Err(Error::Response(error.into()));
+                    }
+                    return Err(error.into());
+                }
+            };
+            let streamed = streamable
+                .stream(Some(input.switched()), switched, parent, io)
+                .await;
+            drop(response);
+            progress.requests += 1;
+            return match streamed {
+                Ok(()) => {
+                    output.end_switch();
+                    Ok(())
+                }
+                Err(_) if io.is_cancelled() => Err(Error::Cancelled),
+                Err(error) => Err(Error::Handler(Box::new(error))),
+            };
         }
         let written = output.write_response(&exchange, &mut response, io).await;
         drop(response);

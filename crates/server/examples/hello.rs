@@ -44,7 +44,7 @@ async fn serve<'p, P>(
     once: bool,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
-    P: Parent<'p, Scheduler = NativeScheduler>,
+    P: Parent<'p, Scheduler = NativeScheduler> + 'p,
 {
     let scheduler = parent.scheduler();
     let address: SocketAddr = std::env::var("BASE_HTTP_ADDRESS")

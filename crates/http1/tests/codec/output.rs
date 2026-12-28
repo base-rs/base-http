@@ -356,6 +356,48 @@ fn output_failures_at_each_flush_point_are_reported() {
     }
 }
 
+// A body whose steps are each ready at once.
+struct Ready(VecDeque<Step>);
+
+impl ReadableBody for Ready {
+    type Error = io::Error;
+    fn close(&mut self, _: Option<io::Error>) {}
+    fn try_read(&mut self, buffer: &mut BufferList, _: usize) -> Result<Option<Read>, io::Error> {
+        Ok(Some(match self.0.pop_front().expect("a step") {
+            Step::Data(data) => {
+                let size = data.len();
+                buffer.give(data);
+                Read::more(size)
+            }
+            Step::End(trailers) => Read::last(0, trailers),
+        }))
+    }
+    async fn read(
+        &mut self,
+        buffer: &mut BufferList,
+        limit: usize,
+        _: &Cancellation,
+    ) -> Result<Read, io::Error> {
+        Ok(self.try_read(buffer, limit)?.expect("ready"))
+    }
+}
+
+// A batch filled by ready data is sent before the next read, and that send's
+// failure is the response's.
+#[test]
+fn a_failed_send_of_a_full_batch_is_reported() {
+    let body = Ready(VecDeque::from([
+        Step::Data(vec![b'a'; 20 * 1024]),
+        Step::End(None),
+    ]));
+    let mut response = Response::new(Status::OK, body);
+    let mut output = failing_output();
+    let result =
+        block_on(output.write_response(&exchange(GET), &mut response, &Cancellation::never()));
+    assert!(is_io(result, io::ErrorKind::BrokenPipe));
+    assert!(!output.is_usable());
+}
+
 #[test]
 fn cancellation_during_a_body_read_is_reported_as_cancellation() {
     for step in [data(b"late"), Err(io::Error::other("stopped"))] {

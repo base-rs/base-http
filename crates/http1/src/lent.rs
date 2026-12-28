@@ -10,7 +10,10 @@
 //! rests with the connection's shared slot, so the connection can take it back
 //! whenever the body is not reading, and a read in progress when it does so
 //! stops at once.
-use crate::{Error, Exchange, RequestReader, input::BodyState};
+use crate::{
+    Error, Exchange, IncomingBody, RequestReader,
+    input::{BodyState, Framing},
+};
 use base_endpoint::stream::ReadableStream;
 use base_http::{
     Request,
@@ -239,6 +242,35 @@ impl<R: ReadableStream> LentInput<R> {
         self.lent = None;
     }
 
+    /// The raw input of the latest exchange, which switched protocols after
+    /// the input was taken back with [`reclaim`](Self::reclaim): the bytes
+    /// after its head, from those read with it to those the transport has yet
+    /// to deliver, read straight from the input for the borrow, rather than
+    /// lent to a body for each read.
+    ///
+    /// A switched connection reads no further request, so it lends its input
+    /// for the switched protocol, as hyper's `upgrade::on` hands over the
+    /// connection with the bytes it read past the head, though here only for
+    /// the borrow. Taken back before the switch, the input is never read raw
+    /// by the lent body, whose reads then fail.
+    ///
+    /// # Panics
+    ///
+    /// If the connection does not hold its input, or its latest exchange did
+    /// not switch.
+    pub fn switched(&mut self) -> IncomingBody<'_, R> {
+        let reader = self
+            .reader
+            .as_mut()
+            .expect("the input is taken back before a switch");
+        let exchange = reader
+            .previous
+            .clone()
+            .filter(Exchange::is_tunnel)
+            .expect("only a switched exchange has raw input");
+        IncomingBody::new(reader, exchange, Framing::Fixed(0), None, true, false)
+    }
+
     /// The input, while the connection holds it: before the first request,
     /// and after [`returned`](Self::returned) or [`reclaim`](Self::reclaim).
     pub fn input(&self) -> Option<&RequestReader<R>> {
@@ -275,9 +307,11 @@ impl<R: ReadableStream> LentInput<R> {
 
 /// A request body that borrows its connection's [`LentInput`] for one read at
 /// a time, so it borrows nothing and can outlive its exchange. It frames input
-/// as [`IncomingBody`](crate::IncomingBody) does, and its reads are likewise
+/// as [`IncomingBody`] does, and its reads are likewise
 /// cancellation safe. Once the connection takes the input back, reads fail
-/// with [`Error::Closed`]; a body that has ended keeps returning end.
+/// with [`Error::Closed`]; a body that has ended, or was closed, keeps
+/// returning end, unless its exchange switched, when an ended body would
+/// read on as raw input, so it fails too.
 pub struct LentBody<R> {
     /// The lane to the connection's input, absent for settled input, whose
     /// body has ended before it is read.
@@ -750,5 +784,61 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(closed.to_string(), Error::Closed.to_string());
+    }
+
+    #[test]
+    fn a_switched_input_reads_the_bytes_past_the_head_and_the_lent_body_no_more() {
+        // The peer's first frame arrived with the handshake, in one read.
+        let mut input = LentInput::new(
+            RequestReader::new(
+                Bytes(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\nframe"),
+                Options::default(),
+            )
+            .unwrap(),
+        );
+        let never = Cancellation::never();
+        let (request, exchange) = block_on(input.read_request(&never)).unwrap().unwrap();
+        let mut body = request.body;
+        // As the server does: the input taken back, then the switch.
+        block_on(input.reclaim());
+        exchange.switch();
+        let mut buffer = BufferList::new();
+        {
+            let mut switched = input.switched();
+            let read = block_on(switched.read(&mut buffer, usize::MAX, &never)).unwrap();
+            assert_eq!(read.size, 5);
+            assert_eq!(buffer.front(), Some(&b"frame"[..]));
+            buffer.clear();
+            assert!(
+                block_on(switched.read(&mut buffer, usize::MAX, &never))
+                    .unwrap()
+                    .is_end()
+            );
+        }
+        let closed = block_on(body.read(&mut buffer, usize::MAX, &never))
+            .err()
+            .unwrap();
+        assert_eq!(closed.to_string(), Error::Closed.to_string());
+        // The connection has held its input since taking it back, and the
+        // switched exchange has ended it.
+        assert!(input.input().is_some_and(RequestReader::has_ended));
+        assert!(input.input().is_some_and(RequestReader::is_switched));
+        assert!(!input.is_reusable());
+    }
+
+    #[test]
+    #[should_panic(expected = "only a switched exchange has raw input")]
+    fn lending_raw_input_of_an_exchange_that_did_not_switch_panics() {
+        let mut input = LentInput::new(
+            RequestReader::new(
+                Bytes(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"),
+                Options::default(),
+            )
+            .unwrap(),
+        );
+        let never = Cancellation::never();
+        let _ = block_on(input.read_request(&never)).unwrap().unwrap();
+        block_on(input.reclaim());
+        let _ = input.switched();
     }
 }

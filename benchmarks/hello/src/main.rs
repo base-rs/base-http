@@ -73,7 +73,7 @@ fn connection_finished<T, E: std::fmt::Display>(result: std::result::Result<T, E
 // future, on one application worker; given a scope, it runs each connection as a task.
 async fn base_server<'p, P, S>(parent: P, options: &'p base_http_server::Options) -> Result<()>
 where
-    P: Parent<'p, Scheduler = S>,
+    P: Parent<'p, Scheduler = S> + 'p,
     S: SocketRegistration
         + SocketAccept
         + Clock

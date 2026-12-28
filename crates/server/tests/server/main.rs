@@ -13,5 +13,6 @@ mod nodelay;
 mod peer;
 mod placement;
 mod proxy;
+mod streamable;
 mod support;
 mod transport_faults;

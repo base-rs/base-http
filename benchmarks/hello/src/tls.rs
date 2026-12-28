@@ -44,7 +44,7 @@ pub fn server_config() -> Arc<ServerConfig> {
 // As `base_server`, encrypting every connection.
 pub async fn base_server<'p, P, S>(parent: P, options: &'p base_http_server::Options) -> Result<()>
 where
-    P: Parent<'p, Scheduler = S>,
+    P: Parent<'p, Scheduler = S> + 'p,
     S: SocketRegistration
         + SocketAccept
         + Clock

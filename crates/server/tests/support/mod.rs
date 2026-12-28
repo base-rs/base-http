@@ -5,7 +5,7 @@
 use base_http_fixtures::raw;
 use base_http_server::{Error, Handler, ServerContext};
 use base_scheduler::{
-    Cancellation, SocketAccept, SocketBind, SocketClose, SocketListen, SocketLocalAddress,
+    Cancellation, Clock, SocketAccept, SocketBind, SocketClose, SocketListen, SocketLocalAddress,
     SocketOpen, SocketType,
 };
 use base_scheduler_native::{NativeOptions, NativeScheduler};
@@ -85,17 +85,24 @@ pub fn connection_options<H: for<'h> Handler<'h, ServerContext>, T: Send + 'stat
                 .await
                 .unwrap();
             scheduler.socket_close(listener).await.unwrap();
-            let served = base_http_server::serve_connection(
-                &scheduler,
-                socket,
-                &handler,
-                &base_http_server::Options {
-                    http1: options.clone(),
-                    ..Default::default()
-                },
-                &cancellation,
-            )
-            .await;
+            // A connection that never ends fails its test, rather than
+            // hanging the suite.
+            let served = scheduler
+                .timeout_local(
+                    Duration::from_secs(30),
+                    base_http_server::serve_connection(
+                        &scheduler,
+                        socket,
+                        &handler,
+                        &base_http_server::Options {
+                            http1: options.clone(),
+                            ..Default::default()
+                        },
+                        &cancellation,
+                    ),
+                )
+                .await
+                .expect("the connection ends within 30 s");
             let peer = peer
                 .join()
                 .unwrap()

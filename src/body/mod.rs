@@ -138,6 +138,7 @@ mod empty;
 mod error;
 mod head;
 mod read;
+mod streamable;
 mod writable;
 
 pub use base_buffer::{BufferList, BufferListIter, SharedBuffer, StreamBuffer};
@@ -147,6 +148,7 @@ pub use empty::EmptyBody;
 pub use error::BodyError;
 pub use head::HeadBody;
 pub use read::{Available, End, Read};
+pub use streamable::{NotStreamable, Streamable};
 pub use writable::{BodyReader, BodyWriter};
 
 /// Protocol-independent body observations and lifecycle.
@@ -277,9 +279,25 @@ pub trait ReadableBody: Send {
     fn available(&self) -> Available {
         Available::UNKNOWN
     }
+
+    /// If this body streams itself, take it, so that the server streams it
+    /// with the connection's output once the switching head is written,
+    /// instead of reading it; see [`Streamable`].
+    ///
+    /// The server asks only when it writes a switching head, and only over
+    /// HTTP/1 so far: the HTTP/2 server never asks, and sends every response
+    /// body by reading it, a switched one included. A body that streams
+    /// itself and is placed on any other response is read as any body is,
+    /// so it should fail its reads. The default is `None`, resolved
+    /// for each body type at compile time, so a body that does not stream
+    /// itself costs nothing. A body behind a [`BoxedBody`] is not asked, since
+    /// its streamable's type is hidden with it.
+    fn take_streamable(&mut self) -> Option<impl Streamable + use<Self>> {
+        None::<NotStreamable>
+    }
 }
 
-impl<R: ReadableBody + ?Sized> ReadableBody for &mut R {
+impl<'r, R: ReadableBody + ?Sized> ReadableBody for &'r mut R {
     type Error = R::Error;
 
     fn is_empty(&self) -> bool {
@@ -317,6 +335,9 @@ impl<R: ReadableBody + ?Sized> ReadableBody for &mut R {
     }
     fn available(&self) -> Available {
         (**self).available()
+    }
+    fn take_streamable(&mut self) -> Option<impl Streamable + use<'r, R>> {
+        (**self).take_streamable()
     }
 }
 

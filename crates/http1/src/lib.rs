@@ -20,7 +20,7 @@ pub use client::{RequestWriter, ResponseReader};
 pub use error::Error;
 pub use input::{DetachedBody, Exchange, IncomingBody, RequestReader};
 pub use lent::{LentBody, LentInput};
-pub use output::{InterimWriter, ResponseWriter};
+pub use output::{InterimWriter, ResponseWriter, SwitchedOutput};
 
 /// Compare the request head parser with the previous httparse pipeline,
 /// panicking when they disagree. Only fuzz targets build this.

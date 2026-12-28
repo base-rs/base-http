@@ -15,13 +15,15 @@ use base_scheduler::{
     SocketStreamReading, SocketStreamWriter, SocketStreamWriting, TcpNoDelay,
 };
 use futures_lite::future::block_on;
+
+use super::streamable::{Mode, Session};
 use std::{
     collections::VecDeque,
     error::Error as _,
     io::{self, IoSlice, IoSliceMut},
     marker::PhantomData,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Instant,
@@ -397,6 +399,75 @@ impl<'h> Handler<'h, ServerContext> for Impatient {
     }
 }
 
+// A session's body that records that the server took its streamable, which
+// only the switch path does.
+struct Recorded<B> {
+    session: Session<B>,
+    taken: Arc<AtomicBool>,
+}
+
+impl<B: ReadableBody> ReadableBody for Recorded<B> {
+    type Error = io::Error;
+
+    fn close(&mut self, error: Option<io::Error>) {
+        self.session.close(error);
+    }
+
+    async fn read(
+        &mut self,
+        buffer: &mut base_http::body::BufferList,
+        limit: usize,
+        cancellation: &Cancellation,
+    ) -> io::Result<base_http::body::Read> {
+        self.session.read(buffer, limit, cancellation).await
+    }
+
+    fn take_streamable(&mut self) -> Option<impl base_http::body::Streamable + use<B>> {
+        self.taken.store(true, Ordering::SeqCst);
+        self.session.take_streamable()
+    }
+}
+
+// As `Impatient`, but switching: the switch follows an interim write it gave
+// up on, with a body that streams itself.
+#[derive(Default)]
+struct SwitchedImpatient {
+    taken: Arc<AtomicBool>,
+}
+impl<'h> Handler<'h, ServerContext> for SwitchedImpatient {
+    type Error = io::Error;
+    type Body<B: ReadableBody + 'h> = Recorded<B>;
+    async fn call<B: ReadableBody + 'h>(
+        &self,
+        request: Request<B>,
+        context: &mut ServerContext,
+        cancellation: &Cancellation,
+    ) -> Result<Response<Recorded<B>>, io::Error> {
+        let hint = base_http::ResponseMetadata::new(Status::EARLY_HINTS);
+        let sent = context.interim().send_interim_response(hint, cancellation);
+        let gave_up = futures_lite::future::yield_now();
+        let _ = futures_lite::future::or(async { sent.await.map(|_| ()).ok() }, async {
+            gave_up.await;
+            None
+        })
+        .await;
+        let protocol = request.protocol.clone();
+        let mut response = Response::new(
+            Status::SWITCHING_PROTOCOLS,
+            Recorded {
+                session: Session {
+                    input: Some(request.body),
+                    mode: Mode::Echo,
+                    _hold: (),
+                },
+                taken: Arc::clone(&self.taken),
+            },
+        );
+        response.protocol = protocol;
+        Ok(response)
+    }
+}
+
 fn serve(
     memory: &Memory,
     handler: &impl for<'h> Handler<'h, ServerContext>,
@@ -620,6 +691,30 @@ fn a_handler_returning_while_its_interim_response_is_written_closes_without_a_re
     );
     // The abandoned write leaves output out of sync, so no final response follows.
     assert!(served.is_err(), "{served:?}");
+    assert_eq!(memory.output(), "");
+    assert_eq!(memory.closes(), (1, 1, 1));
+}
+
+#[test]
+fn a_switch_returned_while_its_interim_response_is_written_closes_without_a_response() {
+    // As for a final response, the abandoned write leaves output out of sync:
+    // the switch is refused unwritten, and no refusal follows it either.
+    let memory = Memory::new(
+        b"GET / HTTP/1.1\r\nHost: example\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n",
+    );
+    memory.faults().stall_next_write = true;
+    let handler = SwitchedImpatient::default();
+    let served = serve(
+        &memory,
+        &handler,
+        &Default::default(),
+        &Cancellation::never(),
+    );
+    // Refused on the switch path, which took the streamable, rather than as
+    // an ordinary response, which `write_response` refuses alike.
+    assert!(handler.taken.load(Ordering::SeqCst));
+    let error = served.unwrap_err();
+    assert!(error.to_string().contains("not reusable"), "{error:?}");
     assert_eq!(memory.output(), "");
     assert_eq!(memory.closes(), (1, 1, 1));
 }

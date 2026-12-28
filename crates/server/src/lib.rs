@@ -272,6 +272,7 @@ where
 {
     let outcome = connection_outcome(
         scheduler,
+        scheduler,
         socket,
         handler,
         options,
@@ -309,8 +310,9 @@ impl Outcome {
     }
 }
 
-async fn connection_outcome<'scope, S, H>(
+async fn connection_outcome<'scope, S, H, P>(
     scheduler: &'scope S,
+    parent: P,
     socket: S::Socket,
     handler: &H,
     options: &Options,
@@ -326,6 +328,8 @@ where
         + Clock,
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
+    P: Parent<'scope> + 'scope,
+    P::Scheduler: Clock + Sync,
 {
     // A stop ends the connection's wait for another request, while its I/O, a
     // deferred child of the stop, finishes the exchange in progress until the
@@ -364,6 +368,7 @@ where
                 &mut progress,
                 &Scheme::HTTP,
                 scheduler,
+                parent,
             )
             .await
     }
@@ -593,7 +598,7 @@ pub trait SecurityFor<S: SocketOperation>: sealed::Sealed<S> + Send {
     ) -> impl Future<Output = Result<Statistics, Error>> + Send
     where
         Self: 'p,
-        P: Parent<'p, Scheduler = S>,
+        P: Parent<'p, Scheduler = S> + 'p,
         S: SocketAccept
             + Clock
             + SocketSetOption<TcpNoDelay>
@@ -618,7 +623,7 @@ impl<S: SocketOperation> SecurityFor<S> for Plaintext {
         cancellation: &Cancellation,
     ) -> Result<Statistics, Error>
     where
-        P: Parent<'p, Scheduler = S>,
+        P: Parent<'p, Scheduler = S> + 'p,
         S: SocketAccept
             + Clock
             + SocketSetOption<TcpNoDelay>
@@ -640,7 +645,7 @@ impl<S: SocketOperation> SecurityFor<S> for Plaintext {
             cancellation,
             move |socket, stop, io| async move {
                 nodelay(scheduler, &socket, options, &stop).await;
-                connection_outcome(scheduler, socket, handler, options, &stop, &io).await
+                connection_outcome(scheduler, parent, socket, handler, options, &stop, &io).await
             },
         )
         .await
@@ -663,7 +668,7 @@ where
     ) -> Result<Statistics, Error>
     where
         Self: 'p,
-        P: Parent<'p, Scheduler = S>,
+        P: Parent<'p, Scheduler = S> + 'p,
         S: SocketAccept
             + Clock
             + SocketSetOption<TcpNoDelay>
@@ -702,7 +707,7 @@ where
                     match acceptor.accept(scheduler, socket, &stop).await {
                         Ok(connection) => {
                             tls_connection_outcome(
-                                scheduler, connection, handler, options, &stop, &io,
+                                scheduler, parent, connection, handler, options, &stop, &io,
                             )
                             .await
                         }
@@ -789,7 +794,7 @@ impl<'h, H, Socket, Sec> Server<'h, H, Socket, Sec> {
     ) -> impl Future<Output = Result<Statistics, Error>> + Send
     where
         'h: 'p,
-        P: Parent<'p, Scheduler = S>,
+        P: Parent<'p, Scheduler = S> + 'p,
         S: SocketAccept<Socket = Socket>
             + Clock
             + SocketSetOption<TcpNoDelay>
@@ -817,7 +822,7 @@ async fn run<'h, 'p, P, S, H, Socket, Sec>(
 ) -> Result<Statistics, Error>
 where
     'h: 'p,
-    P: Parent<'p, Scheduler = S>,
+    P: Parent<'p, Scheduler = S> + 'p,
     S: SocketAccept<Socket = Socket>
         + Clock
         + SocketSetOption<TcpNoDelay>
@@ -866,7 +871,7 @@ async fn serve_with<'p, P, S, F, Fut>(
     connection: F,
 ) -> Result<Statistics, Error>
 where
-    P: Parent<'p, Scheduler = S>,
+    P: Parent<'p, Scheduler = S> + 'p,
     S: SocketAccept + Clock + SocketClose + 'p,
     F: Fn(S::Socket, Cancellation, Cancellation) -> Fut,
     Fut: Future<Output = Outcome> + Send + 'p,
@@ -1036,6 +1041,7 @@ where
 {
     let outcome = tls_connection_outcome(
         scheduler,
+        scheduler,
         connection,
         handler,
         options,
@@ -1046,8 +1052,9 @@ where
     outcome.result.map(|()| outcome.requests)
 }
 
-async fn tls_connection_outcome<'scope, S, H, C>(
+async fn tls_connection_outcome<'scope, S, H, C, P>(
     scheduler: &'scope S,
+    parent: P,
     connection: C,
     handler: &H,
     options: &Options,
@@ -1064,6 +1071,8 @@ where
     S::Socket: 'static,
     H: Handler<'scope, ServerContext>,
     C: TlsDuplex<S, Transport = S::Socket> + 'scope,
+    P: Parent<'scope> + 'scope,
+    P::Scheduler: Clock + Sync,
 {
     // A stop ends the connection's wait for another request, while its I/O, a
     // deferred child of the stop, finishes the exchange in progress until the
@@ -1092,6 +1101,7 @@ where
                     &mut progress,
                     &Scheme::HTTPS,
                     scheduler,
+                    parent,
                 )
                 .await
         })
