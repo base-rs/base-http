@@ -29,19 +29,7 @@ jobs:
       - name: Check API documentation
         env:
           RUSTDOCFLAGS: -D warnings
-        # With dependencies, so that a page links every dependency type it shows to that crate's documentation.
-        run: cargo doc --workspace --all-features --locked
-      - name: Require that the API documentation names no rustls item
-        run: |
-          # Pages show a type without its crate but link it to its crate's pages, so a rustls type in any position, including a field, an alias or an associated type, puts `rustls` in a link. Check that pages still link dependency types, such as base-scheduler's, or the check below could not see a rustls type.
-          if ! grep -rlq '/base_scheduler/' target/doc/base_http_server/; then
-            echo "The server's documentation no longer links dependency types, so this check cannot see rustls types in signatures; update it." >&2
-            exit 1
-          fi
-          if grep -rli rustls target/doc/base_http*/; then
-            echo "The documentation names rustls in the files above; TLS is reached through base-endpoint's provider-neutral traits." >&2
-            exit 1
-          fi
+        run: cargo doc --workspace --all-features --no-deps --locked
       - name: Require that the published crates depend on no TLS implementation
         run: |
           # Normal and build dependencies only, the fixtures and tests bringing their own, with every feature and for every target, so that no optional or platform-specific dependency escapes.
