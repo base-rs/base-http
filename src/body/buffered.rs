@@ -3,7 +3,7 @@
 // Copyright, 2020, by Bryan Powell.
 // Copyright, 2025, by William T. Nelson.
 
-use super::{BodyError, BufferList, Read, ReadableBody, SharedBuffer};
+use super::{Available, BodyError, BufferList, Read, ReadableBody, SharedBuffer};
 use base_scheduler::{Cancellation, Cancelled};
 
 /// An in-memory, replayable sequence of chunks.
@@ -278,5 +278,28 @@ impl ReadableBody for BufferedBody {
         limit: usize,
     ) -> Result<Option<Read>, Cancelled> {
         Ok(Some(self.fill(buffer, limit)))
+    }
+
+    /// The rest of the next chunk with data, which a read gives, ending the
+    /// body when no chunk with data follows it.
+    #[inline]
+    fn available(&self) -> Available {
+        if self.ended {
+            return Available::last(0);
+        }
+        let chunks = self.chunks.as_slice();
+        let mut offset = self.offset;
+        for (index, chunk) in chunks.iter().enumerate().skip(self.index) {
+            if chunk.len() > offset {
+                let size = chunk.len() - offset;
+                return if chunks[index + 1..].iter().all(|chunk| chunk.is_empty()) {
+                    Available::last(size)
+                } else {
+                    Available::more(size)
+                };
+            }
+            offset = 0;
+        }
+        Available::last(0)
     }
 }

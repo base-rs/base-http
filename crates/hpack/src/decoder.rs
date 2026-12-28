@@ -458,9 +458,9 @@ impl DecoderCore {
             .then_some(name_index);
 
         if indexing == Indexing::Incremental {
-            let name_len = self.source_len(input, &name);
-            let value_len = self.source_len(input, &value);
-            let fits = name_len + value_len + ENTRY_OVERHEAD <= self.table.capacity();
+            let name_size = self.source_size(input, &name);
+            let mut value_bytes = resolve_literal(&self.scratch, input, &value);
+            let fits = name_size + value_bytes.len() + ENTRY_OVERHEAD <= self.table.capacity();
             if let Source::TableName(index) = name
                 && !fits
             {
@@ -470,8 +470,8 @@ impl DecoderCore {
                 self.scratch.reserve_exact(entry_name.len());
                 self.scratch.extend_from_slice(entry_name);
                 name = Source::Scratch(start..self.scratch.len());
+                value_bytes = resolve_literal(&self.scratch, input, &value);
             }
-            let value_bytes = resolve_literal(&self.scratch, input, &value);
             let entry_name = match &name {
                 Source::TableName(index) => EntryName::Entry(*index),
                 other => EntryName::Bytes(resolve_literal(&self.scratch, input, other)),
@@ -547,7 +547,7 @@ impl DecoderCore {
         Ok(())
     }
 
-    fn source_len(&self, input: &[u8], source: &Source) -> usize {
+    fn source_size(&self, input: &[u8], source: &Source) -> usize {
         resolve(&self.table, &self.scratch, input, source).len()
     }
 
@@ -560,12 +560,12 @@ impl DecoderCore {
         static_index: Option<usize>,
         indexing: Indexing,
     ) -> Option<DecodedField<'a>> {
-        let name_len = self.source_len(input, &name);
-        let value_len = self.source_len(input, &value);
+        let name_bytes = resolve(&self.table, &self.scratch, input, &name);
+        let value_bytes = resolve(&self.table, &self.scratch, input, &value);
         let summary = &mut self.block.summary;
         summary.size = summary
             .size
-            .saturating_add(name_len + value_len + ENTRY_OVERHEAD);
+            .saturating_add(name_bytes.len() + value_bytes.len() + ENTRY_OVERHEAD);
         summary.field_count += 1;
         if summary.limit_exceeded.is_none() {
             if summary.field_count > self.field_count_limit {
@@ -578,14 +578,15 @@ impl DecoderCore {
             return None;
         }
         Some(DecodedField {
-            name: resolve(&self.table, &self.scratch, input, &name),
-            value: resolve(&self.table, &self.scratch, input, &value),
+            name: name_bytes,
+            value: value_bytes,
             static_index,
             indexing,
         })
     }
 }
 
+#[inline]
 fn resolve<'a>(
     table: &'a DynamicTable,
     scratch: &'a [u8],

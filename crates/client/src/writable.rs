@@ -1,7 +1,11 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Imperative HTTP/1 output with direct, independently owned codec directions.
+//! Imperative HTTP/1 output with direct, independently owned codec directions,
+//! and HTTP/2's, through streams of the connection's driver.
+#[cfg(feature = "http2")]
+pub(crate) mod http2;
+
 use crate::{
     Client, Error,
     driver::{CancelOnDrop, Pending, checked, lock},
@@ -24,7 +28,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     task::{Context, Poll},
 };
@@ -135,9 +139,28 @@ struct Head {
 }
 
 /// What reading a response head leaves: the response head, and its body.
-struct HeadRead<'scope, R> {
+struct HeadRead<B> {
     metadata: ResponseMetadata,
-    body: ResponseInput<'scope, R>,
+    body: B,
+}
+
+/// A response body holding its connection's input, which it returns once
+/// it ends.
+trait Held: ReadableBody<Error = Error> {
+    /// Return the input, the body having ended.
+    fn complete(&mut self);
+
+    // After a read: an ended body returns its input.
+    fn settle<T>(
+        &mut self,
+        result: Result<T, Error>,
+        end: impl Fn(&T) -> bool,
+    ) -> Result<T, Error> {
+        if result.as_ref().is_ok_and(end) {
+            self.complete();
+        }
+        result
+    }
 }
 
 /// A response body's input: the connection's reader, which it reads, and the
@@ -150,22 +173,26 @@ struct ResponseInput<'scope, R> {
     cancellation: Cancellation,
 }
 
-impl<R> ResponseInput<'_, R> {
-    // After a read: an ended body returns its reader.
-    fn settle<T>(
-        &mut self,
-        result: Result<T, Error>,
-        end: impl Fn(&T) -> bool,
-    ) -> Result<T, Error> {
-        if result.as_ref().is_ok_and(end) {
-            self.input.complete();
-        }
-        result
+impl<R: ReadableStream + Send> Held for ResponseInput<'_, R> {
+    fn complete(&mut self) {
+        self.input.complete();
     }
 }
 
 impl<R: ReadableStream + Send> ReadableBody for ResponseInput<'_, R> {
     type Error = Error;
+
+    fn length(&self) -> Option<u64> {
+        self.body.length()
+    }
+
+    fn may_have_trailers(&self) -> bool {
+        self.body.may_have_trailers()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.body.is_empty()
+    }
 
     /// Abandon the exchange.
     fn close(&mut self, _error: Option<Error>) {
@@ -224,17 +251,17 @@ impl<R: ReadableStream + Send> ReadableBody for ResponseInput<'_, R> {
 pin_project! {
     #[project = ReceivingProjection]
     #[project_replace = ReceivingReplacement]
-    enum Receiving<'scope, R, F> {
+    enum Receiving<B, F> {
         Head { #[pin] future: F },
-        Body { body: ResponseInput<'scope, R> },
+        Body { body: B },
         Done,
     }
 }
 
-impl<'scope, R, F> Input for Receiving<'scope, R, F>
+impl<B, F> Input for Receiving<B, F>
 where
-    R: ReadableStream + Send + 'scope,
-    F: Future<Output = Result<HeadRead<'scope, R>, Error>>,
+    B: Held,
+    F: Future<Output = Result<HeadRead<B>, Error>>,
 {
     fn poll_head(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<Head, Error>> {
         let ReceivingProjection::Head { future } = self.as_mut().project() else {
@@ -250,13 +277,13 @@ where
         };
         let head = Head {
             metadata,
-            length: body.body.length(),
-            trailers: body.body.may_have_trailers(),
-            empty: body.body.is_empty(),
+            length: body.length(),
+            trailers: body.may_have_trailers(),
+            empty: body.is_empty(),
         };
         if head.empty {
             // The decoder has already returned its input direction.
-            body.input.complete();
+            body.complete();
             self.project_replace(Self::Done);
         } else {
             self.project_replace(Self::Body { body });
@@ -481,7 +508,10 @@ impl RequestBodyWriter<'_> {
     /// request when `end` is given, with its trailers. The data is sent
     /// from the caller's buffer, with its chunk's framing in one vectored
     /// write. A write that fails, is cancelled or is dropped abandons the
-    /// exchange.
+    /// exchange. A peer that stops the request before its end, as an HTTP/2
+    /// server that answered may (RFC 9113 §8.1), ends the output: the write
+    /// discards what it was not sent and succeeds, and later writes report
+    /// `Error::Closed`.
     pub async fn write(
         &mut self,
         buffer: &mut BufferList,
@@ -516,7 +546,7 @@ impl RequestBodyWriter<'_> {
             .await?;
         guard.armed = false;
         drop(guard);
-        if ends {
+        if ends || self.exchange.is_stopped() {
             self.ended = true;
             self.sink.take();
             self.completion = Some(Ok(()));
@@ -611,7 +641,8 @@ impl RequestBodyWriter<'_> {
             self.abort();
             return Poll::Ready(Err(error));
         }
-        if self.ended {
+        if self.ended || self.exchange.is_stopped() {
+            self.ended = true;
             self.sink.take();
             self.completion = Some(Ok(()));
         }
@@ -622,9 +653,13 @@ impl RequestBodyWriter<'_> {
     pub(crate) fn exchange_cancellation(&self) -> &Cancellation {
         &self.exchange.cancellation
     }
-    /// Whether the end has been started.
+    /// Whether the end has been started, or the peer stopped the request.
     pub(crate) fn is_ended(&self) -> bool {
         self.ended
+    }
+    /// Whether the peer stopped the request.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.exchange.is_stopped()
     }
     /// The buffer the next write sends, and what follows its data, to fill
     /// once [`poll_writable`](Self::poll_writable) is ready.
@@ -842,9 +877,20 @@ pub(crate) struct Open<'scope> {
 pub(crate) struct ExchangeCompletion<'scope> {
     state: Mutex<CompletionState<'scope>>,
     cancellation: Cancellation,
+    /// Whether the connection carries other exchanges, so that cancelling
+    /// this one leaves it usable: an HTTP/2 stream's reset concerns only its
+    /// exchange, while an HTTP/1 exchange cut short leaves its connection's
+    /// framing unknown.
+    multiplexed: bool,
     registration: base_pool::MultiplexResource<crate::Connection<'scope>>,
     output_mode: AtomicU8,
     output_finished: AtomicWaker,
+    /// Whether the peer stopped the request, wanting none of the rest: an
+    /// HTTP/2 server that answered and reset the stream with `NO_ERROR`
+    /// (RFC 9113 §8.1). Only the writer's task writes it, and the writer
+    /// reads it once the write that set it has completed, which orders the
+    /// two.
+    stopped: AtomicBool,
 }
 struct CompletionState<'scope> {
     active: Option<base_pool::MultiplexUse<crate::Connection<'scope>>>,
@@ -860,6 +906,25 @@ impl<'scope> ExchangeCompletion<'scope> {
         cancellation: Cancellation,
         registration: base_pool::MultiplexResource<crate::Connection<'scope>>,
     ) -> Arc<Self> {
+        Self::with_mode(active, pending, cancellation, registration, false)
+    }
+    /// A completion whose cancellation leaves the connection usable.
+    #[cfg(feature = "http2")]
+    pub(crate) fn multiplexed(
+        active: base_pool::MultiplexUse<crate::Connection<'scope>>,
+        pending: Pending<'scope>,
+        cancellation: Cancellation,
+        registration: base_pool::MultiplexResource<crate::Connection<'scope>>,
+    ) -> Arc<Self> {
+        Self::with_mode(active, pending, cancellation, registration, true)
+    }
+    fn with_mode(
+        active: base_pool::MultiplexUse<crate::Connection<'scope>>,
+        pending: Pending<'scope>,
+        cancellation: Cancellation,
+        registration: base_pool::MultiplexResource<crate::Connection<'scope>>,
+        multiplexed: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(CompletionState {
                 active: Some(active),
@@ -869,10 +934,21 @@ impl<'scope> ExchangeCompletion<'scope> {
                 output_result: None,
             }),
             cancellation,
+            multiplexed,
             registration,
             output_mode: AtomicU8::new(ABANDONED),
             output_finished: AtomicWaker::new(),
+            stopped: AtomicBool::new(false),
         })
+    }
+    /// Note that the peer stopped the request; the output is returned
+    /// complete.
+    #[cfg(feature = "http2")]
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
     }
     pub(crate) fn cancellation(&self) -> &Cancellation {
         &self.cancellation
@@ -915,7 +991,7 @@ impl<'scope> ExchangeCompletion<'scope> {
             Some((
                 state.pending.take(),
                 state.active.take().unwrap(),
-                !state.reusable || self.cancellation.is_cancelled(),
+                !state.reusable || (!self.multiplexed && self.cancellation.is_cancelled()),
             ))
         } else {
             None

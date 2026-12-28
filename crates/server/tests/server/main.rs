@@ -5,6 +5,8 @@ mod accept_errors;
 mod end_to_end;
 mod endpoint;
 mod graceful_shutdown;
+#[cfg(feature = "http2")]
+mod http2;
 mod lent_bodies;
 mod listener;
 mod nodelay;

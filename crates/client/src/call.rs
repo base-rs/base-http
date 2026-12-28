@@ -37,6 +37,12 @@ impl<B: ReadableBody> Upload<'_, B> {
         loop {
             poll_fn(|cx| self.sink.poll_writable(cx, &self.cancellation)).await?;
             if self.sink.is_ended() {
+                // A peer that stopped the request wants none of the rest of
+                // the body, which closing a body already read whole does not
+                // change.
+                if self.sink.is_stopped() {
+                    self.source.close(None);
+                }
                 return Ok(());
             }
             // A read waiting for the source stops when the exchange ends

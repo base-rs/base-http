@@ -13,7 +13,8 @@ use base_scheduler::{
     IoBufSequenceMut, OperationError, OperationResult, OwnedBuffer, SocketAddress, SocketClose,
     SocketConnect, SocketDomain, SocketGetOption, SocketOpen, SocketOperation, SocketProtocol,
     SocketReceiveFlags, SocketReceiveResult, SocketSendFlags, SocketSetOption, SocketStreamReader,
-    SocketStreamReading, SocketStreamWriter, SocketStreamWriting, SocketType, TcpNoDelay,
+    SocketStreamReading, SocketStreamWriter, SocketStreamWriting, SocketType, SpawnScoped,
+    TcpNoDelay,
 };
 use base_scheduler_native::{NativeScheduler, NativeSocket};
 use futures_channel::oneshot;
@@ -141,6 +142,8 @@ struct Plan {
     socket_close: AtomicBool,
     reader_closes: AtomicUsize,
     writer_closes: AtomicUsize,
+    // Attempts to end the output before closing it.
+    writer_finishes: AtomicUsize,
     // Reject the next attempt to disable Nagle's algorithm.
     nodelay: AtomicBool,
     // Report the next attempt to disable Nagle's algorithm as cancelled.
@@ -419,6 +422,13 @@ impl<W: SocketStreamWriter> SocketStreamWriter for FaultWriter<W> {
         cancellation: &Cancellation,
     ) -> impl Future<Output = OperationResult<()>> + Send {
         self.inner.flush(cancellation)
+    }
+    fn shutdown_write(
+        &mut self,
+        cancellation: &Cancellation,
+    ) -> impl Future<Output = OperationResult<()>> + Send {
+        self.plan.writer_finishes.fetch_add(1, Ordering::SeqCst);
+        self.inner.shutdown_write(cancellation)
     }
     fn write_vectored_with_flags(
         &mut self,
@@ -1170,5 +1180,342 @@ fn a_request_body_misreporting_its_reads_fails_the_call() {
             client.begin_close();
         });
         peer.join().unwrap();
+    }
+}
+
+/// What a connection sends when its session sees a graceful stop that the
+/// driver has not yet seen, and so before the driver closes the pool, or
+/// `None` if the session committed the connection to the pool regardless.
+///
+/// The driver closes the pool when it is next polled after the stop. A
+/// connection the driver polls in place is polled after that, so only a
+/// connection that runs as a task of a scope can see the stop with the pool
+/// still open. The test's thread polls the driver, so blocking it holds the
+/// pool open while the connection's task finishes.
+fn sent_after_a_stop_the_pool_has_not_seen(options: Options) -> Option<Vec<u8>> {
+    let (sent, sending) = mpsc::channel();
+    let (address, peer) = peer(move |listener| {
+        sent.send(remainder(&mut accept(&listener))).unwrap();
+    });
+    let scheduler = NativeScheduler::with_options(base_scheduler_native::NativeOptions {
+        worker_count: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let faults = Faults::new(&scheduler);
+    let plan = faults.plan.clone();
+    let (reached, release) = plan.gate(true);
+    let lifetime = Cancellation::new();
+    let (bytes, result) = scheduler.scope(async |scope| {
+        let (client, driver) = Client::new(&faults, Endpoint::new(address), options).unwrap();
+        let application = async {
+            let never = Cancellation::never();
+            let mut call = pin!(client.call(Request::new(Method::GET, "/", EmptyBody), &never));
+            assert!(poll_once(call.as_mut()).await.is_none());
+            reached.await.unwrap();
+            assert!(lifetime.cancel_by(Some(std::time::Instant::now() + Duration::from_secs(10))));
+            release.send(()).unwrap();
+            // Block the driver's thread until the connection's task has
+            // closed the transport and released its construction.
+            let bytes = sending.recv_timeout(Duration::from_secs(10)).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while client.pool_stats().building != 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "construction was not released"
+                );
+                std::thread::yield_now();
+            }
+            // A connection committed to the pool would be retiring now.
+            let stats = client.pool_stats();
+            assert!(!stats.closed, "the driver closed the pool first");
+            let committed = stats.live + stats.retiring != 0;
+            // Blocking on the channel can consume the wake the stop gave this
+            // thread, so poll the driver again.
+            yield_now().await;
+            // The driver usually returns, forcing the stop, before the call
+            // is polled again, which reports it cancelled; a call polled
+            // first reports the client closed. Either reports the stop, and
+            // `committed` alone shows whether the connection was committed.
+            let error = call.await.err().unwrap();
+            assert!(
+                matches!(error, Error::Closed | Error::Cancelled),
+                "{error:?}"
+            );
+            (!committed).then_some(bytes)
+        };
+        // On expiry the driver and the application are dropped, closing
+        // their connections, before the test fails.
+        let (result, bytes) = scheduler
+            .timeout_local(
+                Duration::from_secs(15),
+                zip(driver.run(scope, &lifetime), application),
+            )
+            .await
+            .expect("the client and its driver did not finish within 15 s");
+        (bytes, result)
+    });
+    result.unwrap();
+    // The transport was closed once in each direction.
+    assert_eq!(plan.reader_closes.load(Ordering::SeqCst), 1);
+    assert_eq!(plan.writer_closes.load(Ordering::SeqCst), 1);
+    peer.join().unwrap();
+    block_on(scheduler.shutdown());
+    bytes
+}
+
+#[test]
+fn a_stop_seen_before_the_pool_closes_abandons_the_new_connection() {
+    let options = Options {
+        tcp_nodelay: false,
+        ..Default::default()
+    };
+    assert_eq!(
+        sent_after_a_stop_the_pool_has_not_seen(options),
+        Some(Vec::new())
+    );
+}
+
+/// HTTP/2's session, which reads and writes the transport itself, at the same
+/// points of construction and cleanup.
+#[cfg(feature = "http2")]
+mod http2 {
+    use super::*;
+    use crate::support::http2::{Origin, options};
+    use std::time::Instant;
+
+    // HTTP/2 with prior knowledge, adding no wait between connecting and
+    // starting the session.
+    fn without_nodelay() -> Options {
+        Options {
+            tcp_nodelay: false,
+            ..options()
+        }
+    }
+
+    #[test]
+    fn cancellation_after_tcp_connect_closes_the_transport_before_the_session_starts() {
+        let (address, peer) = peer(|listener| {
+            // The transport is closed before the session sends its preface.
+            assert!(remainder(&mut accept(&listener)).is_empty());
+        });
+        let scheduler = NativeScheduler::new().unwrap();
+        let faults = Faults::new(&scheduler);
+        let plan = faults.plan.clone();
+        let (reached, release) = plan.gate(true);
+        let result = drive_with(
+            &faults,
+            address,
+            &Cancellation::new(),
+            without_nodelay(),
+            async |client| {
+                let cancel = Cancellation::new();
+                let mut call =
+                    pin!(client.call(Request::new(Method::GET, "/", EmptyBody), &cancel));
+                assert!(poll_once(call.as_mut()).await.is_none());
+                reached.await.unwrap();
+                // The call's cancellation cancels its connection's construction.
+                cancel.cancel();
+                assert!(matches!(call.await, Err(Error::Cancelled)));
+                release.send(()).unwrap();
+                wait_until(|| client.pool_stats().total() == 0).await;
+                client.begin_close();
+            },
+        );
+        result.unwrap();
+        assert_eq!(plan.reader_closes.load(Ordering::SeqCst), 1);
+        assert_eq!(plan.writer_closes.load(Ordering::SeqCst), 1);
+        peer.join().unwrap();
+        block_on(scheduler.shutdown());
+    }
+
+    #[test]
+    fn a_stop_after_tcp_connect_abandons_the_connection_before_its_commit() {
+        let (finish, finishing) = mpsc::channel();
+        let (address, peer) = peer(move |listener| {
+            // The first connection admits one stream, which its response holds.
+            let mut first = Origin::accept(
+                &listener,
+                base_http2::Options {
+                    concurrent_stream_count_limit: 1,
+                    ..Default::default()
+                },
+            );
+            first.until(|origin| !origin.requests().is_empty());
+            let id = first.requests()[0];
+            first.respond_partly(id, 4, b"do");
+            finishing.recv().unwrap();
+            first
+                .connection
+                .send_data_exact(id, 2, true, |list, _| {
+                    list.extend(b"ne");
+                    true
+                })
+                .unwrap();
+            first.flush();
+            first.closed();
+            // The abandoned transport was closed before the session sent its preface.
+            assert!(remainder(&mut accept(&listener)).is_empty());
+        });
+        let scheduler = NativeScheduler::new().unwrap();
+        let faults = Faults::new(&scheduler);
+        let plan = faults.plan.clone();
+        let lifetime = Cancellation::new();
+        let result = drive_with(
+            &faults,
+            address,
+            &lifetime,
+            without_nodelay(),
+            async |client| {
+                let never = Cancellation::never();
+                let first = Request::new(Method::GET, "/first", EmptyBody);
+                let mut first = client.call(first, &never).await.unwrap();
+                // The first connection is full, so the next call builds another.
+                let (reached, release) = plan.gate(true);
+                let mut call =
+                    pin!(client.call(Request::new(Method::GET, "/second", EmptyBody), &never));
+                assert!(poll_once(call.as_mut()).await.is_none());
+                reached.await.unwrap();
+                // A graceful stop leaves construction running, but closes the
+                // pool the connection would join.
+                assert!(lifetime.cancel_by(Some(Instant::now() + Duration::from_secs(10))));
+                release.send(()).unwrap();
+                // The call is not polled until the connection is abandoned:
+                // a call that returns cancels its connection's construction.
+                // The first response keeps the driver running, so the stop is
+                // not forced.
+                wait_until(|| client.pool_stats().building == 0).await;
+                let error = call.await.err().unwrap();
+                assert!(matches!(error, Error::Closed), "{error:?}");
+                // The response in progress finishes under the stop.
+                finish.send(()).unwrap();
+                assert_eq!(super::super::payload(&mut first.body).await, b"done");
+            },
+        );
+        // Abandoning the connection is not a failure of the driver.
+        result.unwrap();
+        // Both connections closed each direction once.
+        assert_eq!(plan.reader_closes.load(Ordering::SeqCst), 2);
+        assert_eq!(plan.writer_closes.load(Ordering::SeqCst), 2);
+        peer.join().unwrap();
+        block_on(scheduler.shutdown());
+    }
+
+    #[test]
+    fn a_stop_seen_before_the_pool_closes_abandons_the_new_connection_before_its_preface() {
+        assert_eq!(
+            sent_after_a_stop_the_pool_has_not_seen(without_nodelay()),
+            Some(Vec::new())
+        );
+    }
+
+    // Wait for a message from the peer thread without blocking the executor.
+    async fn received<T>(receiver: &mpsc::Receiver<T>) -> T {
+        loop {
+            if let Ok(value) = receiver.try_recv() {
+                return value;
+            }
+            yield_now().await;
+        }
+    }
+
+    #[test]
+    fn a_forced_stop_closes_the_connection_without_ending_its_output() {
+        let (requested, request) = mpsc::channel();
+        let (drained, draining) = mpsc::channel();
+        let (address, peer) = peer(move |listener| {
+            let mut origin = Origin::accept(&listener, base_http2::Options::default());
+            origin.until(|origin| !origin.requests().is_empty());
+            requested.send(()).unwrap();
+            // The graceful stop sends GOAWAY; the request is never answered.
+            origin.until(Origin::went_away);
+            drained.send(()).unwrap();
+            origin.closed();
+        });
+        let scheduler = NativeScheduler::new().unwrap();
+        let faults = Faults::new(&scheduler);
+        let plan = faults.plan.clone();
+        let lifetime = Cancellation::new();
+        let result = drive_with(&faults, address, &lifetime, options(), async |client| {
+            let never = Cancellation::never();
+            let call = client.call(Request::new(Method::GET, "/never", EmptyBody), &never);
+            let stopping = async {
+                received(&request).await;
+                assert!(lifetime.cancel_by(Some(Instant::now() + Duration::from_secs(10))));
+                received(&draining).await;
+                // Forcing the stop ends the input at once, and the output,
+                // with nothing left to write, without an error.
+                lifetime.cancel();
+            };
+            let (result, ()) = zip(call, stopping).await;
+            let error = result.err().unwrap();
+            assert!(matches!(error, Error::Cancelled), "{error:?}");
+        });
+        result.unwrap();
+        // The forced connection did not end its output before closing it.
+        assert_eq!(plan.writer_finishes.load(Ordering::SeqCst), 0);
+        assert_eq!(plan.writer_closes.load(Ordering::SeqCst), 1);
+        peer.join().unwrap();
+        block_on(scheduler.shutdown());
+    }
+
+    #[test]
+    fn a_graceful_close_ends_the_output_before_closing_it() {
+        let (address, peer) = peer(|listener| Origin::serve_once(&listener));
+        let scheduler = NativeScheduler::new().unwrap();
+        let faults = Faults::new(&scheduler);
+        let plan = faults.plan.clone();
+        let result = drive_with(
+            &faults,
+            address,
+            &Cancellation::new(),
+            options(),
+            async |client| {
+                let request = Request::new(Method::GET, "/", EmptyBody);
+                let mut response = client.call(request, &Cancellation::never()).await.unwrap();
+                assert_eq!(super::super::payload(&mut response.body).await, b"/");
+                client.begin_close();
+            },
+        );
+        result.unwrap();
+        assert_eq!(plan.writer_finishes.load(Ordering::SeqCst), 1);
+        assert_eq!(plan.writer_closes.load(Ordering::SeqCst), 1);
+        peer.join().unwrap();
+        block_on(scheduler.shutdown());
+    }
+
+    #[test]
+    fn cleanup_failures_are_reported_by_the_driver_after_closing_everything() {
+        for fault in ["reader close", "writer close"] {
+            let (address, peer) = peer(|listener| Origin::serve_once(&listener));
+            let scheduler = NativeScheduler::new().unwrap();
+            let faults = Faults::new(&scheduler);
+            let plan = faults.plan.clone();
+            match fault {
+                "reader close" => &plan.reader_close,
+                _ => &plan.writer_close,
+            }
+            .store(true, Ordering::SeqCst);
+            let result = drive_with(
+                &faults,
+                address,
+                &Cancellation::new(),
+                options(),
+                async |client| {
+                    let request = Request::new(Method::GET, "/", EmptyBody);
+                    let mut response = client.call(request, &Cancellation::never()).await.unwrap();
+                    assert_eq!(super::super::payload(&mut response.body).await, b"/");
+                    client.begin_close();
+                },
+            );
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::Io(_)), "{error:?}");
+            assert_eq!(chain(&error)[1], format!("injected {fault} failure"));
+            // Each direction is closed once even when the other one fails.
+            assert_eq!(plan.reader_closes.load(Ordering::SeqCst), 1);
+            assert_eq!(plan.writer_closes.load(Ordering::SeqCst), 1);
+            peer.join().unwrap();
+            block_on(scheduler.shutdown());
+        }
     }
 }

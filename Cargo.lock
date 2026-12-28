@@ -273,9 +273,9 @@ dependencies = [
 
 [[package]]
 name = "base-buffer"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cf188803ea46b30f4e13296a0227ac19306de0408089fe6c90f6dd38f48cdc9"
+checksum = "cfb7c49f1aaa1cb10b0b2b6e141fd02748ca80203f76b384a74ed981f320be4b"
 
 [[package]]
 name = "base-conformance"
@@ -357,6 +357,7 @@ dependencies = [
  "base-http-protocol",
  "base-http-server",
  "base-http1",
+ "base-http2",
  "base-pool",
  "base-scheduler",
  "base-scheduler-native",
@@ -426,6 +427,7 @@ name = "base-http-protocol"
 version = "0.8.0"
 dependencies = [
  "base-http1",
+ "base-http2",
 ]
 
 [[package]]
@@ -438,6 +440,7 @@ dependencies = [
  "base-http-fixtures",
  "base-http-protocol",
  "base-http1",
+ "base-http2",
  "base-scheduler",
  "base-scheduler-native",
  "futures-lite",
@@ -468,6 +471,20 @@ dependencies = [
  "futures-lite",
  "httparse",
  "smallvec",
+]
+
+[[package]]
+name = "base-http2"
+version = "0.8.0"
+dependencies = [
+ "base-buffer",
+ "base-endpoint",
+ "base-http",
+ "base-http-hpack",
+ "base-scheduler",
+ "futures-channel",
+ "futures-lite",
+ "futures-util",
 ]
 
 [[package]]

@@ -20,22 +20,82 @@ use std::{pin::pin, sync::Arc, time::Duration};
 /// for each engine compiled in, on which the server dispatches.
 pub(crate) enum ServerConnection<R, W> {
     Http1(Http1Connection<R, W>),
+    #[cfg(feature = "http2")]
+    Http2(crate::http2::Http2Connection<R, W>),
 }
 
 impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
     /// Construct a connection of `protocol` over an established stream, with
-    /// options the caller has validated.
+    /// options the caller has validated, and a protocol selected among
+    /// [`ENGINES`](crate::ENGINES). Only TLS and HTTP/2's detection
+    /// select among several.
     pub(crate) fn new(protocol: HttpProtocol, reader: R, writer: W, options: &Options) -> Self {
         match protocol {
-            HttpProtocol::Http1 => Self::Http1(Http1Connection {
-                input: LentInput::new(
-                    RequestReader::new(reader, options.http1.clone())
-                        .expect("validated options construct server codecs"),
-                ),
-                output: ResponseWriter::new(writer),
-                close_time: options.close_time,
-            }),
+            HttpProtocol::Http1 => Self::http1(reader, writer, options, &[]),
+            #[cfg(feature = "http2")]
+            HttpProtocol::Http2 => Self::Http2(crate::http2::Http2Connection::new(
+                reader,
+                writer,
+                base_buffer::StreamBuffer::new(),
+                options,
+            )),
+            protocol => unreachable!("{protocol:?} is not among the engines selected from"),
         }
+    }
+
+    // An HTTP/1 connection whose input begins with `input`.
+    fn http1(reader: R, writer: W, options: &Options, input: &[u8]) -> Self {
+        Self::Http1(Http1Connection {
+            input: LentInput::new(
+                RequestReader::with_input(reader, options.http1.clone(), input)
+                    .expect("validated options construct server codecs"),
+            ),
+            output: ResponseWriter::new(writer),
+            close_time: options.close_time,
+        })
+    }
+
+    /// Construct the connection a plain TCP server's policy selects: its
+    /// engine, or the one preface detection finds.
+    #[cfg(feature = "http2")]
+    pub(crate) async fn plaintext<C: Clock>(
+        plaintext: base_http_protocol::Plaintext,
+        reader: R,
+        writer: W,
+        options: &Options,
+        clock: &C,
+        cancellation: &Cancellation,
+    ) -> Result<Self, Error> {
+        use crate::http2::{Detected, Http2Connection, detect};
+        let Some(protocol) = plaintext.engine() else {
+            let (mut reader, mut writer) = (reader, writer);
+            return match detect(&mut reader, options, clock, cancellation).await {
+                Ok(Detected::Http2(input)) => Ok(Self::Http2(Http2Connection::new(
+                    reader, writer, input, options,
+                ))),
+                Ok(Detected::Http1(input)) => Ok(Self::http1(reader, writer, options, &input)),
+                // Both directions retire; detection's failure explains any
+                // failure to close them.
+                Err(error) => {
+                    let _ = reader.close().await;
+                    let _ = writer.close().await;
+                    Err(error)
+                }
+            };
+        };
+        Ok(Self::new(protocol, reader, writer, options))
+    }
+
+    /// Construct the connection a plain TCP server's policy selects, which
+    /// without HTTP/2 is always HTTP/1.
+    #[cfg(not(feature = "http2"))]
+    pub(crate) fn plaintext(
+        _: base_http_protocol::Plaintext,
+        reader: R,
+        writer: W,
+        options: &Options,
+    ) -> Self {
+        Self::http1(reader, writer, options, &[])
     }
 
     /// Serve requests with `handler` until the connection ends, counting them
@@ -57,6 +117,12 @@ impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
     {
         match self {
             Self::Http1(connection) => {
+                connection
+                    .serve(handler, peer, signals, progress, scheme, clock)
+                    .await
+            }
+            #[cfg(feature = "http2")]
+            Self::Http2(connection) => {
                 connection
                     .serve(handler, peer, signals, progress, scheme, clock)
                     .await
@@ -175,7 +241,11 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
 /// time passes. Zero polls it once, without a timer. A time the clock cannot
 /// represent means no bound but the I/O signal the close observes; `timeout`
 /// would instead fail at once and end the close.
-async fn within_close_time<C: Clock>(clock: &C, close_time: Duration, closing: impl Future + Send) {
+pub(crate) async fn within_close_time<C: Clock>(
+    clock: &C,
+    close_time: Duration,
+    closing: impl Future + Send,
+) {
     if close_time.is_zero() {
         let _ = closing.now_or_never();
     } else if clock.now().checked_add(close_time).is_some() {

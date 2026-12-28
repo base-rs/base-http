@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{BufferList, Read, ReadableBody};
+use super::{Available, BufferList, Read, ReadableBody};
 use base_scheduler::{Cancellation, Cancelled};
 
 /// A ready body with no data and a representation length of zero.
@@ -41,5 +41,9 @@ impl ReadableBody for EmptyBody {
         _limit: usize,
     ) -> Result<Option<Read>, Self::Error> {
         Ok(Some(Read::ended()))
+    }
+
+    fn available(&self) -> Available {
+        Available::last(0)
     }
 }

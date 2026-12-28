@@ -146,7 +146,7 @@ pub use buffered::BufferedBody;
 pub use empty::EmptyBody;
 pub use error::BodyError;
 pub use head::HeadBody;
-pub use read::{End, Read};
+pub use read::{Available, End, Read};
 pub use writable::{BodyReader, BodyWriter};
 
 /// Protocol-independent body observations and lifecycle.
@@ -254,6 +254,29 @@ pub trait ReadableBody: Send {
         let _ = (buffer, limit);
         Ok(None)
     }
+
+    /// What the next [`try_read`](Self::try_read) appends, promised exactly,
+    /// by the rule [`Available`] states, so that a consumer can frame data
+    /// before reading it. It performs no I/O and changes nothing, so asking
+    /// it costs little and asking again gives the same answer until the body
+    /// is next used.
+    ///
+    /// A consumer may write framing that depends on the promise before the
+    /// read, under a lock it holds while reading, as HTTP/2 writes a DATA
+    /// frame's header and then reads the payload into the connection's output
+    /// after it. A body that breaks the promise fails its consumer: HTTP/2
+    /// discards the frame and resets the stream with `INTERNAL_ERROR`. A read
+    /// that promised data must not fail, wait, or panic.
+    ///
+    /// The default, [`Available::UNKNOWN`], promises nothing and stays
+    /// correct: a consumer then reads into a list of its own first, which
+    /// costs a move of the data. Wrappers forward it. A body whose reads use
+    /// the list's own storage through `own_mut`, as a read lending its room
+    /// does, may implement it, but gains less: appended after other data,
+    /// such a read moves that data out of the list's own storage first.
+    fn available(&self) -> Available {
+        Available::UNKNOWN
+    }
 }
 
 impl<R: ReadableBody + ?Sized> ReadableBody for &mut R {
@@ -291,6 +314,9 @@ impl<R: ReadableBody + ?Sized> ReadableBody for &mut R {
         limit: usize,
     ) -> Result<Option<Read>, Self::Error> {
         (**self).try_read(buffer, limit)
+    }
+    fn available(&self) -> Available {
+        (**self).available()
     }
 }
 

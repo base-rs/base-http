@@ -253,7 +253,9 @@ where
         let mut abrupt = false;
         let result = transport
             .with_duplex(scheduler, io, |reader, writer| async {
-                let protocol = options.protocols.negotiated(selected.as_deref())?;
+                let protocol = options
+                    .protocols
+                    .negotiated(selected.as_deref(), crate::ENGINES)?;
                 let closed = match protocol {
                     HttpProtocol::Http1 => {
                         let input = ResponseReader::new(reader, options.http1.clone())
@@ -270,6 +272,24 @@ where
                             queue.clone(),
                         )
                         .await
+                    }
+                    #[cfg(feature = "http2")]
+                    HttpProtocol::Http2 => {
+                        http2_session(
+                            reader,
+                            writer,
+                            owner,
+                            build,
+                            ready,
+                            cancellation,
+                            stop,
+                            closing,
+                            options,
+                        )
+                        .await
+                    }
+                    protocol => {
+                        unreachable!("{protocol:?} is not among the engines selected from")
                     }
                 };
                 // A close that did not end the output fails the session,
@@ -310,7 +330,7 @@ where
             ..
         } = self;
         // A plain TCP connection negotiates nothing, so select its engine before connecting.
-        let protocol = options.protocols.plaintext()?;
+        let protocol = options.protocols.plaintext(crate::ENGINES)?.client_engine();
         let socket = transport
             .connect(scheduler, cancellation)
             .await
@@ -324,20 +344,15 @@ where
                     return Err(Error::from(error));
                 }
             };
-            Ok::<_, Error>(match protocol {
-                HttpProtocol::Http1 => (
+            Ok::<_, Error>((reader, writer))
+        }
+        .await;
+        let result = match (initialized, protocol) {
+            (Ok((reader, writer)), HttpProtocol::Http1) => {
+                session(
                     ResponseReader::new(reader, options.http1.clone())
                         .expect("Client::new validated the HTTP/1 options"),
                     RequestWriter::new(writer),
-                ),
-            })
-        }
-        .await;
-        let result = match initialized {
-            Ok((input, output)) => {
-                session(
-                    input,
-                    output,
                     owner,
                     build,
                     ready,
@@ -348,7 +363,25 @@ where
                 )
                 .await
             }
-            Err(error) => Err(error),
+            #[cfg(feature = "http2")]
+            (Ok((reader, writer)), HttpProtocol::Http2) => {
+                http2_session(
+                    reader,
+                    writer,
+                    owner,
+                    build,
+                    ready,
+                    cancellation,
+                    stop,
+                    closing,
+                    options,
+                )
+                .await
+            }
+            (Ok(_), protocol) => {
+                unreachable!("{protocol:?} is not among the engines selected from")
+            }
+            (Err(error), _) => Err(error),
         };
         let closed = scheduler.socket_close(socket).await;
         // A plain close needs no abort: closing the socket ends the connection.
@@ -507,16 +540,24 @@ where
 #[derive(Clone)]
 enum ClientConnection<'scope> {
     Http1(Arc<dyn Http1Exchanges<'scope> + 'scope>),
+    /// HTTP/2's exchanges share the connection's driver, which no transport
+    /// type reaches: only its session reads and writes the transport.
+    #[cfg(feature = "http2")]
+    Http2(Arc<crate::writable::http2::Http2Exchanges<'scope>>),
 }
 impl<'scope> ClientConnection<'scope> {
     fn open(self, opening: Open<'scope>) -> Opening<'scope> {
         match self {
             Self::Http1(connection) => connection.open(opening),
+            #[cfg(feature = "http2")]
+            Self::Http2(connection) => connection.open(opening),
         }
     }
     fn probe(&self) -> bool {
         match self {
             Self::Http1(connection) => connection.probe(),
+            #[cfg(feature = "http2")]
+            Self::Http2(connection) => connection.probe(),
         }
     }
 }
@@ -615,17 +656,7 @@ impl<C: Clock> Closing<'_, C> {
     ) -> Result<Closed, Error> {
         let ends = !self.io.is_cancelled() && output.is_complete();
         if ends {
-            let finishing = output.finish(self.io);
-            // Zero polls it once, without a timer. A time the clock cannot
-            // represent means no bound but `io`; `timeout` would instead fail
-            // at once and end the close.
-            if self.time.is_zero() {
-                let _ = finishing.now_or_never();
-            } else if self.clock.now().checked_add(self.time).is_some() {
-                let _ = self.clock.timeout(self.time, finishing).await;
-            } else {
-                let _ = finishing.await;
-            }
+            self.within(output.finish(self.io)).await;
         }
         // Both directions close regardless of the other's result.
         let input_closed = input.close().await;
@@ -633,6 +664,20 @@ impl<C: Clock> Closing<'_, C> {
         input_closed?;
         output_closed?;
         Ok(if ends { Closed::Ended } else { Closed::Abrupt })
+    }
+}
+impl<C: Clock> Closing<'_, C> {
+    /// Wait for `finishing` within the close time. Zero polls it once,
+    /// without a timer. A time the clock cannot represent means no bound but
+    /// `io`; `timeout` would instead fail at once and end the close.
+    async fn within<F: std::future::Future + Send>(&self, finishing: F) {
+        if self.time.is_zero() {
+            let _ = finishing.now_or_never();
+        } else if self.clock.now().checked_add(self.time).is_some() {
+            let _ = self.clock.timeout(self.time, finishing).await;
+        } else {
+            let _ = finishing.await;
+        }
     }
 }
 impl<'scope, R: ReadableStream + 'scope, W: WritableStream + 'scope> Http1Exchanges<'scope>
@@ -823,6 +868,122 @@ where
     state.close(closing).await
 }
 
+/// An HTTP/2 connection's session: it reads and writes the transport,
+/// publishes the peer's limit on concurrent streams as the registration's
+/// admission, and drains the connection once stopped, while exchanges open
+/// streams from their own tasks. A forced stop resets the streams.
+#[cfg(feature = "http2")]
+#[allow(clippy::too_many_arguments)]
+async fn http2_session<'scope, R, W, C>(
+    mut reader: R,
+    mut writer: W,
+    owner: &mut Owner<'scope>,
+    build: &mut Option<MultiplexBuildPermit<Connection<'scope>>>,
+    ready: &mut Option<oneshot::Sender<Result<(), Error>>>,
+    cancellation: &Cancellation,
+    stop: &Cancellation,
+    closing: &Closing<'_, C>,
+    options: &Options,
+) -> Result<Closed, Error>
+where
+    R: ReadableStream + 'scope,
+    W: WritableStream + 'scope,
+    C: Clock,
+{
+    use base_http2::{Driver, Role};
+    use std::{future::Future, pin::pin, task::Poll};
+    if cancellation.is_cancelled() {
+        let _ = reader.close().await;
+        let _ = writer.close().await;
+        return Err(Error::Cancelled);
+    }
+    // As HTTP/1's session: a stop before the commit abandons the connection.
+    let registration = if stop.is_cancelled() {
+        None
+    } else {
+        build
+            .take()
+            .unwrap()
+            .commit(owner.connection.clone(), Admission::concurrent(0))
+            .ok()
+    };
+    let Some(registration) = registration else {
+        let _ = reader.close().await;
+        let _ = writer.close().await;
+        return Ok(Closed::Abrupt);
+    };
+    owner.registration = Some(registration.clone());
+    let clock = closing.clock;
+    let io = closing.io;
+    let driver = Driver::new(Role::Client, options.http2.clone(), clock.now(), io);
+    let exchanges =
+        crate::writable::http2::Http2Exchanges::new(driver.clone(), registration.clone());
+    *lock(&owner.connection.inner.selected) = Some(ClientConnection::Http2(exchanges));
+    // The session publishes the driver's limit, which it assumes until the
+    // peer's SETTINGS says, when it first polls.
+    let mut limit = Some(0);
+    let ready = ready.take().expect("a session reports readiness once");
+    let _ = ready.send(Ok(()));
+    let mut input = base_buffer::StreamBuffer::new();
+    let (read, write) = {
+        let mut reading = pin!(driver.read(&mut reader, &mut input, clock, io));
+        let mut writing = pin!(driver.write(&mut writer, io));
+        let mut stopping = pin!(owner.connection.stopped(stop));
+        let (mut read, mut write, mut stopped) = (None, None, false);
+        std::future::poll_fn(|context| {
+            if !stopped && stopping.as_mut().poll(context).is_ready() {
+                // Exchanges in progress complete; no more are admitted.
+                stopped = true;
+                registration.retire();
+                driver.drain(clock.now());
+            }
+            if read.is_none()
+                && let Poll::Ready(result) = reading.as_mut().poll(context)
+            {
+                read = Some(result);
+            }
+            while limit.is_some()
+                && let Poll::Ready(current) = driver.poll_concurrency_limit(context, limit)
+            {
+                limit = current;
+                match current {
+                    Some(limit) => {
+                        registration.update(Admission::concurrent(limit as usize));
+                    }
+                    // GOAWAY, or the connection ended.
+                    None => {
+                        registration.retire();
+                    }
+                }
+            }
+            if write.is_none()
+                && let Poll::Ready(result) = writing.as_mut().poll(context)
+            {
+                write = Some(result);
+            }
+            match write {
+                Some(_) => Poll::Ready(()),
+                None => Poll::Pending,
+            }
+        })
+        .await;
+        (read, write.expect("the writer ended"))
+    };
+    registration.retire();
+    // The exchanges have learned how the connection ended; its own end is
+    // not a failure. Its output ends unless it failed or the stop was forced.
+    let ends = write.is_ok() && !io.is_cancelled();
+    let _ = read;
+    if ends {
+        closing.within(writer.finish(io)).await;
+    }
+    let input_closed = reader.close().await;
+    let output_closed = writer.close().await;
+    input_closed?;
+    output_closed?;
+    Ok(if ends { Closed::Ended } else { Closed::Abrupt })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,5 +1037,117 @@ mod tests {
         assert_eq!(client.pool_stats().total(), 0);
         peer.join().unwrap();
         block_on(scheduler.shutdown());
+    }
+
+    #[cfg(feature = "http2")]
+    #[test]
+    fn probing_and_opening_an_admitted_use_after_the_http2_session_closes_fail_and_release_it() {
+        use base_http_protocol::{HttpProtocols, Plaintext};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // A client that never closes fails the test rather than hanging it.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).unwrap();
+            // The client sent its preface, and no request.
+            assert!(bytes.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"));
+        });
+        let scheduler = NativeScheduler::new().unwrap();
+        let options = Options {
+            protocols: HttpProtocols {
+                enabled: vec![HttpProtocol::Http2],
+                plaintext: Plaintext::Http2,
+                require_alpn: false,
+            },
+            ..Default::default()
+        };
+        let (client, driver) = Client::new(&scheduler, Endpoint::new(address), options).unwrap();
+        let lifetime = Cancellation::new();
+        let application = async {
+            // Until the server's SETTINGS, the client assumes the server
+            // admits 100 streams, the assumed limit, so the use is admitted
+            // at once.
+            let active = client
+                .context
+                .acquire(&Cancellation::never())
+                .await
+                .unwrap();
+            let connection = active.clone_handle();
+            let pending = Pending::new(client.queue.clone()).unwrap();
+            // Another thread can close the session between admission and
+            // opening its stream.
+            lifetime.cancel();
+            while lock(&connection.inner.result).is_none() {
+                yield_now().await;
+            }
+            // The ended connection can open no more streams.
+            assert!(!connection.probe());
+            let opening = Open {
+                metadata: RequestMetadata::new(Method::GET),
+                interim: Box::new(ignore),
+                active,
+                pending,
+                cancellation: Cancellation::new(),
+                lifetime: Cancellation::never(),
+            };
+            let error = connection.open(opening).await.err().unwrap();
+            assert!(
+                matches!(
+                    &error,
+                    Error::Protocol(protocol)
+                        if matches!(
+                            &**protocol,
+                            base_http_protocol::ProtocolError::Http2(base_http2::Error::Closed)
+                        )
+                ),
+                "{error:?}"
+            );
+        };
+        // The timeout only bounds a broken test.
+        let (result, ()) = block_on(scheduler.timeout_local(
+            Duration::from_secs(15),
+            zip(driver.run(&scheduler, &lifetime), application),
+        ))
+        .expect("the client and its driver did not finish within 15 s");
+        result.unwrap();
+        // The failed open released its use, so the connection retired.
+        assert_eq!(client.pool_stats().total(), 0);
+        peer.join().unwrap();
+        block_on(scheduler.shutdown());
+    }
+
+    #[cfg(feature = "http2")]
+    #[test]
+    fn probing_an_http2_connection_whose_driver_ended_retires_its_registration() {
+        use base_pool::{Acquisition, MultiplexPool};
+        let pool = MultiplexPool::new(base_pool::Options::default()).unwrap();
+        let Ok(Acquisition::Build(build)) =
+            block_on(pool.acquire_or_reserve(&Cancellation::never()))
+        else {
+            unreachable!("an empty pool builds");
+        };
+        let registration = build
+            .commit(Connection::new(), Admission::concurrent(1))
+            .ok()
+            .unwrap();
+        let driver = base_http2::Driver::new(
+            base_http2::Role::Client,
+            base_http2::Options::default(),
+            std::time::Instant::now(),
+            &Cancellation::never(),
+        );
+        let exchanges = crate::writable::http2::Http2Exchanges::new(driver.clone(), registration);
+        assert!(exchanges.probe());
+        assert_eq!(pool.stats().live, 1);
+        // The connection ends before its session has seen it, so only the
+        // probe can retire its registration.
+        driver.stop();
+        assert!(!exchanges.probe());
+        let stats = pool.stats();
+        assert_eq!((stats.live, stats.retiring), (0, 1), "{stats:?}");
     }
 }

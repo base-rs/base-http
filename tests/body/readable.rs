@@ -1,7 +1,9 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use base_http::body::{BufferList, BufferedBody, EmptyBody, HeadBody, Read, ReadableBody};
+use base_http::body::{
+    Available, BufferList, BufferedBody, EmptyBody, HeadBody, Read, ReadableBody,
+};
 use base_scheduler::{Cancellation, Cancelled};
 use futures_lite::future::block_on;
 
@@ -40,6 +42,7 @@ fn provided_observations_are_conservative() {
     assert!(body.may_have_trailers());
     assert!(!body.is_rewindable());
     assert!(!body.rewind());
+    assert_eq!(body.available(), Available::UNKNOWN);
     let mut buffer = BufferList::new();
     let next = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
     assert!(buffer.is_empty() && next.is_end());

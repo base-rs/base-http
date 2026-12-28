@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{BufferList, Read, ReadableBody};
+use super::{Available, BufferList, Read, ReadableBody};
 use base_scheduler::Cancellation;
 use std::{future::Future, pin::Pin};
 
@@ -72,6 +72,10 @@ pub trait DynReadableBody: Send {
         buffer: &mut BufferList,
         limit: usize,
     ) -> Result<Option<Read>, Self::Error>;
+    /// As [`ReadableBody::available`]: nothing is promised by default.
+    fn dyn_available(&self) -> Available {
+        Available::UNKNOWN
+    }
 }
 
 impl<B: ReadableBody> DynReadableBody for B {
@@ -109,6 +113,9 @@ impl<B: ReadableBody> DynReadableBody for B {
         limit: usize,
     ) -> Result<Option<Read>, Self::Error> {
         ReadableBody::try_read(self, buffer, limit)
+    }
+    fn dyn_available(&self) -> Available {
+        ReadableBody::available(self)
     }
 }
 
@@ -155,6 +162,9 @@ impl<'b, E: std::error::Error + Send + Sync + 'static> ReadableBody
     fn try_read(&mut self, buffer: &mut BufferList, limit: usize) -> Result<Option<Read>, E> {
         self.dyn_try_read(buffer, limit)
     }
+    fn available(&self) -> Available {
+        self.dyn_available()
+    }
 }
 
 impl<E: std::error::Error + Send + Sync + 'static> ReadableBody for BoxedBody<'_, E> {
@@ -188,5 +198,8 @@ impl<E: std::error::Error + Send + Sync + 'static> ReadableBody for BoxedBody<'_
     }
     fn try_read(&mut self, buffer: &mut BufferList, limit: usize) -> Result<Option<Read>, E> {
         self.0.dyn_try_read(buffer, limit)
+    }
+    fn available(&self) -> Available {
+        self.0.dyn_available()
     }
 }

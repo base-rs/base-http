@@ -3,7 +3,7 @@
 
 use super::support::require_send;
 use base_http::body::{
-    BoxedBody, BufferList, BufferedBody, DynReadableBody, End, Read, ReadableBody,
+    Available, BoxedBody, BufferList, BufferedBody, DynReadableBody, End, Read, ReadableBody,
 };
 use base_scheduler::{Cancellation, Cancelled};
 use futures_lite::future::block_on;
@@ -15,6 +15,7 @@ fn exercise<B: ReadableBody<Error = Cancelled> + ?Sized>(body: &mut B) {
     assert_eq!(body.length(), Some(10));
     assert!(!body.may_have_trailers());
     assert!(body.is_rewindable());
+    assert_eq!(body.available(), Available::more(5));
 
     let mut buffer = BufferList::new();
     assert_eq!(
@@ -23,6 +24,7 @@ fn exercise<B: ReadableBody<Error = Cancelled> + ?Sized>(body: &mut B) {
     );
     assert_eq!(buffer.front().unwrap_or_default(), b"hello");
     buffer.advance(5);
+    assert_eq!(body.available(), Available::last(5));
     let read = block_on(body.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
     assert_eq!(
         (buffer.front().unwrap_or_default(), read),
@@ -131,4 +133,48 @@ fn an_erased_read_at_a_limit_of_0_keeps_the_body_s_answer() {
     let read = block_on(body.read(&mut buffer, 0, &Cancellation::never())).unwrap();
     assert_eq!(read.end, Some(End::default()));
     assert!(buffer.is_empty());
+}
+
+// Implements only the erased trait, keeping its default `dyn_available`.
+struct Erased;
+
+impl DynReadableBody for Erased {
+    type Error = Cancelled;
+
+    fn dyn_is_empty(&self) -> bool {
+        true
+    }
+    fn dyn_length(&self) -> Option<u64> {
+        Some(0)
+    }
+    fn dyn_may_have_trailers(&self) -> bool {
+        false
+    }
+    fn dyn_is_rewindable(&self) -> bool {
+        false
+    }
+    fn dyn_rewind(&mut self) -> bool {
+        false
+    }
+    fn dyn_close(&mut self, _: Option<Cancelled>) {}
+    fn dyn_read<'a>(
+        &'a mut self,
+        _: &'a mut BufferList,
+        _: usize,
+        _: &'a Cancellation,
+    ) -> base_http::body::BoxedRead<'a, Cancelled> {
+        Box::pin(async { Ok(Read::ended()) })
+    }
+    fn dyn_try_read(&mut self, _: &mut BufferList, _: usize) -> Result<Option<Read>, Cancelled> {
+        Ok(Some(Read::ended()))
+    }
+}
+
+// A body that implements only the erased trait promises nothing of what it
+// has available, even once boxed.
+#[test]
+fn a_body_erased_by_hand_promises_nothing_available() {
+    assert_eq!(Erased.dyn_available(), Available::UNKNOWN);
+    let boxed: Box<dyn DynReadableBody<Error = Cancelled>> = Box::new(Erased);
+    assert_eq!(BoxedBody::from(boxed).available(), Available::UNKNOWN);
 }

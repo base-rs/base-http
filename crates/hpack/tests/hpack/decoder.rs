@@ -53,6 +53,9 @@ fn reports_each_representation() {
         ]
     );
     assert_eq!(summary.field_count(), 8);
+    // Each field's name, value and 32, whether from the static table, the
+    // block, or a dynamic entry's name or whole entry.
+    assert_eq!(summary.size(), 42 + 46 + 38 + 47 + 41 + 46 + 46 + 46);
     assert_eq!(summary.limit_exceeded(), None);
     assert_eq!(
         table(decoder.table().iter()),
@@ -70,6 +73,31 @@ fn counts_the_section_size_as_rfc_9113_defines_it() {
     let (_, summary) = decode_detailed(&mut decoder, &[0x82, 0x84]).unwrap();
     assert_eq!(summary.size(), (7 + 3 + 32) + (5 + 1 + 32));
     assert_eq!(decoder.section(), SectionSummary::default());
+    // RFC 7541 C.4.1: a Huffman-coded `:authority` counts at its decoded size.
+    let mut block = vec![0x82, 0x86, 0x84, 0x41];
+    block.extend_from_slice(&huffman_www_example_com());
+    let (_, summary) = decode_detailed(&mut decoder, &block).unwrap();
+    assert_eq!(summary.size(), 42 + (7 + 4 + 32) + 38 + (10 + 15 + 32));
+    // The same value, not indexed, counts from the decoded bytes themselves.
+    let mut block = vec![0x01];
+    block.extend_from_slice(&huffman_www_example_com());
+    let (fields, summary) = decode_detailed(&mut decoder, &block).unwrap();
+    assert_eq!(
+        fields,
+        [(
+            field(":authority", "www.example.com"),
+            Some(1),
+            Indexing::NotIndexed
+        )]
+    );
+    assert_eq!(summary.size(), 10 + 15 + 32);
+}
+
+// `www.example.com`, Huffman-coded (RFC 7541 C.4.1).
+fn huffman_www_example_com() -> [u8; 13] {
+    [
+        0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+    ]
 }
 
 #[test]

@@ -1,0 +1,31 @@
+[package]
+name = "base-http2-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+base-buffer = "0.5.1"
+base-http2 = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "connection"
+path = "fuzz_targets/connection.rs"
+test = false
+doc = false
+bench = false
+
+# Fuzzing needs a nightly toolchain, so this stays outside the main workspace.
+[workspace]
+members = ["."]

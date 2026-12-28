@@ -37,6 +37,8 @@ struct Faults {
     writer_close_error: bool,
     socket_close_error: bool,
     cancel_on_read: Option<Cancellation>,
+    /// Reads fail once the input is exhausted, rather than reach EOF.
+    fail_reads: bool,
     /// The next write waits until it is cancelled or dropped.
     stall_next_write: bool,
 }
@@ -94,6 +96,9 @@ impl SocketStreamReader for Reader<'_> {
     ) -> OperationResult<usize> {
         cancellation.check()?;
         let mut input = self.0.input.lock().unwrap();
+        if input.is_empty() && self.0.faults().fail_reads {
+            return Err(io::Error::other("read failed").into());
+        }
         let count = buffer.len().min(input.len());
         for (target, byte) in buffer.iter_mut().zip(input.drain(..count)) {
             *target = byte;
@@ -290,13 +295,15 @@ impl SocketAccept for Memory {
 
 // Accept never fails transiently here, and these writers cannot end their
 // output, so connections never linger: serving reads the clock when it closes a
-// connection, but never waits on it.
+// connection, but never waits on it. HTTP/2's deadlines arm timers, which never
+// fire: each script ends, at its EOF, first.
 impl Clock for Memory {
     fn now(&self) -> Instant {
         Instant::now()
     }
-    async fn sleep_until(&self, _: Instant, _: &Cancellation) -> OperationResult<()> {
-        unreachable!("no accept backoff")
+    async fn sleep_until(&self, _: Instant, cancellation: &Cancellation) -> OperationResult<()> {
+        cancellation.cancelled().await;
+        Err(Cancelled.into())
     }
 }
 
@@ -669,5 +676,120 @@ fn a_listener_serves_connections_that_reject_nodelay() {
             memory.nodelay_attempts.load(Ordering::SeqCst),
             usize::from(tcp_nodelay)
         );
+    }
+}
+
+#[cfg(feature = "http2")]
+mod http2 {
+    use super::*;
+    use base_http_protocol::{HttpProtocol, HttpProtocols, Plaintext};
+
+    fn options(plaintext: Plaintext) -> base_http_server::Options {
+        base_http_server::Options {
+            protocols: HttpProtocols {
+                enabled: vec![HttpProtocol::Http1, HttpProtocol::Http2],
+                plaintext,
+                require_alpn: false,
+            },
+            ..Default::default()
+        }
+    }
+
+    // A client's preface, SETTINGS and window, then a GET that ends its stream.
+    fn request() -> Vec<u8> {
+        let mut client = base_http2::Connection::new(
+            base_http2::Role::Client,
+            base_http2::Options::default(),
+            Instant::now(),
+        );
+        let mut head = base_http::RequestMetadata::new(base_http::Method::GET);
+        head.scheme = Some(base_http::Scheme::HTTP);
+        head.authority = Some(base_http::Authority::from("example"));
+        head.path = Some(base_http::Path::from("/"));
+        client.open(&head, None, true).unwrap();
+        client.output().segments().flatten().copied().collect()
+    }
+
+    fn serve(
+        memory: &Memory,
+        plaintext: Plaintext,
+        cancellation: &Cancellation,
+    ) -> Result<u64, Error> {
+        block_on(base_http_server::serve_connection(
+            memory,
+            (),
+            &Hello::default(),
+            &options(plaintext),
+            cancellation,
+        ))
+    }
+
+    #[test]
+    fn a_connection_ended_by_its_input_retires_every_capability() {
+        // The end of input, with no GOAWAY, ends the connection and fails its
+        // open stream before it is answered: HTTP/2 has no half-close.
+        let memory = Memory::new(&request());
+        assert_eq!(
+            serve(&memory, Plaintext::Http2, &Cancellation::new()).unwrap(),
+            0
+        );
+        assert_eq!(memory.closes(), (1, 1, 1));
+    }
+
+    #[test]
+    fn retirement_failures_are_reported_after_a_clean_end() {
+        for (reader, message) in [
+            (true, "reader retirement failed"),
+            (false, "writer retirement failed"),
+        ] {
+            let memory = Memory::new(&request());
+            if reader {
+                memory.faults().reader_close_error = true;
+            } else {
+                memory.faults().writer_close_error = true;
+            }
+            let error = serve(&memory, Plaintext::Http2, &Cancellation::new()).unwrap_err();
+            assert!(matches!(error, Error::Io(_)), "{error:?}");
+            assert_eq!(error.source().unwrap().to_string(), message);
+            // Both directions close, whichever failed.
+            assert_eq!(memory.closes(), (1, 1, 1));
+        }
+    }
+
+    #[test]
+    fn a_read_failure_ends_the_connection_with_it() {
+        let memory = Memory::new(&request());
+        memory.faults().fail_reads = true;
+        let error = serve(&memory, Plaintext::Http2, &Cancellation::new()).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::Protocol(base_http_protocol::ProtocolError::Http2(
+                    base_http2::Error::Io(_)
+                ))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.source().unwrap().to_string(), "read failed");
+    }
+
+    #[test]
+    fn detection_reports_a_read_failure() {
+        let memory = Memory::new(b"PRI * HTTP");
+        memory.faults().fail_reads = true;
+        let error = serve(&memory, Plaintext::Detect, &Cancellation::new()).unwrap_err();
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
+        assert_eq!(error.source().unwrap().to_string(), "read failed");
+        assert_eq!(memory.closes(), (1, 1, 1));
+    }
+
+    #[test]
+    fn detection_stops_when_cancelled() {
+        let memory = Memory::new(b"PRI * HTTP");
+        let cancellation = Cancellation::new();
+        memory.faults().cancel_on_read = Some(cancellation.clone());
+        let error = serve(&memory, Plaintext::Detect, &cancellation).unwrap_err();
+        assert!(matches!(error, Error::Cancelled), "{error:?}");
+        assert_eq!(memory.output(), "");
     }
 }

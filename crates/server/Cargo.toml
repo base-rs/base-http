@@ -15,6 +15,7 @@ base-http-protocol = { version = "0.8.0", path = "../protocol" }
 base-endpoint = "0.8.0"
 base-http = { version = "0.8.0", path = "../.." }
 base-http1 = { version = "0.8.0", path = "../http1" }
+base-http2 = { version = "0.8.0", path = "../http2", optional = true }
 base-buffer = "0.5"
 base-scheduler = "0.9.0"
 futures-util = { version = "0.3.31", default-features = false, features = ["alloc", "async-await"] }
@@ -30,3 +31,14 @@ futures-lite = "2.6.1"
 # Independent TLS peers and protocol-version limits. Name aws-lc-rs, as base-endpoint does, so that a test build has one crypto provider feature of its own.
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 
+[features]
+# HTTP/2, negotiated with ALPN, by prior knowledge, or by preface detection.
+http2 = ["dep:base-http2", "base-http-protocol/http2"]
+
+[[example]]
+name = "http2"
+required-features = ["http2"]
+
+[[example]]
+name = "http2_bench"
+required-features = ["http2"]

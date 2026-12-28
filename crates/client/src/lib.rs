@@ -18,6 +18,14 @@ pub use writable::{PendingResponse, RequestBodyWriter, StreamingResponseBody, Wr
 use connection::Connection;
 pub use connection::SecurityFor;
 pub use driver::Driver;
+
+/// The HTTP engines this client is built with, which its [`Options::protocols`]
+/// select among: HTTP/1 always, and HTTP/2 with the `http2` feature.
+pub const ENGINES: &[base_http_protocol::HttpProtocol] = &[
+    base_http_protocol::HttpProtocol::Http1,
+    #[cfg(feature = "http2")]
+    base_http_protocol::HttpProtocol::Http2,
+];
 pub use error::Error;
 
 use base_http::{Authority, Scheme};
@@ -140,6 +148,9 @@ impl<C: Clone + Send + Sync> Security for Option<Tls<C>> {
 pub struct Options {
     pub pool: base_pool::Options,
     pub http1: base_http1::Options,
+    /// HTTP/2 connections' settings and limits.
+    #[cfg(feature = "http2")]
+    pub http2: base_http2::Options,
     /// HTTP engine selection, shared by plain and encrypted establishment.
     pub protocols: base_http_protocol::HttpProtocols,
     /// Bound accepted requests, including those still uploading and unread
@@ -177,6 +188,8 @@ impl Default for Options {
         Self {
             pool: base_pool::Options::default(),
             http1: base_http1::Options::default(),
+            #[cfg(feature = "http2")]
+            http2: base_http2::Options::default(),
             protocols: base_http_protocol::HttpProtocols::default(),
             request_count_limit: 1024,
             tcp_nodelay: true,
@@ -232,12 +245,9 @@ impl<'scope> Client<'scope> {
         Sec: SecurityFor<S> + 'scope,
     {
         options.validate()?;
-        let protocols: Vec<&[u8]> = options
-            .protocols
-            .enabled
-            .iter()
-            .map(|protocol| protocol.alpn())
-            .collect();
+        // Only the engines this client is built with are offered.
+        let protocols = options.protocols.alpn_protocols(ENGINES);
+        let protocols: Vec<&[u8]> = protocols.iter().map(Vec::as_slice).collect();
         let security = endpoint
             .security
             .with_alpn_protocols(&protocols)

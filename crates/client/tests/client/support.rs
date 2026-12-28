@@ -1,6 +1,10 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+// A server scripted from the sans-I/O HTTP/2 connection.
+#[cfg(feature = "http2")]
+pub mod http2;
+
 use base_http_client::{Client, Endpoint, Options, SecurityFor};
 use base_scheduler::{Cancellation, Clock};
 use base_scheduler_native::NativeScheduler;

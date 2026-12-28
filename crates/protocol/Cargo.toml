@@ -12,3 +12,8 @@ categories = ["web-programming", "network-programming"]
 
 [dependencies]
 base-http1 = { version = "0.8.0", path = "../http1" }
+base-http2 = { version = "0.8.0", path = "../http2", optional = true }
+
+[features]
+# HTTP/2: the `h2` identifier, prior knowledge and preface detection.
+http2 = ["dep:base-http2"]

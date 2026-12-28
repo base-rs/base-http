@@ -6,6 +6,8 @@ mod connection;
 mod error;
 mod graceful;
 mod handoff;
+#[cfg(feature = "http2")]
+mod http2;
 mod https;
 mod idle;
 mod options;
