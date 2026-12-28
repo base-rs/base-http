@@ -156,10 +156,10 @@ Tests send DATA that overruns each window, retain received chunks without readin
 ### Requirement
 
 - From a read of 8 KiB or more, a connection's input takes its storage from a pool of its own, of 32 KiB slots: one for each 16 KiB frame the connection's receive window admits, and two more for the frame being read and the read after it, at most 512 slots. A DATA frame's payload reaches the application in the slot it was read into, without an allocation, a copy or zeroed storage, while the pool has a slot free; when it has none, the payload is copied, as it is when it is less than half a slot.
-- A read fills at most the room left in a slot after the data, so that a partial frame and the read after it share one slot rather than moving to larger storage.
+- While the frame whose start the input holds fits a slot, a read fills at most the room left in a slot after it, so that a partial frame and the read after it share one slot rather than moving to larger storage; a frame larger than a slot is read without that limit.
 - 250 ms after the input's last read, its storage returns to the heap, a partial frame moving with it, and the pool's slab is freed once the application drops the last payload it holds from it. The period is a documented constant of the driver, not an option.
 - The connection's one timer meets this deadline with its others, set once for each period however many reads come, and is polled only when it has fired or been set, so that a connection receiving data does not read the clock on every wake.
-- Frames larger than a slot, under a raised `frame_size_limit`, are read into storage from the heap, as before.
+- Frames larger than a slot, under a raised `frame_size_limit`, are read into storage from the heap, as all frames were before the pool.
 
 ### Rationale
 
@@ -177,12 +177,13 @@ Receiving:
 - Over TLS, base-endpoint copies ciphertext into rustls's buffer (`read_tls`), and rustls copies the plaintext it decrypts into the input (`reader().read`). rustls's unbuffered interface decrypts in place, so records read into a slot would be decrypted there, removing both copies.
 - A payload less than half its storage, under 16 KiB in a slot, is copied into storage of its own size: base-buffer shares a piece only when it is at least half its storage, which bounds what a small piece pins. A pool's slots already bound what is pinned, so base-buffer could share smaller pieces of a slot, or a pool of smaller slots could take them, removing the copy of small frames and of a body's last frame.
 - When the pool has no slot free, as when the application keeps payloads after reading them, payloads are copied. A pool that grows within a bound while the application holds its slots would remove that copy.
-- A partial frame moves to fresh storage when its slot fills; with the other copies of 16 KiB or more, this measured 0.015 per frame, as before.
+- A partial frame moves to fresh storage when its slot fills; with the other copies of 16 KiB or more, this measured 0.015 per frame, as it did before the pool.
 - A stream's queue copies pieces of at most 1 KiB into the application's list rather than handing over their segments, since a segment of its own costs more than copying it.
+- Each slot is zeroed once, the first time its pool hands it out, since reads take `&mut [u8]`, which must be initialized. Asked on 2026-12-28 "Should base-buffer's `SlotPool` allocate its slab uninitialized and zero each slot the first time it's used, released as a base-buffer patch?", the user answered: "If it's safe to do so, I have no problem not zeroing them." Never zeroing would need reads into uninitialized memory, as `BorrowedBuf` or `ReadBuf` allow, across base-buffer, base-endpoint and base-scheduler: a later step, whose worth the measurements below bound.
 
 Sending:
 
-- The driver's output queue copies each DATA payload from the stream's list (`send_data_from` through `append_from` to `extend`, growing its blocks in `make_room`). PR 4b shares the payloads instead; a payload allocated from a provider leaving room for the 9-byte frame header before it, base-buffer's `Layer`, would be framed in place.
+- The driver's output queue copies each DATA payload from the stream's list (`send_data_from` through `append_from` to `extend`, growing its blocks in `make_room`). Sharing the payloads instead is the next step; a payload allocated from a provider leaving room for the 9-byte frame header before it, base-buffer's `Layer`, would be framed in place.
 - Over TLS, rustls copies plaintext into its records (`writer().write_vectored`), and base-endpoint copies the records out (`write_tls`). A payload from a provider layered over TLS, with its 5 bytes of headroom and 17 of tailroom, could be encrypted in place through rustls's unbuffered interface.
 - The kernel copies each write. Payloads in a pool registered with io_uring could be sent without that copy (`SEND_ZC`), above the size at which it pays.
 

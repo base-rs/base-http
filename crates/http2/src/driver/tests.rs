@@ -856,6 +856,15 @@ fn the_input_keeps_its_pool_while_reads_come_and_returns_a_partial_frame_to_the_
                 .is_some_and(|data| data.len() == 40_000)
         })
         .await;
+        let probe = |pools, deferrals, releases| Probe {
+            pools,
+            deferrals,
+            releases,
+            ..driver.probe()
+        };
+        assert_eq!(driver.probe(), probe(1, 0, 0));
+        // Every read of the bulk fitted a slot, frames and reads alike.
+        assert_eq!(driver.probe().largest_capacity, INPUT_SLOT_SIZE);
         // Half a frame comes 100 ms on, so that at 250 ms the release is
         // put off until 250 ms after it.
         clock.advance(Duration::from_millis(100));
@@ -873,18 +882,74 @@ fn the_input_keeps_its_pool_while_reads_come_and_returns_a_partial_frame_to_the_
         delivered(&peer).await;
         clock.advance(Duration::from_millis(200));
         delivered(&peer).await;
+        assert_eq!(driver.probe(), probe(1, 1, 0));
         // Then the input, idle, moves the partial frame to the heap.
         clock.advance(Duration::from_millis(100));
         delivered(&peer).await;
+        assert_eq!(driver.probe(), probe(1, 1, 1));
+        // Its storage is the heap's, holding the partial frame.
+        let released = driver.probe().released_capacity;
+        assert!((5_000..INPUT_SLOT_SIZE).contains(&released), "{released}");
+        // The rest of the frame completes it, and the bulk after it gives
+        // the input a pool again.
         peer.to_server.push(&frame[5_000..]);
         peer.send(id, &body[40_000 + size..], true);
         peer.until(|peer| peer.ended(id)).await;
         assert_eq!(peer.status(id), Some(Status::OK));
         assert_eq!(peer.received[&id], body);
+        assert_eq!(driver.probe(), probe(2, 1, 1));
         peer.to_server.close();
     };
     let (served, ()) = block_on(zip(served, scenario));
     assert!(matches!(served.read, Some(Ok(()))));
+    assert!(served.write.is_ok());
+    assert!(driver.error().is_none());
+}
+
+#[test]
+fn a_partial_frame_and_the_read_after_it_share_a_slot() {
+    let clock = TestClock::new();
+    let driver = server(Options::default(), &clock);
+    let mut peer = Peer::new(Options::default());
+    let pipes = pipes(&peer);
+    let served = serve(&driver, pipes, &clock, |incoming| {
+        let driver = driver.clone();
+        async move { echo(&driver, incoming).await }
+    });
+    let body: Vec<u8> = (0..60_000u32).map(|i| (i % 249) as u8).collect();
+    let scenario = async {
+        let id = peer.open("/echo", Some(body.len() as u64), false);
+        delivered(&peer).await;
+        let mut rest = &body[..];
+        while !rest.is_empty() {
+            let size = peer
+                .connection
+                .send_data_exact(id, rest.len(), true, |list, size| {
+                    list.extend(&rest[..size]);
+                    true
+                })
+                .unwrap();
+            rest = &rest[size..];
+        }
+        let output = peer.connection.output();
+        let frames: Vec<u8> = output.segments().flatten().copied().collect();
+        output.clear();
+        // The second frame's header and 16,376 bytes of its payload, more
+        // than a slot holds beside a read of the read size.
+        let first = frame::HEADER_SIZE + 16_384;
+        let partial = first + frame::HEADER_SIZE + 16_376;
+        peer.to_server.push(&frames[..partial]);
+        delivered(&peer).await;
+        peer.to_server.push(&frames[partial..]);
+        peer.until(|peer| peer.ended(id)).await;
+        assert_eq!(peer.received[&id], body);
+        // The partial frame and the read after it shared a slot, rather than
+        // moving to larger storage.
+        assert!(driver.probe().pools > 0);
+        assert_eq!(driver.probe().largest_capacity, INPUT_SLOT_SIZE);
+        peer.to_server.close();
+    };
+    let (served, ()) = block_on(zip(served, scenario));
     assert!(served.write.is_ok());
     assert!(driver.error().is_none());
 }
@@ -925,11 +990,42 @@ fn a_frame_larger_than_a_slot_is_read_whole() {
         peer.send(id, &body[size..], true);
         peer.until(|peer| peer.ended(id)).await;
         assert_eq!(peer.received[&id], body);
+        // The frame larger than a slot was read into larger storage, in a
+        // few reads rather than one for each byte past a slot.
+        assert!(driver.probe().pools > 0);
+        assert!(driver.probe().largest_capacity > INPUT_SLOT_SIZE);
+        assert!(driver.probe().reads < 100, "{:?}", driver.probe());
         peer.to_server.close();
     };
     let (served, ()) = block_on(zip(served, scenario));
     assert!(served.write.is_ok());
     assert!(driver.error().is_none());
+}
+
+#[test]
+fn the_reader_s_timer_does_not_keep_the_connection_s_state() {
+    let clock = TestClock::new();
+    let driver = server(Options::default(), &clock);
+    let peer = Peer::new(Options::default());
+    let (mut reader, _) = pipes(&peer);
+    let mut input = StreamBuffer::new();
+    let never = Cancellation::never();
+    // The reader arms its timer, for the preface's deadline, and waits.
+    {
+        let mut reading = pin!(driver.read(&mut reader, &mut input, &clock, &never));
+        let waker = std::task::Waker::noop();
+        assert!(
+            reading
+                .as_mut()
+                .poll(&mut Context::from_waker(waker))
+                .is_pending()
+        );
+    }
+    // The clock keeps the timer's waker, but not the state.
+    let state = Arc::downgrade(&driver.shared);
+    drop(driver);
+    assert!(state.upgrade().is_none());
+    clock.advance(Duration::from_secs(10));
 }
 
 #[test]

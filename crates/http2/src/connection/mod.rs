@@ -220,7 +220,7 @@ impl fmt::Debug for Connection {
 }
 
 /// The initial window size of every stream and the connection.
-const INITIAL_WINDOW: i64 = 65_535;
+pub(crate) const INITIAL_WINDOW: i64 = 65_535;
 
 /// The payload of the PING between a graceful shutdown's GOAWAY frames.
 const DRAIN_PING: [u8; 8] = *b"draining";

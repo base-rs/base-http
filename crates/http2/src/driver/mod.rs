@@ -29,7 +29,9 @@ pub use body::IncomingBody;
 pub use client::Answer;
 
 use crate::{
-    Connection, ConnectionError, ErrorCode, Event, Options, Role, SendError, frame::StreamId,
+    Connection, ConnectionError, ErrorCode, Event, Options, Role, SendError,
+    connection::INITIAL_WINDOW,
+    frame::{self, StreamId},
     stream_map::StreamMap,
 };
 use base_buffer::{BufferList, SlotPool, StreamBuffer};
@@ -47,7 +49,7 @@ use std::{
     io::{self, IoSlice},
     pin::pin,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
@@ -58,9 +60,10 @@ use std::{
 const OUTPUT_SIZE_LIMIT: usize = 64 << 10;
 
 /// The size of each slot of the pool the input takes its storage from: room
-/// for a frame of the default maximum size, 16 KiB of payload, and a read
-/// after it, so that the frame's payload is at least half its storage and
-/// shared with the application rather than copied.
+/// for a frame of the default maximum size, 16 KiB of payload after its
+/// 9-byte header, and a read after it, less those 9 bytes, so that the
+/// frame's payload is at least half its storage and shared with the
+/// application rather than copied.
 const INPUT_SLOT_SIZE: usize = 32 << 10;
 
 /// The most slots in the input's pool: a slab of 16 MiB.
@@ -187,6 +190,23 @@ struct Shared {
     // connection's receive window admits, and two for the frame being read
     // and the read after it.
     input_slot_count: usize,
+    // What the reader did with its input, for tests to check.
+    #[cfg(test)]
+    probe: Mutex<Probe>,
+}
+
+// What the reader did with its input: the pools it gave it, the releases it
+// put off and made, and the largest storage it read into.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Probe {
+    pools: usize,
+    deferrals: usize,
+    releases: usize,
+    reads: usize,
+    largest_capacity: usize,
+    // The input's capacity after its last release.
+    released_capacity: usize,
 }
 
 /// Why the connection ended.
@@ -306,9 +326,9 @@ impl Driver {
     /// A driver of a new connection, its preface queued. Streams'
     /// cancellations are children of `cancellation`.
     pub fn new(role: Role, options: Options, now: Instant, cancellation: &Cancellation) -> Self {
-        let input_slot_count = (options.connection_window_size as usize / (INPUT_SLOT_SIZE / 2)
-            + 2)
-        .min(INPUT_SLOT_COUNT_LIMIT);
+        // The connection's receive window is never below its initial size.
+        let window = (options.connection_window_size as usize).max(INITIAL_WINDOW as usize);
+        let input_slot_count = (window / (INPUT_SLOT_SIZE / 2) + 2).min(INPUT_SLOT_COUNT_LIMIT);
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
@@ -325,6 +345,8 @@ impl Driver {
                 signal: Arc::default(),
                 cancellation: cancellation.clone(),
                 input_slot_count,
+                #[cfg(test)]
+                probe: Mutex::default(),
             }),
         }
     }
@@ -342,8 +364,10 @@ impl Driver {
     /// pool of 32 KiB slots, one for each 16 KiB frame the connection's
     /// receive window admits and two more, at most 512: a DATA frame's
     /// payload is then handed to the application in its slot, without an
-    /// allocation, a copy or zeroed storage. A read fills at most the room
-    /// left in a slot after the data. Once no read has come for 250 ms, the
+    /// allocation, a copy or zeroed storage. While the frame the input holds
+    /// the start of fits a slot, a read fills at most the room left in a slot
+    /// after it, so that the frame and the read share one. Once no read has
+    /// come for 250 ms, the
     /// input returns to the heap, and the pool is freed with the last piece of
     /// it the application holds.
     pub async fn read<R: ReadableStream, C: Clock>(
@@ -367,7 +391,7 @@ impl Driver {
         // The timer is polled with the alarm's waker, and only once it rang
         // or was set, rather than on every wake, each poll reading the clock.
         let alarm = Arc::new(Alarm {
-            shared: self.shared.clone(),
+            shared: Arc::downgrade(&self.shared),
             rang: AtomicBool::new(false),
         });
         let alarm_waker = Waker::from(alarm.clone());
@@ -379,11 +403,22 @@ impl Driver {
         let mut read_at = clock.now();
         loop {
             let step = {
-                // A partial frame and the read after it fit a slot, rather
-                // than moving to larger storage, whose pieces are copied.
-                let limit = match INPUT_SLOT_SIZE.saturating_sub(input.len()) {
-                    0 => usize::MAX,
-                    room => room,
+                // A partial frame that fits a slot and the read after it
+                // share one, rather than moving to larger storage, whose
+                // pieces are copied. The data begins with the frame's header,
+                // once received processed what came before it; a frame larger
+                // than a slot, or a preface, is read without the limit. The
+                // limit is never 0, which would read as the end of input.
+                let frame_size = match input.data() {
+                    [high, middle, low, ..] => {
+                        frame::HEADER_SIZE + u32::from_be_bytes([0, *high, *middle, *low]) as usize
+                    }
+                    _ => 0,
+                };
+                let limit = if frame_size <= INPUT_SLOT_SIZE {
+                    INPUT_SLOT_SIZE.saturating_sub(input.len()).max(1)
+                } else {
+                    usize::MAX
                 };
                 let mut read = pin!(input.read_from(limit, async |spare| {
                     reader.read_into(spare, cancellation).await
@@ -428,8 +463,15 @@ impl Driver {
                     if release.is_some_and(|release| now >= release) {
                         let idle_at = read_at + INPUT_IDLE_PERIOD;
                         release = (now < idle_at).then_some(idle_at);
+                        #[cfg(test)]
+                        self.note(|probe| match release {
+                            Some(_) => probe.deferrals += 1,
+                            None => probe.releases += 1,
+                        });
                         if release.is_none() {
                             Self::return_to_heap(input);
+                            #[cfg(test)]
+                            self.note(|probe| probe.released_capacity = input.capacity());
                         }
                     }
                     let mut state = self.lock();
@@ -448,6 +490,11 @@ impl Driver {
                 }
                 Step::Read(Ok(n)) => {
                     let now = clock.now();
+                    #[cfg(test)]
+                    self.note(|probe| {
+                        probe.reads += 1;
+                        probe.largest_capacity = probe.largest_capacity.max(input.capacity());
+                    });
                     self.receive(input, now)?;
                     read_at = now;
                     if release.is_none() && n >= BULK_READ_SIZE {
@@ -455,6 +502,8 @@ impl Driver {
                             .expect("an input pool's options are valid");
                         *input = std::mem::take(input).with_provider(pool);
                         release = Some(now + INPUT_IDLE_PERIOD);
+                        #[cfg(test)]
+                        self.note(|probe| probe.pools += 1);
                     }
                 }
                 Step::Read(Err(error)) => {
@@ -466,6 +515,16 @@ impl Driver {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    fn note(&self, change: impl FnOnce(&mut Probe)) {
+        change(&mut lock(&self.shared.probe));
+    }
+
+    #[cfg(test)]
+    fn probe(&self) -> Probe {
+        *lock(&self.shared.probe)
     }
 
     // Move the input's data, a partial frame if any, to storage from the heap,
@@ -846,9 +905,10 @@ impl State {
 }
 
 // The waker of the reader's timer: it notes that the timer rang, and wakes
-// the reader to meet it.
+// the reader to meet it. It holds the connection's state weakly, so that a
+// clock keeping the waker longer than the timer does not keep the state.
 struct Alarm {
-    shared: Arc<Shared>,
+    shared: Weak<Shared>,
     rang: AtomicBool,
 }
 
@@ -861,7 +921,10 @@ impl Wake for Alarm {
         self.rang.store(true, Ordering::Release);
         // The reader is woken after the state's lock is released, as the
         // timer may ring on another thread at any time.
-        let waker = lock(&self.shared.state).reader_waker.take();
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let waker = lock(&shared.state).reader_waker.take();
         if let Some(waker) = waker {
             waker.wake();
         }
