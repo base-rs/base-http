@@ -36,8 +36,9 @@
 //! }
 //! ```
 use crate::{
-    InterimHandler, InterimResponses, Peer, Request, Response, body::ReadableBody,
-    interim::InterimSender,
+    InterimHandler, InterimResponses, Peer, Request, Response,
+    body::ReadableBody,
+    interim::{InterimRelay, InterimSender},
 };
 use base_scheduler::Cancellation;
 use std::{error::Error, future::Future, sync::Arc};
@@ -127,12 +128,19 @@ where
     handler.call(request, context, cancellation)
 }
 
-/// The context a server passes to its handler for one exchange: the
-/// connection's [`Peer`] and the hook for sending interim responses, such as
+/// The context a server passes to its handler for each exchange it serves:
+/// the connection's [`Peer`] and the hook for sending interim responses, such as
 /// 103 Early Hints, which the server writes.
 ///
 /// It borrows nothing from the server, so a handler's response cannot depend
 /// on it, and handlers need not name each protocol engine's writer.
+///
+/// A server reuses one context across the exchanges it runs one after
+/// another: on HTTP/2, one for each worker; on HTTP/1, one for each
+/// connection. Before each exchange it calls [`renew`](Self::renew), so a
+/// handler sees only its own exchange's state through the context, whatever
+/// an earlier handler did to it. Any field added to this context later must be
+/// reset by `renew` too.
 pub struct ServerContext {
     peer: Arc<Peer>,
     interim: InterimResponses<InterimSender>,
@@ -144,6 +152,25 @@ impl ServerContext {
             peer,
             interim: InterimResponses::new(interim),
         }
+    }
+
+    /// Prepare this context for the next exchange on `peer`'s connection: it
+    /// holds `peer`, gives the context a sender for `relay`'s current
+    /// exchange, either by moving its own sender from that relay to the
+    /// current exchange or by replacing a sender from any other relay, and
+    /// lets the context's interim responses be sent again after an earlier
+    /// handler finished them.
+    // Inlined into the server's loops, which call it before every exchange:
+    // called out of line, it cost more than the construction it replaces,
+    // whose call to `InterimRelay::sender` it also removes.
+    #[inline]
+    pub fn renew(&mut self, peer: &Arc<Peer>, relay: &InterimRelay) {
+        // A connection's peer never changes, so this only undoes a handler
+        // that swapped or replaced the whole context through `&mut`.
+        if !Arc::ptr_eq(&self.peer, peer) {
+            self.peer = peer.clone();
+        }
+        relay.renew(self.interim.restart());
     }
 
     /// The connection the request arrived on.

@@ -211,8 +211,9 @@ impl<R: ReadableStream + Send, W: WritableStream> Http2Connection<R, W> {
 
 /// A worker: accept a stream and run its exchange, the handler then its
 /// response, until the connection accepts no more. The exchange runs within
-/// the worker's own state, so that what it accepts moves least. Its relay
-/// outlives each exchange, as HTTP/1's one a connection does.
+/// the worker's own state, so that what it accepts moves least. Its relay and
+/// its context outlive each exchange, as HTTP/1's do a connection's, and the
+/// context is renewed for each.
 async fn work<'scope, H: Handler<'scope, ServerContext>>(
     worker: Worker,
     driver: &Driver,
@@ -222,6 +223,7 @@ async fn work<'scope, H: Handler<'scope, ServerContext>>(
     answered_count: &AtomicUsize,
 ) {
     let relay = InterimRelay::default();
+    let mut context = ServerContext::new(peer.clone(), relay.sender());
     while let Some(Incoming {
         stream,
         mut request,
@@ -233,7 +235,7 @@ async fn work<'scope, H: Handler<'scope, ServerContext>>(
             .scheme
             .get_or_insert_with(|| scheme.clone());
         let result = {
-            let mut context = ServerContext::new(peer.clone(), relay.sender());
+            context.renew(peer, &relay);
             let mut called = pin!(handler.call(request, &mut context, &cancellation));
             let mut next = pin!(relay.next());
             // Send each interim response the handler hands over while still
