@@ -928,12 +928,12 @@ fn a_pool_whose_slots_are_held_is_used_again_rather_than_built_beside() {
             echo(&driver, incoming).await;
         }
     });
-    let body: Vec<u8> = (0..16 * 32_768u32).map(|i| (i % 241) as u8).collect();
+    let body: Vec<u8> = (0..17 * 32_768u32).map(|i| (i % 241) as u8).collect();
     let scenario = async {
         let id = peer.open("/echo", Some(body.len() as u64), false);
         peer.until(|peer| peer.connection.send_capacity(id) >= body.len())
             .await;
-        for (period, part) in body.chunks(32_768).enumerate() {
+        for (period, part) in body.chunks(32_768).take(16).enumerate() {
             peer.send(id, part, false);
             delivered(&peer).await;
             clock.advance(Duration::from_millis(300));
@@ -957,14 +957,24 @@ fn a_pool_whose_slots_are_held_is_used_again_rather_than_built_beside() {
             }
         }
         assert_eq!(looks, [3, 8, 18, 38]);
-        // Once the handler has read every payload, the pool is dropped.
+        // A bulk read then uses the pool again, and the input returns to the
+        // heap 250 ms after it, not at the look 3.8 s away.
+        peer.send(id, &body[16 * 32_768..], true);
+        delivered(&peer).await;
+        clock.advance(Duration::from_millis(300));
+        delivered(&peer).await;
+        let probe = driver.probe();
+        assert_eq!(
+            (probe.pool_count, probe.release_count),
+            (1, 17),
+            "{probe:?}"
+        );
+        // Once the handler has read every payload, the next look, 250 ms
+        // after that return, drops the pool.
         release.send(()).unwrap();
-        peer.send(id, &[], true);
         peer.until(|peer| peer.ended(id)).await;
         assert_eq!(peer.received[&id], body);
-        // The next look, 4 s after the one at step 38, so 3.8 s after the
-        // steps, finds none held.
-        clock.advance(Duration::from_millis(3_700));
+        clock.advance(Duration::from_millis(200));
         delivered(&peer).await;
         assert_eq!(driver.probe().drop_count, 0);
         clock.advance(Duration::from_millis(100));

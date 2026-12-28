@@ -553,7 +553,8 @@ impl Driver {
                             let built = pool.is_none();
                             Self::take_pool(input, &mut pool);
                             pooled = true;
-                            release.get_or_insert(now + INPUT_IDLE_PERIOD);
+                            // A look at a kept pool may be seconds away.
+                            release = Some(now + INPUT_IDLE_PERIOD);
                             #[cfg(test)]
                             self.note(|probe| probe.pool_count += usize::from(built));
                         }
