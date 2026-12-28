@@ -485,7 +485,7 @@ impl<'scope> WritableRequest<'scope> {
     ) -> Result<(), Error> {
         self.output.write(buffer, end, cancellation).await
     }
-    /// Write a copy of `bytes`.
+    /// Write a copy of `bytes`, in a buffer of its own for each call.
     pub async fn write_all(
         &mut self,
         bytes: &[u8],
@@ -512,8 +512,9 @@ impl<'scope> WritableRequest<'scope> {
 }
 
 /// Direct request output. Each write sends from the caller's buffer, without a
-/// copy, through one boxed write, since the sink that owns the request writer
-/// hides its type; no producer queue is crossed.
+/// copy, exchanging it for the empty buffer of the sink that owns the request
+/// writer and running the sink's write in place, so that no write is boxed
+/// although the sink hides its type; no producer queue is crossed.
 #[must_use = "finish request output or explicitly abort it"]
 pub struct RequestBodyWriter<'scope> {
     sink: Option<PushSink<'scope>>,
@@ -540,10 +541,11 @@ impl Drop for Writing<'_, '_> {
     }
 }
 impl<'scope> RequestBodyWriter<'scope> {
-    /// Write all of the buffer's data, advancing the buffer, and finish the
-    /// request when `end` is given, with its trailers. The data is sent
-    /// from the caller's buffer, with its chunk's framing in one vectored
-    /// write, which allocates nothing. A write that is cancelled or dropped,
+    /// Write all of the buffer's data, emptying the buffer once it is sent,
+    /// and finish the request when `end` is given, with its trailers. The
+    /// data is sent from the caller's buffer, with its chunk's framing in one
+    /// vectored write; no future is boxed, so in steady state a write
+    /// allocates nothing of its own. A write that is cancelled or dropped,
     /// or fails for the exchange's own reasons, abandons the exchange. One whose transport
     /// fails, or whose stream the peer resets or whose connection ends, ends
     /// the output instead and leaves the response to be read, as a server
@@ -599,7 +601,10 @@ impl<'scope> RequestBodyWriter<'scope> {
         // dropped takes the sink, so the sink is idle. The caller's buffer is
         // exchanged for the idle owner's, which is empty, and sent by the
         // sink's write in place, so that a write allocates nothing; the
-        // caller has its buffer back, emptied, once the write is sent.
+        // caller has its buffer back, emptied, once the write is sent. A
+        // write dropped meanwhile cancels the exchange, through the guard,
+        // before the guard drops the sink with its write in progress; both
+        // then release the request writer as abandoned, as before.
         let (upload, slot) = sink.idle_owner().upload();
         debug_assert!(upload.is_empty() && slot.is_none());
         std::mem::swap(upload, buffer);
@@ -638,7 +643,7 @@ impl<'scope> RequestBodyWriter<'scope> {
         }
         Ok(())
     }
-    /// Write a copy of `bytes`.
+    /// Write a copy of `bytes`, in a buffer of its own for each call.
     pub async fn write_all(
         &mut self,
         bytes: &[u8],

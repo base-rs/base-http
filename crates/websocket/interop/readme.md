@@ -33,3 +33,36 @@ What the runs found, each fixed and covered by a Rust test:
 - **The full-duplex run answered only the latest of several pings,** and **dropped a message queued just before a violation** read in the same chunk. RFC 6455 permits the first, but Autobahn checks both (cases 2.10, and 3.2 to 5.15), and the unsplit session did neither. A ping read while the last pong waits for the writer now waits with it, and a failure's close goes after what is queued.
 
 The Ruby peer bounds its 64 MiB both-ways case to 1 MiB in flight. io-stream flushes the output before every read (`IO::Stream::Readable#fill_read_buffer`), under the lock that a blocked write holds. While its writes wait for Base to read, it can't read either, and Base stops reading once its echoes go unread. So an unbounded transfer deadlocks with any peer that buffers a bounded amount, which is a limit of io-stream, not of the protocol. Python's peer has no such limit.
+
+## Autobahn
+
+The [Autobahn test suite](https://github.com/crossbario/autobahn-testsuite)'s own image runs before each release, as the [design](../../../design/websocket.md#conformance-interoperability-and-performance-evidence) requires; CI runs its cases in process through `base-http-websocket-conformance`. Its fuzzingclient tests `examples/echo.rs` at `/` and `/duplex`, and its fuzzingserver tests `examples/autobahn_client.rs`, unsplit and full duplex, with the configurations in [`autobahn/`](autobahn):
+
+```sh
+cargo build --release --features client --example echo --example autobahn_client
+IMAGE=crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074
+mkdir -p reports
+BASE_HTTP_ADDRESS=127.0.0.1:9101 ../../../target/release/examples/echo & ECHO=$!
+docker run --rm --network host --user $(id -u):$(id -g) -v $PWD/autobahn:/config:ro -v $PWD/reports:/reports $IMAGE wstest -m fuzzingclient -s /config/fuzzingclient.json
+kill $ECHO
+docker run -d --rm --name fuzzingserver --network host --user $(id -u):$(id -g) -v $PWD/autobahn:/config:ro -v $PWD/reports:/reports $IMAGE wstest -m fuzzingserver -s /config/fuzzingserver.json
+BASE_HTTP_ADDRESS=127.0.0.1:9102 ../../../target/release/examples/autobahn_client
+BASE_HTTP_ADDRESS=127.0.0.1:9102 BASE_HTTP_AGENT=base-http-websocket-duplex BASE_HTTP_DUPLEX=1 ../../../target/release/examples/autobahn_client
+docker stop fuzzingserver
+```
+
+The reports are `reports/servers/index.html` and `reports/clients/index.html`.
+
+### Results, 2026-12-28
+
+Autobahn|Testsuite 25.10.1, the image above, against `main` at `06f6499e`. For each of the four agents, the server at `/` and `/duplex` and the client unsplit and full duplex, 517 cases:
+
+| Behaviour | Cases |
+| --- | --- |
+| OK | 298 |
+| INFORMATIONAL | 3: 7.1.6, 7.13.1 and 7.13.2 |
+| UNIMPLEMENTED | 216: sections 12 and 13, permessage-deflate, which Base does not support yet |
+| NON-STRICT or FAILED | none |
+
+The closing behaviour was OK in 514 cases and INFORMATIONAL in the same 3. The informational cases are informational by Autobahn's own definition, not failures: 7.1.6 sends a 256 KiB message, then a close, then a ping, and records the order of what follows, and 7.13.1 and 7.13.2 close with codes 5000 and 65535, whose handling RFC 6455 leaves undefined. The in-process port agrees: every case it runs passes, with nothing listed as expected to fail.
+

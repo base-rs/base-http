@@ -5,7 +5,10 @@
 //! state: each write sends the caller's buffer through its sink's write in
 //! place, and returns it emptied, for the caller to fill again. The counting
 //! allocator is the whole process's, so this is its own target; it counts
-//! the client's thread, not its peer's.
+//! the client's thread, where these writes run, and not its peer's or the
+//! scheduler's. The transport allocates once of its own when a write first
+//! blocks, registering the socket for readiness, so the warm-up makes the
+//! first writes block.
 #[path = "client/support.rs"]
 #[allow(dead_code, unused_imports)]
 mod support;
@@ -57,33 +60,43 @@ fn allocations() -> usize {
 // Writes counted, after writes that warm the connection up.
 const WARM: usize = 500;
 const WRITES: usize = 2_000;
-const SIZES: [usize; 2] = [16, 70_000];
+// The large pieces first: their warm-up, 35 MB, is more than the peer's
+// socket holds while it waits, so the writes block before any is counted.
+const SIZES: [usize; 2] = [70_000, 16];
+// Each size is written with a cancellation that is never cancelled, and with
+// one that may be, which each write's wait observes.
+const REQUESTS: usize = 2 * SIZES.len();
 
 // Write `WARM + WRITES` pieces of each of `SIZES` as one request's body,
-// filling one buffer again for each, and return the allocations of the
-// writes counted for each size.
+// filling one buffer again for each, under each kind of cancellation, and
+// return the allocations of the writes counted for each request.
 async fn write_pieces(client: &Client<'_>) -> Vec<usize> {
     let never = Cancellation::never();
     let mut counted = Vec::new();
     for size in SIZES {
-        let mut request = client.open(Method::POST, "/", &never).await.unwrap();
-        let piece = vec![7; size];
-        let mut buffer = BufferList::new();
-        let mut before = 0;
-        for write in 0..WARM + WRITES {
-            if write == WARM {
-                before = allocations();
+        for cancellation in [Cancellation::never(), Cancellation::new()] {
+            let mut request = client.open(Method::POST, "/", &never).await.unwrap();
+            let piece = vec![7; size];
+            let mut buffer = BufferList::new();
+            let mut before = 0;
+            for write in 0..WARM + WRITES {
+                if write == WARM {
+                    before = allocations();
+                }
+                buffer.extend(&piece);
+                request
+                    .write(&mut buffer, None, &cancellation)
+                    .await
+                    .unwrap();
+                assert!(buffer.is_empty());
             }
-            buffer.extend(&piece);
-            request.write(&mut buffer, None, &never).await.unwrap();
-            assert!(buffer.is_empty());
+            counted.push(allocations() - before);
+            request
+                .write(&mut buffer, Some(End::default()), &never)
+                .await
+                .unwrap();
+            assert!(request.finish(&never).await.unwrap().body.is_empty());
         }
-        counted.push(allocations() - before);
-        request
-            .write(&mut buffer, Some(End::default()), &never)
-            .await
-            .unwrap();
-        assert!(request.finish(&never).await.unwrap().body.is_empty());
     }
     counted
 }
@@ -92,8 +105,13 @@ async fn write_pieces(client: &Client<'_>) -> Vec<usize> {
 fn http1_writes_allocate_nothing_per_write() {
     let (address, peer) = peer(|listener| {
         let mut stream = accept(&listener);
-        for size in SIZES {
+        for request in 0..REQUESTS {
+            let size = SIZES[request / 2];
             assert!(head(&mut stream).starts_with("POST / HTTP/1.1\r\n"));
+            if request == 0 {
+                // Waiting, so that the first writes block.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             // Each write is one chunk, discarded as it arrives.
             let mut chunk = vec![0; size];
             for _ in 0..WARM + WRITES {
@@ -118,7 +136,7 @@ fn http1_writes_allocate_nothing_per_write() {
         client.begin_close();
     });
     peer.join().unwrap();
-    assert_eq!(counted, [0, 0], "{SIZES:?} B");
+    assert_eq!(counted, [0; REQUESTS], "{SIZES:?} B");
 }
 
 #[cfg(feature = "http2")]
@@ -127,7 +145,7 @@ fn http2_writes_allocate_nothing_per_write() {
     use support::http2::{Origin, options};
     let (address, origin) = peer(|listener| {
         let mut origin = Origin::accept(&listener, base_http2::Options::default());
-        for (index, _) in SIZES.iter().enumerate() {
+        for index in 0..REQUESTS {
             origin.until(|origin| origin.requests().len() > index);
             let id = origin.requests()[index];
             origin.until(|origin| origin.ended(id));
@@ -141,5 +159,5 @@ fn http2_writes_allocate_nothing_per_write() {
         client.begin_close();
     });
     origin.join().unwrap();
-    assert_eq!(counted, [0, 0], "{SIZES:?} B");
+    assert_eq!(counted, [0; REQUESTS], "{SIZES:?} B");
 }
