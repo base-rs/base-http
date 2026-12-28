@@ -38,8 +38,9 @@ jobs:
             echo "The server's documentation no longer links dependency types, so this check cannot see rustls types in signatures; update it." >&2
             exit 1
           fi
-          if grep -rli rustls target/doc/base_http*/; then
-            echo "The documentation names rustls in the files above; TLS is reached through base-endpoint's provider-neutral traits." >&2
+          # Match a crate whose name contains rustls, such as rustls, rustls_pki_types or tokio_rustls, or base-endpoint's rustls module, as a path segment of a link, so that prose naming rustls, such as the release notes the crate pages include from the readme, and links to items like base-endpoint's `from_rustls` pass.
+          if grep -rlE 'href="[^"]*/[a-z0-9_]*rustls[a-z0-9_]*/' target/doc/base_http*/; then
+            echo "The documentation links rustls items in the files above; TLS is reached through base-endpoint's provider-neutral traits." >&2
             exit 1
           fi
       - name: Require that the published crates depend on no TLS implementation
