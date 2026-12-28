@@ -268,6 +268,9 @@ impl<R: ReadableStream> LentInput<R> {
             .clone()
             .filter(Exchange::is_tunnel)
             .expect("only a switched exchange has raw input");
+        // With nothing buffered left for the protocol, the buffer goes until
+        // a read smaller than the read size needs it.
+        reader.release_drained();
         IncomingBody::new(reader, exchange, Framing::Fixed(0), None, true, false)
     }
 
@@ -824,6 +827,71 @@ mod tests {
         assert!(input.input().is_some_and(RequestReader::has_ended));
         assert!(input.input().is_some_and(RequestReader::is_switched));
         assert!(!input.is_reusable());
+    }
+
+    // Each read takes the next segment, cut to the room.
+    struct Segments(std::collections::VecDeque<&'static [u8]>);
+    impl ReadableStream for Segments {
+        async fn read_into(
+            &mut self,
+            buffer: &mut [u8],
+            _: &Cancellation,
+        ) -> OperationResult<usize> {
+            self.try_read_into(buffer).map_err(Into::into)
+        }
+        fn try_read_into(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let segment = self.0.pop_front().unwrap_or_default();
+            let n = segment.len().min(buffer.len());
+            buffer[..n].copy_from_slice(&segment[..n]);
+            Ok(n)
+        }
+        async fn close(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Switched input with nothing buffered gives back its buffer, and reads
+    // straight into the protocol's room; a read smaller than the read size
+    // takes a buffer again. With input buffered, it keeps the buffer.
+    #[test]
+    fn switched_input_with_nothing_buffered_gives_back_its_buffer() {
+        const HEAD: &[u8] =
+            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
+        // The switched protocol's first byte arrived with the head.
+        const HEAD_AND_A_BYTE: &[u8] =
+            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\nx";
+        let never = Cancellation::never();
+        for (first, released) in [(HEAD, true), (HEAD_AND_A_BYTE, false)] {
+            let mut input = LentInput::new(
+                RequestReader::new(
+                    Segments([first, b"frame", b"more"].into()),
+                    Options::default(),
+                )
+                .unwrap(),
+            );
+            let (request, exchange) = block_on(input.read_request(&never)).unwrap().unwrap();
+            drop(request);
+            block_on(input.reclaim());
+            exchange.switch();
+            let mut buffer = BufferList::new();
+            let mut switched = input.switched();
+            let held = |body: &IncomingBody<'_, Segments>| body.buffer_capacity() != 0;
+            assert_eq!(held(&switched), !released, "{first:?}");
+            if !released {
+                block_on(switched.read(&mut buffer, usize::MAX, &never)).unwrap();
+                assert_eq!(buffer.front(), Some(&b"x"[..]));
+                buffer.clear();
+            }
+            block_on(switched.read(&mut buffer, usize::MAX, &never)).unwrap();
+            assert_eq!(buffer.front(), Some(&b"frame"[..]), "{first:?}");
+            assert_eq!(held(&switched), !released, "{first:?}");
+            buffer.clear();
+            block_on(switched.read(&mut buffer, 2, &never)).unwrap();
+            assert_eq!(buffer.front(), Some(&b"mo"[..]), "{first:?}");
+            assert!(held(&switched), "{first:?}");
+            drop(switched);
+            block_on(input.close()).unwrap();
+        }
     }
 
     #[test]
