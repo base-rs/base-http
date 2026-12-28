@@ -607,6 +607,116 @@ fn an_http_1_0_response_without_keep_alive_stops_the_upload() {
     declined(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nrrrrr", false);
 }
 
+/// A body that never ends, 1 KiB a read, each read waiting until the server
+/// has read at least as many bytes as the body gave before. The server also
+/// counts the chunks' framing, a few bytes each, so the client's every write
+/// finds the connection's buffers all but empty and is taken at once.
+struct Lockstep {
+    given: usize,
+    read: Arc<AtomicUsize>,
+    closes: Arc<AtomicUsize>,
+}
+
+impl ReadableBody for Lockstep {
+    type Error = std::convert::Infallible;
+    fn close(&mut self, _: Option<Self::Error>) {
+        self.closes.fetch_add(1, Ordering::SeqCst);
+    }
+    async fn read(
+        &mut self,
+        buffer: &mut BufferList,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<body::Read, Self::Error> {
+        while self.read.load(Ordering::SeqCst) < self.given {
+            std::thread::yield_now();
+        }
+        let spare = buffer.spare_up_to(1 << 10);
+        let size = spare.len();
+        spare.fill(b'u');
+        buffer.filled(size);
+        self.given += size;
+        Ok(body::Read::more(size))
+    }
+}
+
+/// On drop, lets every [`Lockstep`] read through.
+struct Release(Arc<AtomicUsize>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.store(usize::MAX, Ordering::SeqCst);
+    }
+}
+
+// A server that reads the request as fast as the client writes it never
+// makes the client's writes wait, and the client still sees, within the 128
+// writes after which an upload yields, the response that stops the upload,
+// rather than writing until the body ends, which this one never does. The
+// server reads at most `LIMIT`, then closes the connection, so that a client
+// that misses the response fails the test rather than hanging it.
+#[test]
+fn a_response_that_closes_the_connection_stops_an_upload_that_never_waits() {
+    const LIMIT: usize = 16 << 20;
+    let read = Arc::new(AtomicUsize::new(0));
+    let closes = Arc::new(AtomicUsize::new(0));
+    let upload = Lockstep {
+        given: 0,
+        read: read.clone(),
+        closes: closes.clone(),
+    };
+    let (ended, ending) = mpsc::channel::<(usize, bool)>();
+    let (address, peer) = peer(move |listener| {
+        // Release a read waiting on what is left unread, even if this
+        // thread fails.
+        let _release = Release(read.clone());
+        let mut stream = accept(&listener);
+        head(&mut stream);
+        stream.get_mut().write_all(CLOSES).unwrap();
+        let mut data = vec![0; 1 << 16];
+        let mut total = stream.buffer().len();
+        stream.consume(total);
+        let end = loop {
+            read.store(total, Ordering::SeqCst);
+            if total >= LIMIT {
+                break false;
+            }
+            match stream.get_mut().read(&mut data).unwrap() {
+                0 => break true,
+                size => total += size,
+            }
+        };
+        ended.send((total, end)).unwrap();
+    });
+    let scheduler = NativeScheduler::new().unwrap();
+    run(&scheduler, address, Options::default(), async |client| {
+        let request = Request::new(Method::POST, "/", upload);
+        let mut response = client.call(request, &Cancellation::never()).await.unwrap();
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            1,
+            "the upload stops with the head"
+        );
+        let mut received = None;
+        until(|| {
+            // A server that failed fails the test at once.
+            received = match ending.try_recv() {
+                Err(mpsc::TryRecvError::Disconnected) => panic!("the server failed"),
+                result => result.ok(),
+            };
+            received.is_some()
+        })
+        .await;
+        let (total, end) = received.unwrap();
+        assert!(end && total < LIMIT, "the server read {total} bytes");
+        assert_eq!(body_of(&mut response).await, b"rrrrr");
+        drop(response);
+        until(|| client.pool_stats().total() == 0).await;
+        client.begin_close();
+    });
+    peer.join().unwrap();
+}
+
 // A server answers `answer` at once, then closes the connection once told,
 // while the client, sending `persistent`, sees whether the upload went on.
 fn going(answer: &'static [u8], persistent: Option<bool>) {
