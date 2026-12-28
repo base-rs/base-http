@@ -248,11 +248,13 @@ dependencies = [
 
 [[package]]
 name = "bake-test"
-version = "0.3.12"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d2802150f6ba9de1308c21d02333dabde8c90b84c259dc3002b9c885ec32891"
+checksum = "2af45505c6e4e8e1285cfdad23077d1c13f460d31e3ce4d37f931a8417f6ab17"
 dependencies = [
  "bake",
+ "rustc-demangle",
+ "serde",
  "serde_json",
  "toml_edit",
 ]
@@ -1524,6 +1526,12 @@ dependencies = [
  "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rusticata-macros"

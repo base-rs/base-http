@@ -6,6 +6,7 @@ mod input;
 mod output;
 mod reads;
 mod support;
+mod switch;
 mod wire;
 
 use base_http::{

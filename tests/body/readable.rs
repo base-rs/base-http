@@ -2,10 +2,13 @@
 // Copyright, 2026, by Samuel Williams.
 
 use base_http::body::{
-    Available, BufferList, BufferedBody, EmptyBody, HeadBody, Read, ReadableBody,
+    Available, BodyError, BodyReader, BufferList, BufferedBody, EmptyBody, HeadBody, Read,
+    ReadableBody, Streamable, WritableBody,
 };
-use base_scheduler::{Cancellation, Cancelled};
+use base_scheduler::{Cancellation, Cancelled, Clock, Parent};
+use base_scheduler_native::NativeScheduler;
 use futures_lite::future::block_on;
+use std::future::Future;
 
 // A minimal body that relies on every provided observation.
 #[derive(Default)]
@@ -90,6 +93,86 @@ fn borrowed_bodies_forward_reads_rewinding_and_closure() {
         assert!(buffer.is_empty());
         assert_eq!(minimal.reads, 0);
         assert!(matches!(minimal.closed, Some(Some(Cancelled))));
+    });
+}
+
+// A body that streams itself once, with a streamable that ends its output.
+struct Streaming(Option<Ending>);
+
+impl ReadableBody for Streaming {
+    type Error = Cancelled;
+
+    fn close(&mut self, _: Option<Cancelled>) {}
+
+    async fn read(
+        &mut self,
+        _: &mut BufferList,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<Read, Cancelled> {
+        Ok(Read::ended())
+    }
+
+    fn take_streamable(&mut self) -> Option<impl Streamable + use<>> {
+        self.0.take()
+    }
+}
+
+struct Ending;
+
+impl Streamable for Ending {
+    #[allow(clippy::manual_async_fn)]
+    fn stream<'a, 'p, I, O, P>(
+        self,
+        input: Option<I>,
+        mut output: O,
+        _: P,
+        _: &'a Cancellation,
+    ) -> impl Future<Output = Result<(), BodyError>> + Send + 'a
+    where
+        Self: 'a,
+        I: ReadableBody + 'a,
+        O: WritableBody + 'a,
+        P: Parent<'p> + 'p,
+        P::Scheduler: Clock + Sync,
+        'p: 'a,
+    {
+        async move {
+            assert!(input.is_none());
+            output.close_write(None);
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn borrowed_bodies_forward_their_streamable() {
+    let scheduler = NativeScheduler::new().unwrap();
+    let never = Cancellation::never();
+    let mut body = Streaming(Some(Ending));
+    let (mut reader, writer) = BodyReader::bounded(16, 1);
+    block_on(async {
+        // Taken through the borrow, once, as from the body itself.
+        let mut borrowed = &mut body;
+        let streamable = <&mut Streaming as ReadableBody>::take_streamable(&mut borrowed)
+            .expect("the body's streamable");
+        assert!(<&mut Streaming as ReadableBody>::take_streamable(&mut borrowed).is_none());
+        streamable
+            .stream(None::<EmptyBody>, writer, &scheduler, &never)
+            .await
+            .unwrap();
+        let mut buffer = BufferList::new();
+        let read = reader.read(&mut buffer, usize::MAX, &never).await.unwrap();
+        assert!(read.is_end());
+        assert!(buffer.is_empty());
+        // The body gave up its streamable, and its own reads still end.
+        assert!(body.0.is_none());
+        assert!(
+            body.read(&mut buffer, usize::MAX, &never)
+                .await
+                .unwrap()
+                .is_end()
+        );
     });
 }
 

@@ -60,7 +60,7 @@ The client retains request transmission while the server transmits the returned 
 
 ## Streamable switched exchanges
 
-Accepted 2026-11-24, not yet implemented.
+Accepted 2026-11-24. Implemented for HTTP/1: `Streamable` in [`streamable.rs`](../src/body/streamable.rs) and the server's switch path in [`connection.rs`](../crates/server/src/connection.rs), tested in [`streamable.rs`](../crates/server/tests/server/streamable.rs). The HTTP/2 server never takes a streamable: it sends every response body by reading it, a switched one's included, which streams it in both directions but gives a body that streams itself, such as a WebSocket session, no output. Taking one there, and over HTTP/3, follows.
 
 ### Requirement
 
@@ -80,21 +80,27 @@ pub trait ReadableBody: Send {
 /// A switched exchange's body that writes to the connection itself: a WebSocket's
 /// frames, or a tunnel's bytes.
 pub trait Streamable: Send {
-    fn stream<'a, O, P>(
+    fn stream<'a, 'p, I, O, P>(
         self,
+        input: Option<I>,
         output: O,
         parent: P,
         cancellation: &'a Cancellation,
-    ) -> impl Future<Output = Result<(), Error>> + Send + 'a
+    ) -> impl Future<Output = Result<(), BodyError>> + Send + 'a
     where
-        O: WritableStream + 'a,
-        P: Parent<'a>;
+        Self: 'a,
+        I: ReadableBody + 'a,
+        O: WritableBody + 'a,
+        P: Parent<'p> + 'p,
+        P::Scheduler: Clock + Sync,
+        'p: 'a;
 }
 ```
 
-- The handler returns its switching response as any other, so middleware sees and may change its head. A body that streams itself is built with what it reads, such as the request body, whose input becomes the switched protocol's bytes after the switch.
+- The handler returns its switching response as any other, so middleware sees and may change its head. A body that streams itself is built with what it needs, such as the request body, which is the switched input over HTTP/2 and HTTP/3, as below.
 - The server consults `take_streamable` only when it writes a switching head; a streamable body on any other response is an error. Otherwise it reads the body, and the switched bytes, as now.
 - Having written the head, the server calls `stream` with the connection's output, raw over HTTP/1 and the stream's data over HTTP/2 and HTTP/3, and polls it in the connection's task until it finishes, then retires the exchange. The output is lent only for the call, so it cannot outlive it.
+- Over HTTP/1 the server also gives `stream` the connection's input, taken back from the request body before the switch, with the bytes it read past the head, as hyper's [`upgrade::on`](https://docs.rs/hyper/1/hyper/upgrade/fn.on.html) and async-http's hijack hand over the connection; it is lent for the call too. The streamable then reads the input straight from the connection, rather than lending it to the request body for each read, and the request body's reads, and those of any body wrapping it, fail, even once read to its end, or end, if it was closed, as hyper and async-http bypass the request body. Over HTTP/2 and HTTP/3, whose streams share their connection, the input is `None` and the request body is the switched input. Decided by the user on 2026-12-27, after base-http-websocket's echo benchmark measured 200–400 fewer instructions per message over HTTP/1.
 - `stream` receives the connection's [parent](connection-placement.md): work it places runs in its own future when the server was given the scheduler, and as tasks of the scope when given a scope, which the server's shutdown also covers. A streamable that needs only concurrency joins futures, as async-websocket's sessions run fibers; one that needs parallel work places it.
 - `stream` receives the exchange's cancellation from the connection, as `ReadableBody::read` does, rather than one the handler captured: the user decided this on 2026-12-05, while designing [graceful shutdown](graceful-shutdown.md). The connection passes its [watched](https://github.com/base-rs/base-scheduler/blob/main/design/cancellation-watch.md) I/O signal, so the streamable's waits cost what `never` does without watching again, and over HTTP/2 and HTTP/3 each stream's own signal. A graceful stop reaches the streamable through that signal's `stop_requested()`, and forcing the stop cancels it.
 
@@ -108,7 +114,7 @@ The user chose this shape on 2026-11-24 over sending the switching head through 
 
 ### Scope
 
-`ReadableBody::take_streamable`, `Streamable` and `NotStreamable` in `base-http`; the switch paths of `base-http-server` for HTTP/1 now, and HTTP/2 and HTTP/3 as they arrive; the client's tunnels, which may stream the same way once [protocol switching](protocol-switching.md) gives the client its switched output.
+`ReadableBody::take_streamable`, `Streamable` and `NotStreamable` in `base-http`; the switch paths of `base-http-server` for HTTP/1 now, HTTP/2's once its server streams switched bodies, and HTTP/3's as it arrives; the client's tunnels, which may stream the same way once [protocol switching](protocol-switching.md) gives the client its switched output.
 
 ### Validation
 

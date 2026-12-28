@@ -13,6 +13,13 @@ pub type BoxedRead<'a, E> = Pin<Box<dyn Future<Output = Result<Read, E>> + Send 
 /// at run time, boxed as a [`DynReadableBody`]. A `BoxedBody` is already
 /// erased: hand it on as it is, since boxing it again would box each read
 /// twice.
+///
+/// Boxing hides whether the body streams itself: a `BoxedBody` never offers
+/// a [`Streamable`](super::Streamable) through
+/// [`take_streamable`](ReadableBody::take_streamable), whose return type is
+/// the hidden body's, so a switching response with a boxed body is read
+/// rather than streamed. Give a switching response a body that streams
+/// itself unboxed.
 pub struct BoxedBody<'a, E>(Box<dyn DynReadableBody<Error = E> + 'a>);
 
 impl<'a, E> BoxedBody<'a, E> {

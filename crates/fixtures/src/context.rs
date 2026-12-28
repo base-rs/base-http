@@ -275,7 +275,7 @@ impl Parts {
     ) -> T
     where
         P: Parent<'s, Scheduler = S> + 's,
-        Q: Parent<'l, Scheduler = S>,
+        Q: Parent<'l, Scheduler = S> + 'l,
         S: Scheduler + Sync + 'l + 's,
         H: for<'h> Handler<'h, ServerContext> + Sync,
     {
