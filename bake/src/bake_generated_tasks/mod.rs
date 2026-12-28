@@ -3,3 +3,5 @@
 use bake_benchmark as _;
 use bake_conformance as _;
 use base_project as _;
+use serde as _;
+use serde_json as _;

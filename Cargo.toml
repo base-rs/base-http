@@ -22,7 +22,6 @@ manifest = "bake/Cargo.toml"
 [workspace.metadata.bake.release]
 # Benchmark records and design notes are not changes to the published crates.
 notes-exclude = ["benchmarks", "design"]
-reviewers = ["base-rs/maintainers"]
 
 [workspace.metadata.bake.naming.allow]
 pool_max_idle_per_host = "hyper-util's legacy client builder method, which the client benchmark configures."
