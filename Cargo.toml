@@ -12,7 +12,7 @@ categories = ["web-programming", "network-programming"]
 include = ["src/**", "tests/**", "design/**", "/Cargo.toml", "/readme.md", "/license.md"]
 
 [workspace]
-members = ["crates/http1", "crates/hpack", "crates/hpack-conformance", "crates/protocol", "crates/server", "crates/client", "crates/content", "crates/websocket", "crates/fixtures", "bake"]
+members = ["crates/http1", "crates/hpack", "crates/hpack-conformance", "crates/http2", "crates/protocol", "crates/server", "crates/client", "crates/content", "crates/websocket", "crates/fixtures", "bake"]
 exclude = ["benchmarks"]
 resolver = "3"
 

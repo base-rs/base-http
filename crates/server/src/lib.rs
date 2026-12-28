@@ -14,6 +14,10 @@ use base_http::Scheme;
 use base_http_protocol::ProtocolError;
 
 mod connection;
+#[cfg(feature = "http2")]
+mod exchanges;
+#[cfg(feature = "http2")]
+mod http2;
 use base_scheduler::{
     Cancellation, Clock, OperationError, Parent, SocketAccept, SocketBind, SocketClose,
     SocketListen, SocketLocalAddress, SocketOpen, SocketOperation, SocketPeerAddress,
@@ -40,9 +44,20 @@ use std::{
 /// [`ServerContext`], which carries the connection's [`Peer`].
 pub use base_http::{Handler, HandlerContext, Peer, ServerContext, call_send};
 
+/// The HTTP engines this server is built with, which its [`Options::protocols`]
+/// select among: HTTP/1 always, and HTTP/2 with the `http2` feature.
+pub const ENGINES: &[base_http_protocol::HttpProtocol] = &[
+    base_http_protocol::HttpProtocol::Http1,
+    #[cfg(feature = "http2")]
+    base_http_protocol::HttpProtocol::Http2,
+];
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub http1: base_http1::Options,
+    /// HTTP/2's limits and settings, for connections that select it.
+    #[cfg(feature = "http2")]
+    pub http2: base_http2::Options,
     /// HTTP engine selection, shared by plain and encrypted establishment.
     pub protocols: base_http_protocol::HttpProtocols,
     pub connection_count_limit: usize,
@@ -83,6 +98,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             http1: base_http1::Options::default(),
+            #[cfg(feature = "http2")]
+            http2: base_http2::Options::default(),
             protocols: base_http_protocol::HttpProtocols::default(),
             connection_count_limit: 256,
             tcp_nodelay: true,
@@ -319,7 +336,7 @@ where
     // The outer owner closes the socket even when capability construction fails.
     let result = async {
         options.http1.validate()?;
-        let protocol = options.protocols.plaintext()?;
+        let protocol = options.protocols.plaintext(ENGINES)?;
         let mut reader = scheduler.socket_stream_reader(&socket)?;
         let writer = match scheduler.socket_stream_writer(&socket) {
             Ok(writer) => writer,
@@ -334,7 +351,12 @@ where
             scheduler.socket_peer_address(&socket).ok(),
             scheduler.socket_local_address(&socket).ok(),
         ));
-        ServerConnection::new(protocol, reader, writer, options)
+        #[cfg(feature = "http2")]
+        let connection =
+            ServerConnection::plaintext(protocol, reader, writer, options, scheduler, io).await?;
+        #[cfg(not(feature = "http2"))]
+        let connection = ServerConnection::plaintext(protocol, reader, writer, options);
+        connection
             .serve(
                 handler,
                 &peer,
@@ -656,12 +678,9 @@ where
         H: Handler<'p, ServerContext> + Sync,
     {
         let scheduler = parent.scheduler();
-        let protocols: Vec<&[u8]> = options
-            .protocols
-            .enabled
-            .iter()
-            .map(|protocol| protocol.alpn())
-            .collect();
+        // Only the engines this server is built with are offered.
+        let protocols = options.protocols.alpn_protocols(ENGINES);
+        let protocols: Vec<&[u8]> = protocols.iter().map(Vec::as_slice).collect();
         // Shared by every connection, which a spawned connection cannot borrow from this future.
         let acceptor = match self.acceptor.with_alpn_protocols(&protocols) {
             Ok(acceptor) => Arc::new(acceptor),
@@ -1064,7 +1083,7 @@ where
     let result = connection
         .with_duplex(scheduler, io, |reader, writer| async {
             options.http1.validate()?;
-            let protocol = options.protocols.negotiated(selected.as_deref())?;
+            let protocol = options.protocols.negotiated(selected.as_deref(), ENGINES)?;
             ServerConnection::new(protocol, reader, writer, options)
                 .serve(
                     handler,

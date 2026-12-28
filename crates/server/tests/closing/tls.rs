@@ -197,9 +197,9 @@ fn negotiated_http1_serves_https_requests_on_an_accepted_connection() {
     };
     let (served, _, (negotiated, response)) = tls_connection(
         &Hello,
-        server_config(protocols.alpn_protocols()),
+        server_config(protocols.alpn_protocols(base_http_server::ENGINES)),
         options,
-        protocols.alpn_protocols(),
+        protocols.alpn_protocols(base_http_server::ENGINES),
         |mut peer| {
             let negotiated = peer.conn.alpn_protocol().map(<[u8]>::to_vec);
             let local = peer.sock.local_addr().unwrap().to_string();
@@ -234,7 +234,7 @@ fn missing_alpn_is_rejected_when_negotiation_is_required() {
     };
     let (served, _, ()) = tls_connection(
         &Hello,
-        server_config(protocols.alpn_protocols()),
+        server_config(protocols.alpn_protocols(base_http_server::ENGINES)),
         options,
         Vec::new(),
         rejected,
@@ -281,9 +281,9 @@ fn invalid_http1_options_reject_a_negotiated_connection() {
     };
     let (served, _, ()) = tls_connection(
         &Hello,
-        server_config(HttpProtocols::default().alpn_protocols()),
+        server_config(HttpProtocols::default().alpn_protocols(base_http_server::ENGINES)),
         options,
-        HttpProtocols::default().alpn_protocols(),
+        HttpProtocols::default().alpn_protocols(base_http_server::ENGINES),
         rejected,
     );
     assert!(matches!(
@@ -304,7 +304,10 @@ fn listener_counts_a_connection_without_required_alpn_as_failed() {
         let peer = std::thread::spawn(move || {
             let result = std::panic::catch_unwind(|| {
                 rejected(handshake(address, Vec::new()));
-                let mut peer = handshake(address, HttpProtocols::default().alpn_protocols());
+                let mut peer = handshake(
+                    address,
+                    HttpProtocols::default().alpn_protocols(base_http_server::ENGINES),
+                );
                 peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                     .unwrap();
                 let mut peer = BufReader::new(peer);
@@ -335,6 +338,43 @@ fn listener_counts_a_connection_without_required_alpn_as_failed() {
         peer.join().unwrap().unwrap();
         assert_eq!(statistics.connections, 2);
         assert_eq!(statistics.requests, 1);
+        assert_eq!(statistics.failed_connections, 1);
+    });
+    block_on(scheduler.shutdown());
+}
+
+#[test]
+fn listener_counts_a_failed_handshake_as_a_failed_connection() {
+    let scheduler = scheduler();
+    block_on(async {
+        let (listener, address) = listener(&scheduler).await;
+        let cancellation = Cancellation::new();
+        let peer_cancel = cancellation.clone();
+        let peer = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| {
+                // Plain HTTP is no TLS record, so the handshake fails.
+                let mut socket = std::net::TcpStream::connect(address).unwrap();
+                socket
+                    .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .unwrap();
+                let mut rest = Vec::new();
+                let _ = socket.read_to_end(&mut rest);
+            });
+            peer_cancel.cancel();
+            result
+        });
+        let statistics = base_http_server::Server::new(
+            &Hello,
+            base_http_server::Endpoint::new(listener)
+                .with_tls(Acceptor::from_rustls(server_config(Vec::new()))),
+            &Options::default(),
+        )
+        .run(&scheduler, &cancellation)
+        .await
+        .unwrap();
+        peer.join().unwrap().unwrap();
+        assert_eq!(statistics.connections, 1);
+        assert_eq!(statistics.requests, 0);
         assert_eq!(statistics.failed_connections, 1);
     });
     block_on(scheduler.shutdown());
@@ -379,7 +419,7 @@ fn a_stop_finishes_an_https_exchange_in_progress_and_closes_idle_connections_wit
             let (cancellation, release) = (cancellation.clone(), handler.release.clone());
             std::thread::spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let alpn = HttpProtocols::default().alpn_protocols();
+                    let alpn = HttpProtocols::default().alpn_protocols(base_http_server::ENGINES);
                     let mut idle = handshake(address, alpn.clone());
                     // The connection is idle, rather than still in its handshake, when the stop arrives.
                     accepted(&mut idle);
@@ -432,7 +472,10 @@ fn a_request_already_sent_over_tls_when_the_stop_arrives_is_served() {
         let (listener, address) = listener(&scheduler).await;
         let (sent, sent_receiver) = std::sync::mpsc::channel();
         let peer = std::thread::spawn(move || {
-            let mut peer = handshake(address, HttpProtocols::default().alpn_protocols());
+            let mut peer = handshake(
+                address,
+                HttpProtocols::default().alpn_protocols(base_http_server::ENGINES),
+            );
             peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .unwrap();
             sent.send(()).unwrap();
@@ -445,11 +488,12 @@ fn a_request_already_sent_over_tls_when_the_stop_arrives_is_served() {
         let never = Cancellation::never();
         let (socket, _) = scheduler.socket_accept(&listener, &never).await.unwrap();
         scheduler.socket_close(listener).await.unwrap();
-        let connection =
-            Acceptor::from_rustls(server_config(HttpProtocols::default().alpn_protocols()))
-                .accept(&scheduler, socket, &never)
-                .await
-                .unwrap();
+        let connection = Acceptor::from_rustls(server_config(
+            HttpProtocols::default().alpn_protocols(base_http_server::ENGINES),
+        ))
+        .accept(&scheduler, socket, &never)
+        .await
+        .unwrap();
         sent_receiver.recv().unwrap();
         // Loopback delivers a write before it returns; the pause only guards a loaded host.
         std::thread::sleep(Duration::from_millis(20));
@@ -734,7 +778,7 @@ fn serve_large<T: Send + 'static>(
     let handler = Large {
         stall: stalls.then(|| stall.clone()),
     };
-    let alpn = HttpProtocols::default().alpn_protocols();
+    let alpn = HttpProtocols::default().alpn_protocols(base_http_server::ENGINES);
     let config = server_config(alpn.clone());
     let result = block_on(async {
         let (listener, address) = listener(&native).await;

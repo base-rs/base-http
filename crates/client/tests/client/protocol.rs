@@ -93,3 +93,68 @@ mod https_scope {
     base_http_fixtures::protocol_tests!(run: super::https_scope);
     base_http_fixtures::protocol_trailer_tests!(run: super::https_scope);
 }
+
+// HTTP/2 by prior knowledge on plain TCP, or by ALPN over TLS, with both
+// ends offering it first.
+#[cfg(feature = "http2")]
+fn http2_serve(app: App) -> ServerFixture<App> {
+    use base_http_protocol::{HttpProtocol, HttpProtocols, Plaintext};
+    let protocols = HttpProtocols {
+        enabled: vec![HttpProtocol::Http2, HttpProtocol::Http1],
+        plaintext: Plaintext::Http2,
+        require_alpn: false,
+    };
+    serve(app, Version::Http2)
+        .server_options(base_http_server::Options {
+            protocols: protocols.clone(),
+            ..Default::default()
+        })
+        .client_options(base_http_client::Options {
+            protocols,
+            ..Default::default()
+        })
+}
+
+#[cfg(feature = "http2")]
+fn http2(app: App, test: impl AsyncFnOnce(&Context<'_, NativeScheduler, App>)) {
+    http2_serve(app).run(test);
+}
+
+#[cfg(feature = "http2")]
+mod http2 {
+    base_http_fixtures::protocol_tests!(run: super::http2);
+    base_http_fixtures::protocol_trailer_tests!(run: super::http2);
+}
+
+#[cfg(feature = "http2")]
+fn http2_spawned(app: App, test: impl AsyncFnOnce(&Context<'_, NativeScheduler, App>)) {
+    http2_serve(app).run_spawned(test);
+}
+
+#[cfg(feature = "http2")]
+mod http2_spawned {
+    base_http_fixtures::protocol_tests!(run: super::http2_spawned);
+    base_http_fixtures::protocol_trailer_tests!(run: super::http2_spawned);
+}
+
+#[cfg(feature = "http2")]
+fn http2_scope(app: App, test: impl AsyncFnOnce(&Context<'_, NativeScheduler, App>)) {
+    http2_serve(app).run_in_scope(test);
+}
+
+#[cfg(feature = "http2")]
+mod http2_scope {
+    base_http_fixtures::protocol_tests!(run: super::http2_scope);
+    base_http_fixtures::protocol_trailer_tests!(run: super::http2_scope);
+}
+
+#[cfg(feature = "http2")]
+fn https2(app: App, test: impl AsyncFnOnce(&Context<'_, NativeScheduler, App>)) {
+    http2_serve(app).tls().run(test);
+}
+
+#[cfg(feature = "http2")]
+mod https2 {
+    base_http_fixtures::protocol_tests!(run: super::https2);
+    base_http_fixtures::protocol_trailer_tests!(run: super::https2);
+}

@@ -2,7 +2,7 @@
 // Copyright, 2020-2026, by Samuel Williams.
 // Copyright, 2025, by William T. Nelson.
 
-use super::{BufferList, Read, ReadableBody};
+use super::{Available, BufferList, Read, ReadableBody};
 use base_scheduler::{Cancellation, Cancelled};
 
 /// An empty body retaining the representation length for a HEAD response.
@@ -57,5 +57,9 @@ impl ReadableBody for HeadBody {
         _limit: usize,
     ) -> Result<Option<Read>, Self::Error> {
         Ok(Some(Read::ended()))
+    }
+
+    fn available(&self) -> Available {
+        Available::last(0)
     }
 }

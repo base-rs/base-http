@@ -7,7 +7,7 @@
 use crate::{Context, Latch, Scheduler, body};
 use base_http::{
     ClientContext, Fields, Method, Request, Response, ResponseMetadata, Status, Version,
-    body::{BodyError, BodyReader, BufferList, BufferedBody, End, Read, ReadableBody},
+    body::{Available, BodyError, BodyReader, BufferList, BufferedBody, End, Read, ReadableBody},
 };
 use base_http_server::{Handler, HandlerContext, ServerContext};
 use base_scheduler::Cancellation;
@@ -455,6 +455,14 @@ impl<B: ReadableBody> ReadableBody for Reply<B> {
             Self::Zeroes(body) => Ok(body.read(buffer, limit)),
         }
     }
+
+    fn available(&self) -> Available {
+        match self {
+            Self::Buffered(body) => body.available(),
+            Self::Echo(body) | Self::Stream(body) => body.available(),
+            Self::Staged(_) | Self::Zeroes(_) => Available::UNKNOWN,
+        }
+    }
 }
 
 fn never() -> Cancellation {
@@ -551,25 +559,26 @@ pub const DUPLEX_WINDOW: u64 = 4 * DUPLEX_CHUNK as u64;
 
 /// A request body streams up while its echo streams down at the same time, each [`DUPLEX_BODY`] long.
 ///
-/// The upload never runs more than [`DUPLEX_WINDOW`] ahead of the echo the test has received, so the exchange can only finish if the client delivers the response while it is still sending the request, and the server echoes the request while it is still receiving it. A client which finished its upload before reading the echo, or a server which read the whole request before replying, stalls the exchange until the test's deadline, whatever the sockets buffer. The request declares its length, so it is sent with `Content-Length` over either version, and so is the echo, an incoming body of known length without trailers.
+/// The upload never runs more than [`DUPLEX_WINDOW`] ahead of the echo the test has received, so the exchange can only finish if the client delivers the response while it is still sending the request, and the server echoes the request while it is still receiving it. A client which finished its upload before reading the echo, or a server which read the whole request before replying, stalls the exchange until the test's deadline, whatever the sockets buffer. The request declares its length, so it is sent with `Content-Length` over every version, and so is the echo, an incoming body of known length. Over HTTP/1 that length frames it, so it has no trailers; over HTTP/2 any body may end with trailers.
 pub async fn duplex_stream<S: Scheduler, H: Borrow<App>>(context: &Context<'_, S, H>) {
+    let http2 = context.version() == Version::Http2;
     duplex(context, "/duplex", |may_have_trailers, length| {
         // The request's known length frames it, and the echo inherits it.
         assert!(
-            !may_have_trailers && length == Some(DUPLEX_BODY),
+            may_have_trailers == http2 && length == Some(DUPLEX_BODY),
             "the echo's framing: may have trailers {may_have_trailers}, length {length:?}"
         );
     })
     .await;
 }
 
-/// As [`duplex_stream`], but the server streams the echo back as a body of unknown length which may have trailers, so over HTTP/1.1 the response is chunked while the fixed-length request is still being received. HTTP/1.0 has no chunked framing, so there the echo is close-delimited.
+/// As [`duplex_stream`], but the server streams the echo back as a body of unknown length which may have trailers, so over HTTP/1.1 the response is chunked while the fixed-length request is still being received. HTTP/1.0 has no chunked framing, so there the echo is close-delimited. HTTP/2 frames every body the same way.
 pub async fn duplex_chunked_stream<S: Scheduler, H: Borrow<App>>(context: &Context<'_, S, H>) {
-    let chunked = context.version() == Version::Http11;
+    let trailers = matches!(context.version(), Version::Http11 | Version::Http2);
     duplex(context, "/duplex-chunked", |may_have_trailers, length| {
-        // Only a chunked incoming body may have trailers; neither a chunked nor a close-delimited one has a length.
+        // Only a chunked or HTTP/2 incoming body may have trailers; none of them has a length.
         assert!(
-            may_have_trailers == chunked && length.is_none(),
+            may_have_trailers == trailers && length.is_none(),
             "the echo's framing: may have trailers {may_have_trailers}, length {length:?}"
         );
     })
@@ -732,7 +741,7 @@ pub async fn broken_server<S: Scheduler, H: Borrow<App>>(context: &Context<'_, S
 
 /// A response body shorter than its declared length fails the client's read.
 ///
-/// The server abandons the connection, so the cause depends on the transport: plaintext reports a truncated message, and TLS reports the missing close notification instead.
+/// Over HTTP/1 the server abandons the connection, so the cause depends on the transport: plaintext reports a truncated message, and TLS reports the missing close notification instead. Over HTTP/2 the server resets the stream alone, with `INTERNAL_ERROR`, over either transport.
 pub async fn incorrect_length<S: Scheduler, H: Borrow<App>>(context: &Context<'_, S, H>) {
     let mut response = context
         .client()
@@ -754,10 +763,15 @@ pub async fn incorrect_length<S: Scheduler, H: Borrow<App>>(context: &Context<'_
         ("https", "TLS close notification"),
     ];
     let scheme = context.endpoint().scheme();
-    let (_, expected) = CAUSES
-        .iter()
-        .find(|(known, _)| *known == scheme)
-        .expect("a known scheme");
+    let expected = if context.version() == Version::Http2 {
+        "reset by the peer with INTERNAL_ERROR"
+    } else {
+        let (_, expected) = CAUSES
+            .iter()
+            .find(|(known, _)| *known == scheme)
+            .expect("a known scheme");
+        expected
+    };
     let cause = chain.last().expect("an error message").contains(expected);
     assert!(cause, "unexpected failure: {chain:?}");
 }

@@ -64,6 +64,20 @@ impl std::error::Error for Error {
     }
 }
 impl Error {
+    /// Whether the server refused the request before processing it, so that
+    /// it may be sent again: an HTTP/2 stream reset with `REFUSED_STREAM`,
+    /// as streams above a GOAWAY's last are. The client never sends it again
+    /// itself, since it cannot replay a request body it has consumed.
+    pub fn is_refused(&self) -> bool {
+        match self {
+            #[cfg(feature = "http2")]
+            Self::Protocol(error) => {
+                matches!(&**error, base_http_protocol::ProtocolError::Http2(error) if error.is_refused())
+            }
+            _ => false,
+        }
+    }
+
     /// Classify a transport establishment failure, preserving cancellation.
     pub(crate) fn connect(address: SocketAddr, error: base_scheduler::OperationError) -> Self {
         match error {
@@ -135,6 +149,16 @@ impl From<base_scheduler::OperationError> for Error {
 impl From<base_http::body::BodyError> for Error {
     fn from(error: base_http::body::BodyError) -> Self {
         Self::Body(error)
+    }
+}
+
+#[cfg(feature = "http2")]
+impl From<base_http2::Error> for Error {
+    fn from(error: base_http2::Error) -> Self {
+        match error {
+            base_http2::Error::Cancelled => Self::Cancelled,
+            error => Self::Protocol(Arc::new(base_http_protocol::ProtocolError::Http2(error))),
+        }
     }
 }
 

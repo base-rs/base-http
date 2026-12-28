@@ -115,3 +115,56 @@ impl End {
         self.trailers.map(|trailers| *trailers)
     }
 }
+
+/// What a body's next [`try_read`](super::ReadableBody::try_read) adds,
+/// promised exactly, as [`available`](super::ReadableBody::available)
+/// reports it, so that a consumer can frame the data before reading it, as
+/// HTTP/2 writes a DATA frame's header first and reads the payload after it.
+///
+/// When `size` is not 0 or `end` is set, the body's next read, a `try_read`
+/// with any `limit`, with no call that takes the body mutably between,
+/// returns `Ok(Some(read))` having appended exactly `min(size, limit)` bytes,
+/// `read.size`. When `end` is set and `limit` is at least `size`, that read
+/// ends the body without trailers, `Read::last(size, None)`; when `limit` is
+/// less, it does not end it. When `end` is not set, nothing is promised about
+/// the end: the read may still end the body, with or without trailers. `size`
+/// 0 with `end` set promises that the next read ends the body, adding
+/// nothing and without trailers, at any limit.
+///
+/// [`Available::UNKNOWN`], `size` 0 without `end`, the default, promises
+/// nothing: the next read may add any data, wait, or fail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Available {
+    /// The bytes the next `try_read` appends, at most its limit.
+    pub size: usize,
+    /// Whether the read that appends all `size` bytes ends the body, without
+    /// trailers.
+    pub end: bool,
+}
+
+impl Available {
+    /// Nothing promised.
+    pub const UNKNOWN: Self = Self {
+        size: 0,
+        end: false,
+    };
+
+    /// `size` bytes, with more or an end with trailers to follow, or an
+    /// unknown end.
+    #[inline]
+    pub const fn more(size: usize) -> Self {
+        Self { size, end: false }
+    }
+
+    /// `size` bytes, the body's last, ending without trailers.
+    #[inline]
+    pub const fn last(size: usize) -> Self {
+        Self { size, end: true }
+    }
+
+    /// Whether anything is promised.
+    #[inline]
+    pub const fn is_known(&self) -> bool {
+        self.size != 0 || self.end
+    }
+}

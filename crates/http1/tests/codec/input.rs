@@ -77,6 +77,37 @@ fn an_absolute_target_without_a_path_requests_the_root() {
 }
 
 #[test]
+fn input_already_read_comes_first() {
+    // Read sizes smaller than the input already read, and larger.
+    for size in [1, 4, 32] {
+        let mut input = RequestReader::with_input(
+            input(b"T / HTTP/1.1\r\nHost: x\r\n\r\n", 3),
+            Options {
+                read_size: size,
+                ..Options::default()
+            },
+            b"GE",
+        )
+        .unwrap();
+        let (request, _) = block_on(input.read_request(&Cancellation::never()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.method, Method::GET);
+    }
+    assert!(is_invalid(
+        RequestReader::with_input(
+            input(b"", 1),
+            Options {
+                read_size: 0,
+                ..Options::default()
+            },
+            b"G"
+        ),
+        "invalid HTTP/1 limits"
+    ));
+}
+
+#[test]
 fn input_failures_while_reading_a_head_prevent_reuse() {
     for bytes in [&b""[..], b"GET / HTTP/1.1\r\n"] {
         let mut input = RequestReader::new(failing_input(bytes), Options::default()).unwrap();

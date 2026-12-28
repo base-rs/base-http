@@ -210,6 +210,18 @@ impl<R: ReadableStream> RequestReader<R> {
         })
     }
 
+    /// A reader whose input begins with `input`, bytes already read from
+    /// `reader`, such as those a server inspected to detect the protocol.
+    pub fn with_input(reader: R, options: Options, input: &[u8]) -> Result<Self, Error> {
+        let mut this = Self::new(reader, options)?;
+        if this.buffer.len() < input.len() {
+            this.buffer.resize(input.len(), 0);
+        }
+        this.buffer[..input.len()].copy_from_slice(input);
+        this.end = input.len();
+        Ok(this)
+    }
+
     /// Whether a read has returned the end of the input: the peer has ended
     /// its output, so nothing it sends can be left unread.
     pub fn has_ended(&self) -> bool {

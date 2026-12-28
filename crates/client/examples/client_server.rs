@@ -189,7 +189,8 @@ fn tls_configuration() -> Result<(Connector, Acceptor)> {
     )?;
     let connector = Connector::new(&Configuration::new().with_trust_store(trust))?;
     // The client sets its own ALPN protocols; this hand-served connection takes the defaults.
-    let protocols = base_http_protocol::HttpProtocols::default().alpn_protocols();
+    let protocols =
+        base_http_protocol::HttpProtocols::default().alpn_protocols(base_http_client::ENGINES);
     let protocols: Vec<&[u8]> = protocols.iter().map(Vec::as_slice).collect();
     let acceptor = Acceptor::new(&Configuration::new().with_identity(identity))?
         .with_alpn_protocols(&protocols)?;
