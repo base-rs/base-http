@@ -78,23 +78,36 @@ async fn send<W: WritableStream>(
         .value
         .as_mut()
         .expect("request output drops its sink after the end");
-    checked(
+    let mut transport = false;
+    let result = checked(
         checked(
             async {
-                writer
-                    .write(buffer, end, exchange)
-                    .await
-                    .map_err(Error::from)
+                writer.write(buffer, end, exchange).await.map_err(|error| {
+                    transport = is_transport(&error);
+                    Error::from(error)
+                })
             },
             cancellation,
         ),
         lifetime,
     )
-    .await?;
+    .await;
+    if let Err(error) = result {
+        if transport {
+            output.fail(error.clone());
+        }
+        return Err(error);
+    }
     if ends {
         output.complete();
     }
     Ok(())
+}
+
+/// Whether a request writer's failure is its transport's, which ends the
+/// output but leaves the response to be read, rather than the exchange's own.
+pub(crate) fn is_transport(error: &base_http1::Error) -> bool {
+    matches!(error, base_http1::Error::Io(_))
 }
 
 impl<W: WritableStream> Owner for Writer<'_, W> {
@@ -150,6 +163,12 @@ struct HeadRead<B> {
 trait Held: ReadableBody<Error = Error> {
     /// Return the input, the body having ended.
     fn complete(&mut self);
+    /// Note whether the server wants the rest of the request, as the final
+    /// head just read says, before the head is returned. Deciding here rather
+    /// than in the head's future keeps that future's result in place, where
+    /// deciding between its read and its result copied the result once more,
+    /// 320 bytes for each HTTP/1 response.
+    fn decide_rest(&mut self);
 
     // After a read: an ended body returns its input.
     fn settle<T>(
@@ -177,6 +196,17 @@ struct ResponseInput<'scope, R> {
 impl<R: ReadableStream + Send> Held for ResponseInput<'_, R> {
     fn complete(&mut self) {
         self.input.complete();
+    }
+    fn decide_rest(&mut self) {
+        // A server that answers that it closes the connection wants none of
+        // the rest of the request (RFC 9112 §9.5). A tunnel's request has no
+        // body, so there is no rest to decline: whether its response
+        // switched or refused, its writes report that, as before.
+        if self.input.value.as_ref().unwrap().closes() && !self.input.completion.is_tunnel() {
+            self.input.completion.decline_rest();
+        } else {
+            self.input.completion.want_rest();
+        }
     }
 }
 
@@ -251,7 +281,6 @@ impl<R: ReadableStream + Send> ReadableBody for ResponseInput<'_, R> {
 
 pin_project! {
     #[project = ReceivingProjection]
-    #[project_replace = ReceivingReplacement]
     enum Receiving<B, F> {
         Head { #[pin] future: F },
         Body { body: B },
@@ -269,13 +298,16 @@ where
             unreachable!("a response head is read once");
         };
         let result = std::task::ready!(future.poll(cx));
+        // From here the state is set in place, which drops the old one there,
+        // rather than replaced, which would return it to be dropped.
         let HeadRead { metadata, mut body } = match result {
             Ok(read) => read,
             Err(error) => {
-                self.project_replace(Self::Done);
+                self.set(Self::Done);
                 return Poll::Ready(Err(error));
             }
         };
+        body.decide_rest();
         let head = Head {
             metadata,
             length: body.length(),
@@ -285,9 +317,9 @@ where
         if head.empty {
             // The decoder has already returned its input direction.
             body.complete();
-            self.project_replace(Self::Done);
+            self.set(Self::Done);
         } else {
-            self.project_replace(Self::Body { body });
+            self.set(Self::Body { body });
         }
         Poll::Ready(Ok(head))
     }
@@ -511,26 +543,39 @@ pub struct RequestBodyWriter<'scope> {
 }
 struct Writing<'a, 'scope> {
     sink: &'a mut Option<PushSink<'scope>>,
-    cancellation: Cancellation,
+    exchange: &'a ExchangeCompletion<'scope>,
     armed: bool,
 }
 impl Drop for Writing<'_, '_> {
     fn drop(&mut self) {
         if self.armed {
-            self.cancellation.cancel();
+            // An output whose transport failed, or whose rest the server
+            // declined, has ended without cancelling its exchange, whose
+            // response may still be read.
+            if !self.exchange.is_failed() && !self.exchange.is_rest_declined() {
+                self.exchange.cancellation.cancel();
+            }
             self.sink.take();
         }
     }
 }
-impl RequestBodyWriter<'_> {
+impl<'scope> RequestBodyWriter<'scope> {
     /// Write all of the buffer's data, advancing the buffer, and finish the
     /// request when `end` is given, with its trailers. The data is sent
     /// from the caller's buffer, with its chunk's framing in one vectored
-    /// write. A write that fails, is cancelled or is dropped abandons the
-    /// exchange. A peer that stops the request before its end, as an HTTP/2
-    /// server that answered may (RFC 9113 §8.1), ends the output: the write
-    /// discards what it was not sent and succeeds, and later writes report
-    /// `Error::Closed`.
+    /// write. A write that is cancelled or dropped, or fails for the
+    /// exchange's own reasons, abandons the exchange. One whose transport
+    /// fails, or whose stream the peer resets or whose connection ends, ends
+    /// the output instead and leaves the response to be read, as a server
+    /// may answer before the request is complete (RFC 9110 §7.5); later
+    /// writes report the failure, or `Error::Cancelled` once the exchange
+    /// has ended, as when its response is dropped. A peer that stops the
+    /// request before its end, as an HTTP/2 server that answered may (RFC 9113
+    /// §8.1), ends the output: the write discards what it was not sent and
+    /// succeeds, and later writes report `Error::Closed`. So does an HTTP/1
+    /// response that says its server closes the connection, although the
+    /// request would have kept it (RFC 9112 §9.5), even for a write already
+    /// waiting, and the connection's session then ends its sending side.
     pub async fn write(
         &mut self,
         buffer: &mut BufferList,
@@ -541,7 +586,16 @@ impl RequestBodyWriter<'_> {
             return Err(Error::Cancelled);
         }
         if self.ended {
-            return Err(Error::Closed);
+            return Err(match &self.completion {
+                Some(Err(error)) => error.clone(),
+                _ => Error::Closed,
+            });
+        }
+        if self.exchange.is_rest_declined() {
+            // What the server does not want is discarded.
+            buffer.clear();
+            self.cease();
+            return Ok(());
         }
         if buffer.is_empty() && end.is_none() {
             return Ok(());
@@ -552,7 +606,7 @@ impl RequestBodyWriter<'_> {
         let ends = end.is_some();
         let mut guard = Writing {
             sink: &mut self.sink,
-            cancellation: self.exchange.cancellation.clone(),
+            exchange: &self.exchange,
             armed: true,
         };
         let sink = guard
@@ -563,9 +617,27 @@ impl RequestBodyWriter<'_> {
         // dropped takes the sink, so the sink is idle. The data is sent from
         // the caller's buffer, through one boxed write, as an erased body's
         // reads are.
-        sink.idle_owner()
-            .write_from(buffer, end, cancellation)
-            .await?;
+        let written = guard
+            .exchange
+            .unless_rest_declined(sink.idle_owner().write_from(buffer, end, cancellation))
+            .await;
+        let Some(result) = written else {
+            // The server declined the rest: the write is dropped unfinished,
+            // which does not cancel the exchange, and what it did not send is
+            // discarded.
+            drop(guard);
+            buffer.clear();
+            self.cease();
+            return Ok(());
+        };
+        if let Err(error) = result {
+            drop(guard);
+            if self.exchange.is_failed() {
+                self.ended = true;
+                self.completion = Some(Err(error.clone()));
+            }
+            return Err(error);
+        }
         guard.armed = false;
         drop(guard);
         if ends || self.exchange.is_stopped() {
@@ -655,50 +727,96 @@ impl RequestBodyWriter<'_> {
         if cancellation.is_cancelled() || self.exchange.cancellation.is_cancelled() {
             return Poll::Ready(Err(Error::Cancelled));
         }
+        // A write in progress when the server declines the rest is dropped
+        // unfinished, sending no more: the server wants none of it, and its
+        // connection will not be reused. No waker is registered for the
+        // decline: the call polls the upload alongside the head, whose
+        // decline it then sees, and the client's driver polls the upload only
+        // once the head has decided.
+        if self.exchange.is_rest_declined() {
+            self.cease();
+            return Poll::Ready(Ok(()));
+        }
         let sink = self
             .sink
             .as_mut()
-            .expect("output retains its sink until its end is written");
-        if let Err(error) = std::task::ready!(sink.poll_ready_unpin(cx)) {
-            self.abort();
+            .expect("output retains its sink until its end is written or its transport fails");
+        let Poll::Ready(written) = sink.poll_ready_unpin(cx) else {
+            return Poll::Pending;
+        };
+        if let Err(error) = written {
+            if self.exchange.is_failed() {
+                // The transport failed, which ended the output without
+                // cancelling the exchange: its response may still be read.
+                self.sink.take();
+                self.ended = true;
+                self.completion = Some(Err(error.clone()));
+            } else {
+                self.abort();
+            }
             return Poll::Ready(Err(error));
         }
-        if self.ended || self.exchange.is_stopped() {
+        // A server that declined the rest while the write finished ends the
+        // output too.
+        if self.ended || self.exchange.is_stopped() || self.exchange.is_rest_declined() {
             self.ended = true;
             self.sink.take();
             self.completion = Some(Ok(()));
         }
         Poll::Ready(Ok(()))
     }
-    /// Cancelled when the exchange ends early, such as when its response is
-    /// dropped unfinished.
-    pub(crate) fn exchange_cancellation(&self) -> &Cancellation {
-        &self.exchange.cancellation
-    }
+
     /// Whether the end has been started, or the peer stopped the request.
     pub(crate) fn is_ended(&self) -> bool {
         self.ended
     }
-    /// Whether the peer stopped the request.
+    /// Whether the peer stopped the request, or declined its rest.
     pub(crate) fn is_stopped(&self) -> bool {
-        self.exchange.is_stopped()
+        self.exchange.is_stopped() || self.exchange.is_rest_declined()
+    }
+    /// Whether the server declined the rest of the request.
+    pub(crate) fn is_rest_declined(&self) -> bool {
+        self.exchange.is_rest_declined()
+    }
+    /// End the output, whose rest the server declined, without cancelling
+    /// the exchange: dropping the sink returns its writer, whose connection's
+    /// session ends this side of the connection.
+    pub(crate) fn cease(&mut self) {
+        self.sink.take();
+        self.ended = true;
+        self.completion = Some(Ok(()));
+    }
+    /// Whether the output's transport failed, which ended it without
+    /// cancelling the exchange.
+    pub(crate) fn is_failed(&self) -> bool {
+        self.exchange.is_failed()
     }
     /// The buffer the next write sends, and what follows its data, to fill
-    /// once [`poll_writable`](Self::poll_writable) is ready.
-    pub(crate) fn upload(&mut self) -> (&mut BufferList, &mut Option<End>) {
-        self.sink
+    /// once [`poll_writable`](Self::poll_writable) has returned `Ok`, with the
+    /// exchange, through which a source's read meanwhile stops when the
+    /// exchange ends early.
+    pub(crate) fn upload(
+        &mut self,
+    ) -> (
+        &mut BufferList,
+        &mut Option<End>,
+        &ExchangeCompletion<'scope>,
+    ) {
+        let (buffer, end) = self
+            .sink
             .as_mut()
-            .expect("output retains its sink until its end is written")
+            .expect("output retains its sink until its end is written or its transport fails")
             .idle_owner()
-            .upload()
+            .upload();
+        (buffer, end, &self.exchange)
     }
     /// Start writing the upload once [`poll_writable`](Self::poll_writable)
-    /// is ready, before the end.
+    /// has returned `Ok`, before the end.
     pub(crate) fn start(&mut self, cancellation: &Cancellation) {
         let sink = self
             .sink
             .as_mut()
-            .expect("output retains its sink until its end is written");
+            .expect("output retains its sink until its end is written or its transport fails");
         self.ended = sink.idle_owner().upload().1.is_some();
         sink.start_send_unpin(cancellation.clone())
             .expect("a ready sink accepts a write");
@@ -918,6 +1036,23 @@ pub(crate) struct ExchangeCompletion<'scope> {
     /// before the caller can see the head, and the writer reads it before
     /// sending data.
     tunnel: AtomicU8,
+    /// Whether the output's transport failed, or its stream's peer or
+    /// connection ended it, which ends the output without cancelling the
+    /// exchange, whose response may still arrive: on HTTP/1 the connection
+    /// then retires, and on HTTP/2 only the stream ended. It is ordered as
+    /// `stopped` is.
+    failed: AtomicBool,
+    /// Whether the server wants the rest of the request: undecided until the
+    /// final head arrives, which may decline it, answering that the server
+    /// closes the connection (RFC 9112 §9.5), so that the output ends without
+    /// cancelling the exchange and its side of the connection ends. An HTTP/2
+    /// stream's server never declines it so. The head's reader sets it,
+    /// waking `rest_declined` when it declines, so that a write waiting on
+    /// another task stops; only while it is undecided does one register
+    /// there. Nothing else is published through it, so the ordering is
+    /// relaxed, the waker ordering it for whoever it wakes.
+    rest: AtomicU8,
+    rest_declined: AtomicWaker,
 }
 struct CompletionState<'scope> {
     active: Option<base_pool::MultiplexUse<crate::Connection<'scope>>>,
@@ -967,6 +1102,13 @@ impl<'scope> ExchangeCompletion<'scope> {
             output_finished: AtomicWaker::new(),
             stopped: AtomicBool::new(false),
             tunnel: AtomicU8::new(NOT_TUNNEL),
+            failed: AtomicBool::new(false),
+            rest: AtomicU8::new(if multiplexed {
+                REST_WANTED
+            } else {
+                REST_UNDECIDED
+            }),
+            rest_declined: AtomicWaker::new(),
         })
     }
     /// Note that the exchange opens a tunnel, whose writes wait for its
@@ -1003,6 +1145,53 @@ impl<'scope> ExchangeCompletion<'scope> {
     }
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
+    }
+    fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+    /// Whether the exchange opens a tunnel, whatever its response answers.
+    fn is_tunnel(&self) -> bool {
+        self.tunnel.load(Ordering::Acquire) != NOT_TUNNEL
+    }
+    /// Note that the server declined the rest of the request, waking what
+    /// waits on the output.
+    fn decline_rest(&self) {
+        self.rest.store(REST_DECLINED, Ordering::Relaxed);
+        self.rest_declined.wake();
+    }
+    /// Note that the server's final head did not decline the rest of the
+    /// request, which it cannot do later.
+    fn want_rest(&self) {
+        self.rest.store(REST_WANTED, Ordering::Relaxed);
+    }
+    fn is_rest_declined(&self) -> bool {
+        self.rest.load(Ordering::Relaxed) == REST_DECLINED
+    }
+    /// Complete once the server has declined the rest of the request. While
+    /// it may yet, the task is first registered to be woken when it does, so
+    /// that a decline that comes after the check wakes it.
+    fn poll_rest_declined(&self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.rest.load(Ordering::Relaxed) == REST_UNDECIDED {
+            self.rest_declined.register(cx.waker());
+        }
+        if self.is_rest_declined() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+    /// Run `work` until it finishes, returning its output, or until the
+    /// server declines the rest of the request, returning `None` and
+    /// dropping it.
+    pub(crate) async fn unless_rest_declined<F: Future>(&self, work: F) -> Option<F::Output> {
+        let mut work = std::pin::pin!(work);
+        std::future::poll_fn(|cx| {
+            if self.poll_rest_declined(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            work.as_mut().poll(cx).map(Some)
+        })
+        .await
     }
     pub(crate) fn cancellation(&self) -> &Cancellation {
         &self.cancellation
@@ -1072,6 +1261,20 @@ const DECLINED: u8 = 3;
 pub(crate) const ABANDONED: u8 = 0;
 pub(crate) const COMPLETE: u8 = 1;
 pub(crate) const FINALIZE: u8 = 2;
+/// The output's transport failed: it returns without cancelling the
+/// exchange, and is not reused.
+pub(crate) const FAILED: u8 = 3;
+/// Whether the server wants the rest of the request: its final head has not
+/// yet said.
+const REST_UNDECIDED: u8 = 0;
+/// The server's final head did not decline the rest of the request.
+const REST_WANTED: u8 = 1;
+/// The server's final head declined the rest of the request.
+const REST_DECLINED: u8 = 2;
+/// The server declined the rest of the output: it returns complete without
+/// cancelling the exchange, its side of the connection ends, and the
+/// connection is not reused.
+pub(crate) const CEASED: u8 = 4;
 pub(crate) trait ReturnTo<'scope, T>: Send + Sync {
     fn give_back(self: Arc<Self>, value: T, mode: u8, completion: Arc<ExchangeCompletion<'scope>>);
 }
@@ -1106,9 +1309,16 @@ impl<'scope, T> Return<'scope, T> {
             .output_result
             .get_or_insert(Err(error));
     }
+    /// Note that the output's transport failed with `error`: once released,
+    /// it returns without cancelling the exchange.
+    pub(crate) fn fail(&mut self, error: Error) {
+        self.mode = FAILED;
+        self.completion.failed.store(true, Ordering::Relaxed);
+        self.report_error(error);
+    }
     fn release(&mut self) {
         if let Some(value) = self.value.take() {
-            let mode = if self.output && self.mode == ABANDONED {
+            let mut mode = if self.output && self.mode == ABANDONED {
                 // Consume FINALIZE once. A dropped deferred-finalization guard
                 // must abandon output rather than enqueue another finalizer.
                 self.completion
@@ -1117,6 +1327,13 @@ impl<'scope, T> Return<'scope, T> {
             } else {
                 self.mode
             };
+            // Output the server declined is neither abandoned nor finished.
+            if self.output
+                && (mode == ABANDONED || mode == FINALIZE)
+                && self.completion.is_rest_declined()
+            {
+                mode = CEASED;
+            }
             if mode == ABANDONED {
                 self.completion.cancellation.cancel();
             }

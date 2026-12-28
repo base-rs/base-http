@@ -5,7 +5,8 @@ use crate::{
     Endpoint, Error, Options, Plaintext, Security, Tls,
     driver::{Lifetime, Queue, checked, lock},
     writable::{
-        COMPLETE, ExchangeCompletion, FINALIZE, Open, OpenFactory, Opening, Return, ReturnTo,
+        CEASED, COMPLETE, ExchangeCompletion, FINALIZE, Open, OpenFactory, Opening, Return,
+        ReturnTo,
     },
 };
 use base_endpoint::{
@@ -22,10 +23,15 @@ use base_scheduler::{
 };
 use event_listener::Event;
 use futures_channel::oneshot;
-use futures_util::FutureExt;
+use futures_util::{
+    FutureExt,
+    future::{Either, select},
+};
 use std::{
+    future::Future,
     io,
     net::SocketAddr,
+    pin::pin,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -572,6 +578,8 @@ trait Http1Exchanges<'scope>: Send + Sync {
 struct Codecs<R, W> {
     input: Option<ResponseReader<R>>,
     output: Option<RequestWriter<W>>,
+    /// Whether the output, which the server declined, is still to end.
+    ceasing: bool,
 }
 struct Http1Connection<'scope, R, W> {
     codecs: Mutex<Codecs<R, W>>,
@@ -595,10 +603,60 @@ impl<R: ReadableStream, W: WritableStream> Http1Connection<'_, R, W> {
             self.changed.notify(usize::MAX);
         }
     }
+    /// End the output of a request whose server declined the rest of it and
+    /// closes the connection, if it has been returned so, so that this side
+    /// of the connection closes at once (RFC 9112 §9.5), while the response is
+    /// still read. It ends within the close time, unless a forced stop ends
+    /// it sooner; a close then finds the output incomplete, and neither ends
+    /// it again nor, over TLS, sends `close_notify` again. Returns whether
+    /// there was one.
+    async fn cease_declined<C: Clock>(&self, closing: &Closing<'_, C>) -> bool {
+        let declined = {
+            let mut codecs = lock(&self.codecs);
+            if codecs.ceasing {
+                codecs.ceasing = false;
+                codecs.output.take()
+            } else {
+                None
+            }
+        };
+        let Some(mut output) = declined else {
+            return false;
+        };
+        // A cancelled close stops this at once, having marked the output
+        // incomplete.
+        closing.within(output.cease(closing.io)).await;
+        lock(&self.codecs).output = Some(output);
+        self.returned();
+        true
+    }
+    /// Wait until `stopped`, meanwhile ending a declined request's output.
+    /// The output may be returned just as the connection retires, which
+    /// stops the session, so the session looks once more before it returns;
+    /// one returned later, as during a graceful stop, which lets the exchange
+    /// finish, is ended by the close.
+    async fn serve<C: Clock>(&self, stopped: impl Future<Output = ()>, closing: &Closing<'_, C>) {
+        let mut stopped = pin!(stopped);
+        let mut stopping = false;
+        loop {
+            event_listener::listener!(self.changed => listener);
+            if self.cease_declined(closing).await {
+                continue;
+            }
+            if stopping {
+                return;
+            }
+            stopping = matches!(select(stopped.as_mut(), listener).await, Either::Left(_));
+        }
+    }
     async fn close<C: Clock>(&self, closing: &Closing<'_, C>) -> Result<Closed, Error> {
         self.closing.store(true, Ordering::Release);
         let (mut input, mut output) = loop {
             event_listener::listener!(self.changed => listener);
+            // An exchange still reading its response may have its output
+            // declined meanwhile. Ending it returns it, which wakes the
+            // listener, registered first, if the input is still out.
+            self.cease_declined(closing).await;
             let returned = {
                 let mut codecs = lock(&self.codecs);
                 if codecs.input.is_some() && codecs.output.is_some() {
@@ -763,6 +821,11 @@ impl<'scope, R: ReadableStream + 'scope, W: WritableStream + 'scope>
                 .expect("an unfinished exchange retains its queue");
             let cancellation = completion.cancellation().clone();
             let mut owner = Return::new(output, completion, self, true);
+            // The end's write is not stopped when the server declines the
+            // rest: it waits only on a server that has stopped reading, which,
+            // having answered that it closes the connection, closes it
+            // (RFC 9112 §9.6), failing the write, or drains it, letting the
+            // write finish.
             let work = Box::pin(async move {
                 let result = owner
                     .value
@@ -776,12 +839,27 @@ impl<'scope, R: ReadableStream + 'scope, W: WritableStream + 'scope>
                     .await;
                 match result {
                     Ok(()) => owner.complete(),
+                    // A transport failure leaves the response to be read.
+                    Err(error) if crate::writable::is_transport(&error) => owner.fail(error.into()),
                     Err(error) => owner.report_error(error.into()),
                 }
                 // Failure/drop returns the poisoned writer through the guard.
             });
             // An abandoned driver drops the work, whose guard abandons the output.
             let _ = queue.push_work(work);
+            return;
+        }
+        if mode == CEASED {
+            // The server declined the rest of the request and closes the
+            // connection: the output returns complete, for the session to end
+            // at once (RFC 9112 §9.5), and the connection is not reused.
+            {
+                let mut codecs = lock(&self.codecs);
+                codecs.output = Some(output);
+                codecs.ceasing = true;
+            }
+            self.changed.notify(usize::MAX);
+            completion.returned(2, false, Some(Ok(())));
             return;
         }
         let reusable = mode == COMPLETE && output.is_reusable();
@@ -848,6 +926,7 @@ where
         codecs: Mutex::new(Codecs {
             input: Some(input),
             output: Some(output),
+            ceasing: false,
         }),
         changed: Event::new(),
         closing: AtomicBool::new(false),
@@ -862,8 +941,9 @@ where
     let ready = ready.take().expect("a session reports readiness once");
     let _ = ready.send(Ok(()));
     // Requests acquire the retained state directly on their calling tasks;
-    // the session only keeps the connection until it is stopped.
-    owner.connection.stopped(stop).await;
+    // the session keeps the connection until it is stopped, ending a
+    // declined request's output meanwhile.
+    state.serve(owner.connection.stopped(stop), closing).await;
     state.registration.retire();
     state.close(closing).await
 }
@@ -891,7 +971,7 @@ where
     C: Clock,
 {
     use base_http2::{Driver, Role};
-    use std::{future::Future, pin::pin, task::Poll};
+    use std::task::Poll;
     if cancellation.is_cancelled() {
         let _ = reader.close().await;
         let _ = writer.close().await;

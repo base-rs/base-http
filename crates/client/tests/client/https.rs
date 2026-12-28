@@ -320,8 +320,10 @@ fn https_upload_progresses_while_response_consumption_is_paused() {
                 .to_ascii_lowercase()
                 .contains("content-length: 1048576\r\n")
         );
+        // A response that closed the connection would stop the upload (RFC
+        // 9112 §9.5).
         stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n")
             .unwrap();
         stream.write_all(&vec![b'r'; 65536]).unwrap();
         stream.flush().unwrap();

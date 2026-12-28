@@ -165,6 +165,22 @@ impl<W: WritableStream> RequestWriter<W> {
         self.output.finish(cancellation).await
     }
 
+    /// Stop sending the request being written and end the output, telling
+    /// the peer no more follows while the response lane keeps working, as
+    /// [`WritableStream::finish`] does, for a server that answered that it
+    /// wants none of the rest and closes the connection (RFC 9112 §9.5).
+    /// What an interrupted write left unsent is discarded. Unlike a response,
+    /// a request is never delimited by the end of the output, so one cut
+    /// short still looks incomplete to the server. The output counts as
+    /// incomplete afterwards, even if its request was whole, so that closing
+    /// the stream neither ends it again nor, over TLS, sends `close_notify`
+    /// again. No further request can be written.
+    pub async fn cease(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
+        self.body = None;
+        self.output.failed();
+        self.output.finish(cancellation).await
+    }
+
     pub async fn close(&mut self) -> io::Result<()> {
         self.output.close().await
     }
@@ -349,6 +365,8 @@ fn push_field(bytes: &mut Vec<u8>, name: &str, value: &[u8]) {
 pub struct ResponseReader<R> {
     input: RequestReader<R>,
     persistent: bool,
+    /// Whether the last response said its server closes the connection.
+    closes: bool,
 }
 
 impl<R: ReadableStream> ResponseReader<R> {
@@ -356,7 +374,18 @@ impl<R: ReadableStream> ResponseReader<R> {
         Ok(Self {
             input: RequestReader::new(reader, options)?,
             persistent: true,
+            closes: false,
         })
+    }
+    /// Whether the last final response said that its server closes the
+    /// connection after it, with the `close` connection option or as HTTP/1.0
+    /// without `keep-alive` (RFC 9112 §9.3), although its request would have
+    /// kept it, and so wants none of the rest of a request body still being
+    /// sent (§9.5). A response that switches its connection to a tunnel, or
+    /// one to a request that closes the connection itself, says nothing of
+    /// the kind.
+    pub fn closes(&self) -> bool {
+        self.closes
     }
     pub fn is_reusable(&self) -> bool {
         self.persistent && self.input.is_reusable()
@@ -492,6 +521,9 @@ impl<R: ReadableStream> ResponseReader<R> {
         let exchange = Exchange::new(request, trailer_options);
         let request_persistent = exchange.is_persistent();
         self.persistent = request_persistent && response_persistent && !raw;
+        // A close that only answers the request's own is no sign of what
+        // the server wants of its body.
+        self.closes = request_persistent && !response_persistent && !tunnel;
         if tunnel {
             exchange.switch();
         }

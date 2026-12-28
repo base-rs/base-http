@@ -82,19 +82,20 @@ impl ReadableBody for Stalled {
 
 // The server answers in full without reading the request body, so after the
 // test reads the whole response the client's driver still waits to upload a
-// body that never yields, and only a forced teardown stops it.
+// body that never yields, and only a forced teardown stops it. The request
+// closes the connection itself, so that the server's close does not stop the
+// upload (RFC 9112 §9.5).
 #[test]
 #[should_panic(expected = "teardown exceeded")]
 fn a_teardown_exceeding_its_timeout_is_forced_and_fails() {
     ServerFixture::new()
         .teardown_timeout(Duration::from_millis(50))
         .run(async |context| {
+            let mut request = context.request(Method::POST, "/", Stalled);
+            request.persistent = Some(false);
             let mut response = context
                 .client()
-                .call(
-                    context.request(Method::POST, "/", Stalled),
-                    &Cancellation::never(),
-                )
+                .call(request, &Cancellation::never())
                 .await
                 .unwrap();
             assert_eq!(payload(&mut response.body).await, b"Hello World!");

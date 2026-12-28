@@ -291,6 +291,39 @@ fn a_goaway_refuses_unprocessed_streams_and_retires_the_connection() {
 }
 
 #[test]
+fn an_upload_refused_by_a_goaway_with_an_error_fails_its_call_as_refused() {
+    let (address, origin) = peer(|listener| {
+        let mut origin = Origin::accept(&listener, creditless());
+        origin.until(|origin| !origin.requests().is_empty());
+        let processed = origin.requests()[0];
+        origin.echo_paths(&origin.requests());
+        // The upload's data waits for credit, which never comes.
+        origin.until(|origin| origin.requests().len() >= 2);
+        // A GOAWAY with an error, naming the first stream as the last
+        // processed, which ends the connection and refuses the upload's.
+        let mut goaway = Vec::new();
+        goaway.extend_from_slice(&[0, 0, 8, 7, 0, 0, 0, 0, 0]);
+        goaway.extend_from_slice(&processed.get().to_be_bytes());
+        goaway.extend_from_slice(&ErrorCode::INTERNAL_ERROR.0.to_be_bytes());
+        origin.socket.write_all(&goaway).unwrap();
+        origin.closed();
+    });
+    run(address, async |client: &Client<'_>| {
+        assert_eq!(get(client, "/settings").await.unwrap(), b"/settings");
+        let request = Request::new(Method::POST, "/upload", BufferedBody::from(b"body"));
+        let error = client
+            .call(request, &Cancellation::never())
+            .await
+            .err()
+            .unwrap();
+        // The upload fails with the connection's end, but the refusal says
+        // the request may be sent again.
+        assert!(error.is_refused(), "{error:?}");
+    });
+    origin.join().unwrap();
+}
+
+#[test]
 fn a_response_body_reset_mid_way_fails_its_read() {
     let (address, origin) = peer(|listener| {
         let mut origin = Origin::accept(&listener, base_http2::Options::default());
@@ -820,6 +853,254 @@ fn a_reset_with_no_error_before_the_response_ends_fails_its_body() {
             "{chain:?}"
         );
         drop(response);
+        assert_eq!(get(client, "/next").await.unwrap(), b"/next");
+    });
+    origin.join().unwrap();
+}
+
+#[test]
+fn a_reset_with_an_error_after_the_head_keeps_the_response_and_fails_its_body() {
+    let (address, origin) = peer(|listener| {
+        let mut origin = Origin::accept(&listener, creditless());
+        origin.until(|origin| !origin.requests().is_empty());
+        origin.echo_paths(&origin.requests());
+        origin.until(|origin| origin.requests().len() >= 2);
+        // The head and part of its body arrive with a reset, which fails the
+        // upload waiting for credit, and cuts the body short.
+        let upload = origin.requests()[1];
+        origin.respond_partly(upload, 8, b"part");
+        origin.connection.cancel(upload, ErrorCode::CANCEL);
+        origin.flush();
+        origin.until(|origin| origin.requests().len() >= 3);
+        origin.echo_paths(&origin.requests()[2..]);
+        origin.closed();
+    });
+    run(address, async |client: &Client<'_>| {
+        assert_eq!(get(client, "/settings").await.unwrap(), b"/settings");
+        let closes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let request = Request::new(Method::POST, "/upload", Endless(closes.clone()));
+        // The response that arrived is the call's result, though the reset
+        // failed its upload, which closes its source.
+        let mut response = client.call(request, &Cancellation::never()).await.unwrap();
+        assert_eq!(response.metadata.status, Status::OK);
+        // The reset fails the upload, which closes its source, while the
+        // response is kept.
+        while closes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            yield_now().await;
+        }
+        let mut buffer = BufferList::new();
+        let error = loop {
+            match response
+                .body
+                .read(&mut buffer, usize::MAX, &Cancellation::never())
+                .await
+            {
+                Ok(read) => assert!(read.end.is_none(), "the body ended"),
+                Err(error) => break error,
+            }
+        };
+        // The part that arrived before the reset is read.
+        assert_eq!(buffer.len(), 4);
+        let chain = crate::support::chain(&error);
+        assert!(
+            chain
+                .last()
+                .unwrap()
+                .contains("reset by the peer with CANCEL"),
+            "{chain:?}"
+        );
+        drop(response);
+        // Only the stream failed: the connection serves the next request.
+        assert_eq!(get(client, "/next").await.unwrap(), b"/next");
+        assert_eq!(closes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(client.pool_stats().total(), 1);
+    });
+    origin.join().unwrap();
+}
+
+#[test]
+fn a_reset_after_the_call_returned_ends_only_its_upload() {
+    let (returned, returning) = mpsc::channel::<()>();
+    let (address, origin) = peer(move |listener| {
+        let mut origin = Origin::accept(&listener, creditless());
+        origin.until(|origin| !origin.requests().is_empty());
+        origin.echo_paths(&origin.requests());
+        origin.until(|origin| origin.requests().len() >= 2);
+        let upload = origin.requests()[1];
+        origin.respond_partly(upload, 8, b"part");
+        // Once the call has returned, its upload waits for credit on the
+        // client's driver, where the reset fails it.
+        returning.recv().unwrap();
+        origin.connection.cancel(upload, ErrorCode::CANCEL);
+        origin.flush();
+        origin.until(|origin| origin.requests().len() >= 3);
+        origin.echo_paths(&origin.requests()[2..]);
+        origin.closed();
+    });
+    run(address, async |client: &Client<'_>| {
+        assert_eq!(get(client, "/settings").await.unwrap(), b"/settings");
+        let closes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let request = Request::new(Method::POST, "/upload", Endless(closes.clone()));
+        let mut response = client.call(request, &Cancellation::never()).await.unwrap();
+        returned.send(()).unwrap();
+        // The upload's failure closes its source without abandoning the
+        // exchange, so the body reports the peer's reset.
+        while closes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            yield_now().await;
+        }
+        let mut buffer = BufferList::new();
+        let error = loop {
+            match response
+                .body
+                .read(&mut buffer, usize::MAX, &Cancellation::never())
+                .await
+            {
+                Ok(read) => assert!(read.end.is_none(), "the body ended"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(buffer.len(), 4);
+        let chain = crate::support::chain(&error);
+        assert!(
+            chain
+                .last()
+                .unwrap()
+                .contains("reset by the peer with CANCEL"),
+            "{chain:?}"
+        );
+        drop(response);
+        assert_eq!(get(client, "/next").await.unwrap(), b"/next");
+        assert_eq!(client.pool_stats().total(), 1);
+    });
+    origin.join().unwrap();
+}
+
+// A server that answers the second request whole while its body waits for
+// credit, then ends the connection as `end` does, in the same write.
+fn answering_then_ending(end: fn(&mut Origin)) -> impl FnOnce(std::net::TcpListener) {
+    move |listener| {
+        let mut origin = Origin::accept(&listener, creditless());
+        origin.until(|origin| !origin.requests().is_empty());
+        origin.echo_paths(&origin.requests());
+        origin.until(|origin| origin.requests().len() >= 2);
+        let upload = origin.requests()[1];
+        let head = ResponseMetadata::new(Status::OK);
+        origin
+            .connection
+            .respond(upload, &head, Some(8), false)
+            .unwrap();
+        origin
+            .connection
+            .send_data_exact(upload, 8, true, |list, _| {
+                list.extend(b"answered");
+                true
+            })
+            .unwrap();
+        end(&mut origin);
+    }
+}
+
+// Call with a body that waits for credit, which the connection's end fails,
+// and read the whole response that arrived before it.
+async fn answered_before_the_end(client: &Client<'_>) {
+    assert_eq!(get(client, "/settings").await.unwrap(), b"/settings");
+    let closes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let request = Request::new(Method::POST, "/upload", Endless(closes.clone()));
+    let mut response = client.call(request, &Cancellation::never()).await.unwrap();
+    while closes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        yield_now().await;
+    }
+    assert_eq!(payload(&mut response.body).await, b"answered");
+    drop(response);
+    while client.pool_stats().total() != 0 {
+        yield_now().await;
+    }
+}
+
+#[test]
+fn a_goaway_with_an_error_after_a_whole_response_keeps_it() {
+    let (address, origin) = peer(answering_then_ending(|origin| {
+        origin.connection.go_away(ErrorCode::INTERNAL_ERROR);
+        origin.flush();
+        origin.socket.shutdown(Shutdown::Write).unwrap();
+        origin.closed();
+    }));
+    run(address, answered_before_the_end);
+    origin.join().unwrap();
+}
+
+#[test]
+fn a_close_after_a_whole_response_keeps_it() {
+    let (address, origin) = peer(answering_then_ending(|origin| {
+        origin.flush();
+        origin.socket.shutdown(Shutdown::Write).unwrap();
+        origin.closed();
+    }));
+    run(address, answered_before_the_end);
+    origin.join().unwrap();
+}
+
+/// A body whose read waits until `answered`, registering no waker, then
+/// fails.
+struct FailsOnceAnswered(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ReadableBody for FailsOnceAnswered {
+    type Error = std::io::Error;
+
+    fn close(&mut self, _: Option<Self::Error>) {}
+
+    async fn read(
+        &mut self,
+        _: &mut BufferList,
+        _: usize,
+        _: &Cancellation,
+    ) -> Result<base_http::body::Read, Self::Error> {
+        std::future::poll_fn(|_| {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        Err(std::io::Error::other("the source failed"))
+    }
+}
+
+#[test]
+fn a_source_that_fails_when_the_head_may_have_arrived_fails_the_call() {
+    let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_answered = answered.clone();
+    let (address, origin) = peer(move |listener| {
+        let mut origin = Origin::accept(&listener, base_http2::Options::default());
+        origin.until(|origin| !origin.requests().is_empty());
+        origin.echo_paths(&origin.requests());
+        origin.until(|origin| origin.requests().len() >= 2);
+        // The source may fail from before the head is sent, so that the
+        // call fails whether or not the head has arrived when it is next
+        // polled; the HTTP/1 suite pins the head arriving first.
+        server_answered.store(true, std::sync::atomic::Ordering::SeqCst);
+        let upload = origin.requests()[1];
+        origin.respond_partly(upload, 8, b"part");
+        origin.until(|origin| origin.requests().len() >= 3);
+        origin.echo_paths(&origin.requests()[2..]);
+        origin.closed();
+    });
+    run(address, async |client: &Client<'_>| {
+        assert_eq!(get(client, "/settings").await.unwrap(), b"/settings");
+        let request = Request::new(Method::POST, "/upload", FailsOnceAnswered(answered.clone()));
+        // The source's failure abandons the exchange, so it is the call's
+        // result even if the head arrived.
+        let error = client
+            .call(request, &Cancellation::never())
+            .await
+            .err()
+            .unwrap();
+        let chain = crate::support::chain(&error);
+        assert!(
+            chain.iter().any(|cause| cause == "the source failed"),
+            "{chain:?}"
+        );
         assert_eq!(get(client, "/next").await.unwrap(), b"/next");
     });
     origin.join().unwrap();
