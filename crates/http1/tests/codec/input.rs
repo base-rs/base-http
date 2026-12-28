@@ -551,6 +551,41 @@ fn switched_input_belongs_to_the_switched_protocol() {
     assert!(!input.is_reusable());
 }
 
+// A switched protocol's read fails as its transport does and poisons the
+// input, whether its room takes the read straight from the transport or,
+// smaller than the read size, through the connection's buffer. The first read
+// takes the byte buffered with the head, which makes the body raw; the second
+// finds nothing buffered.
+#[test]
+fn a_failed_read_of_switched_input_poisons_it() {
+    let never = Cancellation::never();
+    for limit in [10, usize::MAX] {
+        let mut input = RequestReader::new(
+            failing_input(b"CONNECT example:443 HTTP/1.1\r\nHost: example:443\r\n\r\nx"),
+            Options::default(),
+        )
+        .unwrap();
+        let (mut request, exchange) = block_on(input.read_request(&never)).unwrap().unwrap();
+        let (mut output, _) = output();
+        block_on(output.write_response(&exchange, &mut Response::empty(Status::OK), &never))
+            .unwrap();
+        assert!(exchange.is_tunnel());
+        let mut buffer = BufferList::new();
+        block_on(request.body.read(&mut buffer, limit, &never)).unwrap();
+        assert_eq!(buffer.front(), Some(&b"x"[..]), "limit {limit}");
+        assert!(
+            is_io(
+                block_on(request.body.read(&mut buffer, limit, &never)),
+                io::ErrorKind::ConnectionReset
+            ),
+            "limit {limit}"
+        );
+        assert_eq!(buffer.front(), Some(&b"x"[..]), "limit {limit}");
+        drop(request);
+        assert!(input.is_poisoned(), "limit {limit}");
+    }
+}
+
 #[test]
 fn discarding_input_reads_it_to_its_end() {
     let mut input = reader(

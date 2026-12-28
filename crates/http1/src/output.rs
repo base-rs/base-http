@@ -867,8 +867,8 @@ impl<W: WritableStream> ResponseWriter<W> {
 
 /// A switched exchange's output, lent raw by
 /// [`ResponseWriter::write_switch`] to a body that streams itself: each write
-/// sends its buffer's segments as they are, in vectored writes, with no
-/// framing.
+/// sends its buffer's segments as they are, one segment in a plain write and
+/// more in vectored writes, with no framing.
 ///
 /// A write with an end ends the output at once, as
 /// [`ResponseWriter::finish`] does: the peer is told that no more follows
@@ -917,10 +917,17 @@ impl<W: WritableStream> base_http::body::WritableBody for SwitchedOutput<'_, W> 
             return Err(Error::Invalid("trailers on a switched exchange"));
         }
         while !buffer.is_empty() {
-            let written = {
-                let mut slices = [IoSlice::new(&[]); SWITCHED_SLICES];
-                let filled = buffer.fill_io_slices(&mut slices);
-                write_slices(&mut self.output.writer, &slices[..filled], cancellation).await
+            let written = match buffer.front() {
+                // One segment, as a frame often is, is written as it is,
+                // without gathering slices.
+                Some(front) if front.len() == buffer.len() => {
+                    self.output.writer.write(front, cancellation).await
+                }
+                _ => {
+                    let mut slices = [IoSlice::new(&[]); SWITCHED_SLICES];
+                    let filled = buffer.fill_io_slices(&mut slices);
+                    write_slices(&mut self.output.writer, &slices[..filled], cancellation).await
+                }
             };
             match progressed(written) {
                 Ok(n) => buffer.advance(n),

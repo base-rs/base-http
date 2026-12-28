@@ -750,6 +750,40 @@ impl BodyState {
         if input.poisoned {
             return Err(Error::Invalid("previous body read failed"));
         }
+        // Raw input with nothing buffered, as a switched protocol's, a
+        // tunnel's or a body to the connection's close is, and room for a
+        // whole read: the one read the general path below would
+        // make, awaited here rather than through its framing's futures.
+        if self.raw
+            && !self.complete
+            && !self.closed
+            && !self.forbid_content
+            && limit != 0
+            && input.available().is_empty()
+        {
+            let spare = buffer.spare_up_to(limit);
+            if spare.len() >= input.options.read_size {
+                let n = match input.reader.read_into(spare, cancellation).await {
+                    Ok(n) => n,
+                    Err(error) => {
+                        let error = Error::from(error);
+                        if !matches!(error, Error::Cancelled) {
+                            input.poisoned = true;
+                        }
+                        return Err(error);
+                    }
+                };
+                input.ended |= n == 0;
+                let read = if n == 0 {
+                    self.complete = true;
+                    Progress::End(None)
+                } else {
+                    Progress::Data(n, false)
+                };
+                self.exchange.set_complete(self.complete);
+                return Ok(read.apply(buffer));
+            }
+        }
         // `read_inner` records each consumption before its next wait, so a
         // dropped read or a cancelled wait loses nothing and a later read
         // resumes. Any other failure leaves the input position unknown.
