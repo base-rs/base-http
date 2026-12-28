@@ -30,7 +30,7 @@ Decoding frees each chunk as the next is given, inside the timed region. On glib
 - **text** and **text-unchecked**: JSON-like ASCII text, checked by the decoder and not; **text-mixed** and **text-mixed-unchecked**: text of which about half the characters take two or three bytes. `main` always checks text, so it has no unchecked cases.
 - **fragmented**: binary messages in four frames each.
 
-Input comes at most 256 KiB per transport read, and the body is read 16 KiB at a time, or more where the decoder offers a large frame room. Each case runs in a process of its own and prints nanoseconds and allocations per message. The allocator keeps glibc's defaults, as an application's would; the first round, below, set glibc's trim threshold and with it, to keep large blocks on the heap, its mmap threshold.
+Input comes at most 256 KiB per transport read, and the body is read 16 KiB and 16 bytes at a time, the session's default, or more where the decoder offers a large frame room. Each case runs in a process of its own and prints nanoseconds and allocations per message. The allocator keeps glibc's defaults, as an application's would; the first round, below, set glibc's trim threshold and with it, to keep large blocks on the heap, its mmap threshold.
 
 ```sh
 cargo build --release --locked

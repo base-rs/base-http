@@ -5,22 +5,23 @@
 //! can do, over a plain buffer, a pointer and a length, with no buffer
 //! abstraction, reference counts or bookkeeping beyond what correctness
 //! needs. It reads the input as the session does, at most 256 KiB a read and
-//! 16 KiB unless a frame in progress needs more, into one reusable vector it
-//! compacts as it goes; parses and checks each frame header as RFC 6455
-//! requires of a server; unmasks each payload in place once its frame is
-//! whole, checking text as UTF-8 in the same pass for ASCII, as the decoder
-//! does, and with `str::from_utf8` otherwise; borrows a message in one frame
-//! where it is, and assembles a fragmented one into one reusable vector,
-//! checking it once whole. A message kept is copied into a `Box<[u8]>` of its
-//! own, the cheapest owned copy, one allocation of exactly its length, and
-//! the last four kept are held, as the session holds them.
+//! 16 KiB and 16 bytes unless a frame in progress needs more, into one
+//! reusable vector it compacts as it goes; parses and checks each frame
+//! header as RFC 6455 requires of a server; unmasks each payload in place
+//! once its frame is whole, checking text as UTF-8 in the same pass for
+//! ASCII, as the decoder does, and with `str::from_utf8` otherwise; borrows a
+//! message in one frame where it is, and assembles a fragmented one into one
+//! reusable vector, checking it once whole. A message kept is copied into a
+//! `Box<[u8]>` of its own, the cheapest owned copy, one allocation of exactly
+//! its length, and the last four kept are held, as the session holds them.
 
 use std::hint::black_box;
 
 // The most a read returns, as the session's transport, unless limited.
 const STEP: usize = 256 * 1024;
-// The room a read is offered unless a frame needs more.
-const READ_SIZE: usize = 16 * 1024;
+// The room a read is offered unless a frame needs more: the session's,
+// 16 KiB and 16 bytes, room for a frame header's largest size.
+const READ_SIZE: usize = 16 * 1024 + 16;
 // Text frames unmasked in two passes after one found not to be ASCII, as the
 // decoder does.
 const PLAIN_RUN: u8 = 64;

@@ -20,14 +20,15 @@
 //!
 //! Input comes at most 256 KiB per read, as a socket's receive buffer would
 //! hold it, or at most `SESSION_READ_LIMIT` bytes, as a slower peer's would
-//! arrive, and the body is read 16 KiB at a time, or more where the decoder
-//! offers a large frame room. Each case prints one JSON line with nanoseconds
-//! and allocations per message and GiB per second of payload. Run it pinned
-//! to one CPU: `taskset -c 3 target/release/session [SECONDS [FILTER]]`,
-//! where the filter selects cases by a part of their name and size, such as
-//! `text/1024`. Each case runs in a process of its own, as the bodies
-//! benchmark's do; `SESSION_CASE` names the one case a process measures.
-//! With `SESSION_DECODER=floor`, it measures [`floor`](floor.rs) instead: the
+//! arrive, and the body is read 16 KiB and 16 bytes at a time, the session's
+//! default, or more where the decoder offers a large frame room. Each case
+//! prints one JSON line with nanoseconds and allocations per message and GiB
+//! per second of payload. Run it pinned to one CPU:
+//! `taskset -c 3 target/release/session [SECONDS [FILTER]]`, where the filter
+//! selects cases by a part of their name and size, such as `text/1024`. Each
+//! case runs in a process of its own, as the bodies benchmark's do;
+//! `SESSION_CASE` names the one case a process measures. With
+//! `SESSION_DECODER=floor`, it measures [`floor`](floor.rs) instead: the
 //! least work any decoder must do on the same input, over a plain buffer,
 //! against which this build's session is compared.
 

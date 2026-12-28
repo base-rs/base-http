@@ -87,5 +87,15 @@ pub enum ControlKind {
 /// The default size limit on a message the [`Decoder`] assembles: 16 MiB.
 pub const DEFAULT_MESSAGE_SIZE_LIMIT: usize = 16 * 1024 * 1024;
 
+// The room each read is offered by default: 16 KiB and 16 bytes, so that the
+// frame of a 16 KiB message, with a header of at most 14 bytes, can arrive in
+// one read rather than two, the second for its last bytes. Its header is 8
+// bytes from a client and 4 from a server; the bytes more are room the next
+// frame's start can use. The 14 are rounded up to a multiple of the 8 bytes
+// in which storage is allocated, so that storage doubled once is within twice
+// the read size, which the input keeps rather than giving back once emptied.
+pub(crate) const DEFAULT_READ_SIZE: usize = 16 * 1024 + 16;
+const _: () = assert!(DEFAULT_READ_SIZE - 16 * 1024 >= frame::HEADER_SIZE_LIMIT);
+
 /// The size limit on a control frame's payload, in bytes.
 pub const CONTROL_PAYLOAD_SIZE_LIMIT: usize = 125;

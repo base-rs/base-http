@@ -340,6 +340,57 @@ fn a_control_frame_kept_is_copied() {
 }
 
 #[test]
+fn a_16_kib_message_arrives_in_one_read_by_default() {
+    // A read is offered room for the frame with the largest header, so that
+    // the frame of a 16 KiB message needs no second read for its last bytes.
+    for role in [Role::Server, Role::Client] {
+        let mut decoder = Decoder::new(role);
+        let options = base_http_websocket::Options::default();
+        assert_eq!(decoder.read_size(), options.read_size);
+        let room = decoder.input().spare_up_to(usize::MAX).len();
+        assert_eq!(room, 16 * 1024 + 16);
+        let frame = if role == Role::Server {
+            masked(FIN | BINARY, &payload(16 * 1024), [1, 2, 3, 4])
+        } else {
+            plain(FIN | BINARY, &payload(16 * 1024))
+        };
+        assert!(frame.len() <= room);
+        assert_eq!(read(&mut decoder, &frame, 0, usize::MAX), frame.len());
+        let Some(Message::Binary(bytes)) = decoder.next_message().unwrap() else {
+            panic!("a binary message");
+        };
+        assert_eq!(bytes, &payload(16 * 1024)[..]);
+    }
+}
+
+#[test]
+fn storage_doubled_by_a_burst_is_kept_once_messages_come_one_a_read() {
+    // A burst read in whole reads leaves a frame in part behind a full input,
+    // which doubles its storage; one message a read after it empties the
+    // input each time, and the doubled storage, within twice the read size,
+    // is kept rather than given back and grown again.
+    let mut decoder = Decoder::new(Role::Server);
+    let burst: Vec<u8> = (0..3000)
+        .flat_map(|_| masked(FIN | BINARY, &[3; 16], [1, 2, 3, 4]))
+        .collect();
+    let mut at = 0;
+    while at < burst.len() {
+        at += read(&mut decoder, &burst, at, usize::MAX);
+        while decoder.next_message().unwrap().is_some() {}
+    }
+    let doubled = decoder.input().capacity();
+    assert!(doubled > decoder.read_size(), "{doubled}");
+    assert!(doubled <= 2 * decoder.read_size(), "{doubled}");
+    let one = masked(FIN | BINARY, &[3; 16], [1, 2, 3, 4]);
+    for _ in 0..40 {
+        assert_eq!(read(&mut decoder, &one, 0, usize::MAX), one.len());
+        assert!(decoder.next_message().unwrap().is_some());
+        assert!(decoder.next_message().unwrap().is_none());
+        assert_eq!(decoder.input().capacity(), doubled);
+    }
+}
+
+#[test]
 fn the_decoder_reads_its_read_size() {
     let mut decoder = Decoder::new(Role::Client).with_read_size(4096);
     assert_eq!(decoder.read_size(), 4096);

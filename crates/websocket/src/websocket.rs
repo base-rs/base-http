@@ -31,7 +31,9 @@ pub struct Options {
     /// The largest message the session assembles, after which the
     /// connection fails with 1009: 16 MiB by default.
     pub message_size_limit: usize,
-    /// How much a read from the input is offered: 16 KiB by default.
+    /// How much a read from the input is offered: 16 KiB and 16 bytes by
+    /// default, room for a 16 KiB message's frame with its header, so that it
+    /// can arrive in one read.
     pub read_size: usize,
     /// Whether text is checked as UTF-8 as it arrives: on by default.
     pub text_validation: bool,
@@ -50,7 +52,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             message_size_limit: crate::wire::DEFAULT_MESSAGE_SIZE_LIMIT,
-            read_size: DEFAULT_READ_SIZE,
+            read_size: crate::wire::DEFAULT_READ_SIZE,
             text_validation: true,
             close_timeout: Duration::from_secs(10),
             keepalive_interval: None,
@@ -58,8 +60,6 @@ impl Default for Options {
         }
     }
 }
-
-const DEFAULT_READ_SIZE: usize = 16 * 1024;
 
 // Frames written are handed to the output once this many bytes are queued,
 // so that a run of small frames leaves in one vectored write.
