@@ -35,17 +35,22 @@ fn finds_every_entry_exactly() {
 
 #[test]
 fn matches_values_exactly_as_the_table_does() {
-    // Every name with every value in the table, and with none: the exact
-    // match is the first entry with both, by linear search.
+    // Every name with every value in the table, each value one byte shorter
+    // and one longer, the empty value and one in no entry: the exact match is
+    // the first entry with both, by linear search.
+    let mut values: Vec<String> = vec![String::new(), "x".to_string()];
+    for (_, value) in STATIC_TABLE {
+        values.push(value.to_string());
+        if let Some(shorter) = value.get(..value.len().saturating_sub(1)) {
+            values.push(shorter.to_string());
+        }
+        values.push(format!("{value}x"));
+    }
     for (name, _) in STATIC_TABLE {
-        for value in STATIC_TABLE
-            .iter()
-            .map(|entry| entry.1)
-            .chain(["", "other"])
-        {
+        for value in &values {
             let exact = STATIC_TABLE
                 .iter()
-                .position(|entry| *entry == (name, value))
+                .position(|entry| *entry == (name, value.as_str()))
                 .map(|position| position + 1);
             assert_eq!(
                 find(name.as_bytes(), value.as_bytes()).unwrap().exact,

@@ -307,7 +307,8 @@ fn values_that_are_not_text() {
         (b"host", "host is not text"),
     ];
     for (name, reason) in cases {
-        // Each field the request would otherwise carry, but the one tested.
+        // The request carries the other fields it needs, but no second copy
+        // of the one tested.
         let others: [(&[u8], &[u8]); 2] = [(b":method", b"GET"), (b":scheme", b"https")];
         let mut fields: Vec<(&[u8], &[u8])> = others
             .into_iter()
