@@ -3,6 +3,7 @@
 
 mod checked_text;
 mod client;
+mod conformance;
 mod duplex;
 mod handshake;
 mod input;

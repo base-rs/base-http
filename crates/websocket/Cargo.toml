@@ -34,6 +34,9 @@ base-http-client = { version = "0.8.0", path = "../client", optional = true }
 client = ["dep:base-http-client"]
 
 [dev-dependencies]
+# The conformance suite, its own reference model; it never depends on this crate.
+base-conformance = { version = "0.1", features = ["network"] }
+base-http-websocket-conformance = { path = "../websocket-conformance" }
 base-http-fixtures = { path = "../fixtures" }
 base-http-server = { version = "0.8.0", path = "../server" }
 base-scheduler-native = "0.9.0"
@@ -46,6 +49,10 @@ tungstenite = { version = "0.30.0", default-features = false }
 
 [[example]]
 name = "autobahn_client"
+required-features = ["client"]
+
+[[example]]
+name = "conformance_client"
 required-features = ["client"]
 
 [lints.rust]
