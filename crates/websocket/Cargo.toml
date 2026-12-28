@@ -1,6 +1,6 @@
 [package]
 name = "base-http-websocket"
-version = "0.0.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -9,9 +9,10 @@ description = "WebSocket over Base HTTP bodies, with a sans-IO frame codec"
 readme = "readme.md"
 keywords = ["websocket", "http", "codec", "rfc6455"]
 categories = ["web-programming::websocket", "network-programming"]
-# Unpublished until it is usable, with the opening handshake and sessions, as
-# the WebSocket design's roadmap placement records; the version then joins the
-# workspace's.
+# Unpublished until base-http 0.9.0, as the user decided on 2026-12-28 and the
+# WebSocket design's roadmap placement records. Its version is already the
+# workspace's, since bake-cargo's `cargo:release:detect` requires the packages
+# publishable after a change to have shared one version before it.
 publish = false
 
 [dependencies]
