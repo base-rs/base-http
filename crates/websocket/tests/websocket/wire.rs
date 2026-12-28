@@ -454,6 +454,36 @@ fn masking_matches_its_definition_at_every_offset() {
 }
 
 #[test]
+fn masking_matches_its_definition_from_every_alignment() {
+    // Long data is masked in blocks from a 32-byte boundary, after the bytes
+    // before it; short data from where it starts.
+    // Under Miri, which interprets every byte, fewer starts and lengths.
+    let data: Vec<u8> = (0..3100).map(|index| index as u8).collect();
+    let starts = if cfg!(miri) { 0..33 } else { 0..64 };
+    let lengths: &[usize] = if cfg!(miri) {
+        &[33, 2047, 2048, 2083]
+    } else {
+        &[31, 32, 33, 65, 236, 2047, 2048, 2049, 2083, 3000]
+    };
+    for start in starts {
+        for &length in lengths {
+            for offset in 0..4 {
+                let mut masked = data.clone();
+                apply_mask(&mut masked[start..start + length], KEY, offset);
+                for (index, byte) in masked.iter().enumerate() {
+                    let expected = if (start..start + length).contains(&index) {
+                        data[index] ^ KEY[(offset + index - start) % 4]
+                    } else {
+                        data[index]
+                    };
+                    assert_eq!(*byte, expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn headers_use_the_shortest_length() {
     let mut server = Encoder::new(Role::Server);
     assert_eq!(server.role(), Role::Server);

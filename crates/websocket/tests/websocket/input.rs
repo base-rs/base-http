@@ -432,6 +432,59 @@ fn an_owned_chunk_is_adopted_when_nothing_is_unread() {
 }
 
 #[test]
+fn text_is_checked_from_every_alignment() {
+    // A binary message before each text, its length chosen from where the
+    // input's storage starts, places the text's payload at every distance
+    // from a 32-byte boundary, so that the bytes before the boundary are from
+    // none to 31. Text beyond ASCII is found whether its first such byte is
+    // before the boundary or in the blocks after it.
+    let filler = |length: usize| masked(FIN | BINARY, &vec![7; length], [9, 8, 7, 6]);
+    // Long enough to be unmasked from a 32-byte boundary.
+    let valid = format!("é{}", "a".repeat(2100));
+    let mut first = vec![0xff];
+    first.extend_from_slice(&[b'a'; 2100]);
+    let mut later = vec![b'a'; 2101];
+    later[40] = 0xff;
+    let text_header = 8;
+    for head in 0..32 {
+        let cases: [(&[u8], Option<&str>); 3] = [
+            (valid.as_bytes(), Some(valid.as_str())),
+            (&first, None),
+            (&later, None),
+        ];
+        for (payload, text) in cases {
+            let mut decoder = Decoder::new(Role::Server);
+            let start = decoder.input().spare().as_ptr() as usize;
+            let before = filler(0).len() + text_header;
+            let length = (64 - (start + before + head) % 32) % 32;
+            let mut wire = filler(length);
+            wire.extend(masked(FIN | TEXT, payload, [3, 1, 4, 1]));
+            decoder.input().extend(&wire);
+            // A whole frame is unmasked where it arrived, so its payload is
+            // at the address the input's data puts it.
+            assert_eq!(decoder.input().data().as_ptr() as usize, start);
+            let at = start + filler(length).len() + text_header;
+            assert_eq!(at.next_multiple_of(32) - at, head);
+            assert_eq!(
+                decoder.next_message().unwrap(),
+                Some(Message::Binary(vec![7; length].as_slice().into()))
+            );
+            if let Some(text) = text {
+                assert_eq!(
+                    decoder.next_message().unwrap(),
+                    Some(Message::Text(text.into()))
+                );
+            } else {
+                assert_eq!(
+                    decoder.next_message().unwrap_err().code(),
+                    CloseCode::INVALID_DATA
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn text_beyond_ascii_is_checked_alike_however_it_is_unmasked() {
     // Text beyond ASCII, then ASCII, then invalid text: the decoder unmasks
     // in two passes for a while after text beyond ASCII, then fuses again.
