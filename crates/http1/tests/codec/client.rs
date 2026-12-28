@@ -264,6 +264,24 @@ fn invalid_request_heads_are_rejected_before_any_output() {
         ),
         (
             {
+                let mut request = request(Method::GET, b"abc");
+                request.protocol = protocol();
+                request
+            },
+            "a tunnel request has no body",
+        ),
+        (
+            {
+                let mut request = request(Method::CONNECT, b"");
+                request.path = None;
+                request.authority = Some("example:443".into());
+                request.fields = fields(&[("Transfer-Encoding", b"chunked")]);
+                request
+            },
+            "a tunnel request has no body",
+        ),
+        (
+            {
                 let mut request = request(Method::POST, b"abc");
                 request.fields = fields(&[("Transfer-Encoding", b"gzip")]);
                 request
@@ -462,6 +480,20 @@ fn imperative_writes_send_from_the_buffer_when_nothing_is_batched() {
             writer.write(&mut short, Some(End::default()), &never).await,
             Err(Error::LengthMismatch)
         ));
+
+        // And data beyond its length is refused before any of it is sent,
+        // left in the buffer.
+        let (mut writer, output) = request_writer();
+        writer.begin_request(&metadata, &never).await.unwrap();
+        let head = output.bytes();
+        let mut long = BufferList::new();
+        long.extend(b"longer than ten");
+        assert!(matches!(
+            writer.write(&mut long, None, &never).await,
+            Err(Error::LengthMismatch)
+        ));
+        assert_eq!(long.len(), 15);
+        assert_eq!(output.bytes(), head);
     });
 }
 
@@ -645,7 +677,7 @@ fn generated_heads_complete_host_upgrade_connection_and_length_fields() {
                 request.protocol = protocol();
                 request
             },
-            true,
+            false,
             "GET / HTTP/1.1\r\nHost: example\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n",
         ),
         (
@@ -655,7 +687,7 @@ fn generated_heads_complete_host_upgrade_connection_and_length_fields() {
                 request.fields = fields(&[("Connection", b"Upgrade"), ("Upgrade", b"WebSocket")]);
                 request
             },
-            true,
+            false,
             "GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: WebSocket\r\nHost: example\r\n\r\n",
         ),
         (
@@ -691,6 +723,28 @@ fn generated_heads_complete_host_upgrade_connection_and_length_fields() {
             request(Method::POST, b""),
             true,
             "POST / HTTP/1.1\r\nHost: example\r\nContent-Length: 0\r\n\r\n",
+        ),
+        // A tunnel's head has no body fields, and its connection is not
+        // reused.
+        (
+            {
+                let mut request = request(Method::CONNECT, b"");
+                request.path = None;
+                request.authority = Some("example:443".into());
+                request
+            },
+            false,
+            "CONNECT example:443 HTTP/1.1\r\nHost: example:443\r\n\r\n",
+        ),
+        (
+            {
+                let mut request = request(Method::GET, b"");
+                request.protocol = protocol();
+                request.content_length = Some(0);
+                request
+            },
+            false,
+            "GET / HTTP/1.1\r\nHost: example\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n",
         ),
     ];
     block_on(async {
@@ -1298,6 +1352,20 @@ fn detached_response_bodies_read_through_their_reader() {
             drop(body);
             assert!(reader.is_reusable());
         }
+    });
+}
+
+// A detached read fails as the response's read does, detaching nothing.
+#[test]
+fn a_detached_read_of_an_invalid_response_fails() {
+    block_on(async {
+        let mut reader = response_reader(b"HTTP/1.1 abc OK\r\n\r\n", usize::MAX);
+        assert!(
+            reader
+                .read_response_detached(&get(), &mut observer(), &Cancellation::never())
+                .await
+                .is_err()
+        );
     });
 }
 

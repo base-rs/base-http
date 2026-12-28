@@ -265,8 +265,19 @@ fn request_plan(
     {
         return Err(Error::LengthMismatch);
     }
+    // A request that opens a tunnel, a CONNECT or an upgrade, has no body: what the client writes after its head is the tunnel's, sent raw once the response has switched (RFC 9110 §9.3.6, §7.8), and the connection is never reused.
+    let tunnel = head.protocol.is_some() || head.method == Method::CONNECT;
+    if tunnel
+        && (raw_chunked
+            || declared.is_some_and(|declared| declared != 0)
+            || length.is_some_and(|length| length != 0))
+    {
+        return Err(Error::Invalid("a tunnel request has no body"));
+    }
     // Request trailers are rare and a client cannot assume the server accepts chunked uploads (RFC 9112 §6.1), so a known length always selects Content-Length and any trailers are dropped. A Trailer field is only a hint and never affects framing.
-    let framing = if raw_chunked {
+    let framing = if tunnel {
+        output::Framing::Raw
+    } else if raw_chunked {
         output::Framing::Chunked(length)
     } else if let Some(length) = declared.or(length) {
         output::Framing::Fixed(length)
@@ -276,7 +287,8 @@ fn request_plan(
         return Err(Error::Invalid("HTTP/1.0 request requires a body length"));
     };
     let chunked = matches!(framing, output::Framing::Chunked(_));
-    let persistent = head.persistent != Some(false)
+    let persistent = !tunnel
+        && head.persistent != Some(false)
         && !wire::has_token(fields, "connection", b"close")
         && (version == Version::Http11
             || head.persistent == Some(true)

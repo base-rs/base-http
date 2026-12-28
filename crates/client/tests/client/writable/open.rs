@@ -29,14 +29,12 @@ fn rejected_opens_do_not_dial() {
             .unwrap();
         assert!(matches!(error, Error::Cancelled));
         let never = Cancellation::never();
-        let error = client
-            .open(Method::CONNECT, "/", &never)
-            .await
-            .err()
-            .unwrap();
+        let mut upgrade = RequestMetadata::new(Method::GET);
+        upgrade.fields.add("upgrade", "websocket").unwrap();
+        let error = client.open_request(upgrade, &never).await.err().unwrap();
         assert!(matches!(
             error,
-            Error::Unsupported("managed client tunnels and upgrades")
+            Error::Unsupported("upgrades without a protocol")
         ));
         assert_eq!(client.pool_stats().total(), 0);
     });

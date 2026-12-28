@@ -7,8 +7,8 @@ use crate::{
     Client, Error, RequestBodyWriter, StreamingResponseBody, WritableRequest, driver::checked,
 };
 use base_http::{
-    ClientContext, Handler, HandlerContext, InterimHandler, InterimRelay, Request, RequestMetadata,
-    Response, ResponseMetadata, body::ReadableBody,
+    ClientContext, Handler, HandlerContext, InterimHandler, InterimRelay, Method, Request,
+    RequestMetadata, Response, ResponseMetadata, body::ReadableBody,
 };
 use base_scheduler::Cancellation;
 use futures_util::future::{Either, select};
@@ -129,6 +129,21 @@ fn ignore(_: ResponseMetadata) -> std::future::Ready<Result<(), Infallible>> {
     std::future::ready(Ok(()))
 }
 
+// Whether `call` sends `metadata`: not a tunnel, whose upload never ends
+// and would be moved to the driver at the response head, so that its every
+// byte crossed a queue; a tunnel is opened with `open_request` instead.
+fn calls(metadata: &RequestMetadata) -> Result<(), Error> {
+    if metadata.method == Method::CONNECT
+        || metadata.protocol.is_some()
+        || metadata.fields.contains("upgrade")
+    {
+        return Err(Error::Unsupported(
+            "tunnels and upgrades through call; open them with open_request",
+        ));
+    }
+    Ok(())
+}
+
 impl<'scope> Client<'scope> {
     /// Send `request` and return its response once the head arrives.
     ///
@@ -146,6 +161,10 @@ impl<'scope> Client<'scope> {
         cancellation: &Cancellation,
     ) -> Result<Response<StreamingResponseBody<'scope>>, Error> {
         let (metadata, mut source) = framed(request);
+        if let Err(error) = calls(&metadata) {
+            source.close(None);
+            return Err(error);
+        }
         let opened = match self
             .open_request_with_interim(metadata, ignore, cancellation)
             .await
@@ -169,6 +188,10 @@ impl<'scope> Client<'scope> {
         cancellation: &Cancellation,
     ) -> Result<Response<StreamingResponseBody<'scope>>, Error> {
         let (metadata, mut source) = framed(request);
+        if let Err(error) = calls(&metadata) {
+            source.close(None);
+            return Err(error);
+        }
         // The exchange retains its observer for the client's scope, longer
         // than this borrow of the context, so it hands each interim response
         // to this call, which relays it while waiting for the final head.

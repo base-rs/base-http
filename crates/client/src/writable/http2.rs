@@ -17,7 +17,10 @@ use crate::{
     reuse::{Cache, Reused},
     sink::{BoxedWrite, Owner, owned_sink},
 };
-use base_http::body::{BodyError, BufferList, End, Read, ReadableBody};
+use base_http::{
+    Method,
+    body::{BodyError, BufferList, End, Read, ReadableBody},
+};
 use base_http2::{Answer, Driver, IncomingBody, SendError, frame::StreamId};
 use base_pool::MultiplexResource;
 use base_scheduler::Cancellation;
@@ -304,6 +307,15 @@ fn factory<'scope>() -> Factory<'scope> {
                     exchange.clone(),
                     connection.registration.clone(),
                 );
+                // A tunnel opens over HTTP/1 only, so far: over HTTP/2 it is a
+                // CONNECT or extended CONNECT stream, which the client doesn't
+                // open yet. No stream is opened, and the connection keeps
+                // serving.
+                if metadata.method == Method::CONNECT || metadata.protocol.is_some() {
+                    let error = Error::Unsupported("tunnels over HTTP/2");
+                    completion.returned(3, true, Some(Err(error.clone())));
+                    return Err(error);
+                }
                 // A request declaring no content ends its stream with its head.
                 let length = metadata.content_length;
                 let ended = length == Some(0);

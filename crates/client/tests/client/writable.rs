@@ -2,6 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 mod open;
+mod tunnel;
 
 use crate::support::{accept, chain, head, payload, peer, remainder, run_endpoint, unconnected};
 use base_http::{
