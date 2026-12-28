@@ -264,7 +264,6 @@ fn a_server_advertises_its_limits_and_acknowledges_the_clients() {
                 expect(SettingId::CONCURRENT_STREAM_COUNT_LIMIT, 100),
                 expect(SettingId::INITIAL_WINDOW_SIZE, 1 << 20),
                 expect(SettingId::HEADER_LIST_SIZE_LIMIT, 32 << 10),
-                expect(SettingId::ENABLE_CONNECT_PROTOCOL, 1),
                 expect(SettingId::NO_RFC7540_PRIORITIES, 1),
             ]
         );
@@ -287,6 +286,25 @@ fn a_server_advertises_its_limits_and_acknowledges_the_clients() {
         assert!(test.connection.is_idle());
         format!("{:?}", test.connection)
     });
+}
+
+#[test]
+fn a_server_advertises_extended_connect_only_when_turned_on() {
+    let advertised = |options: Options| {
+        let mut test = Test::new(Role::Server, options, false);
+        let output = test.take_output();
+        assert_eq!(output[0].kind, FrameType::SETTINGS);
+        SettingsIter::new(&output[0].payload)
+            .filter(|setting| setting.id == SettingId::ENABLE_CONNECT_PROTOCOL)
+            .map(|setting| setting.value)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(advertised(Options::default()), []);
+    let options = Options {
+        connect_protocol: true,
+        ..Options::default()
+    };
+    assert_eq!(advertised(options), [1]);
 }
 
 #[test]
@@ -2227,7 +2245,11 @@ fn extended_connect_is_accepted_once_advertised() {
         (":authority", "example.com"),
         (":path", "/chat"),
     ];
-    both(Role::Server, Options::default(), |test| {
+    let options = Options {
+        connect_protocol: true,
+        ..Options::default()
+    };
+    both(Role::Server, options, |test| {
         server(test);
         let mut peer = Peer::new();
         test.feed(&peer.headers(1, connect, false)).unwrap();
@@ -2245,11 +2267,8 @@ fn extended_connect_is_accepted_once_advertised() {
         assert_eq!(peer.decode(&output[0].payload)[0].1, "200");
         format!("{events:?}")
     });
-    let options = Options {
-        connect_protocol: false,
-        ..Options::default()
-    };
-    both(Role::Server, options, |test| {
+    // Not advertised, as by default, extended CONNECT is malformed.
+    both(Role::Server, Options::default(), |test| {
         server(test);
         let mut peer = Peer::new();
         test.feed(&peer.headers(1, connect, false)).unwrap();

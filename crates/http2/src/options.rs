@@ -39,6 +39,12 @@ pub struct Options {
     pub concurrent_stream_count_limit: u32,
     /// Whether a server advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL`,
     /// accepting extended CONNECT (RFC 8441). A client ignores it.
+    ///
+    /// It is off by default until WebSockets over HTTP/2 work: a server that
+    /// advertised it would invite browsers that support RFC 8441 to open
+    /// their WebSockets with extended CONNECT, which would fail, whereas
+    /// while it is not advertised, a browser opens them over HTTP/1. A server
+    /// that serves extended CONNECT sessions can turn it on.
     pub connect_protocol: bool,
     /// Streams reset by the peer, or locally because of the peer's errors,
     /// refusals included.
@@ -72,7 +78,7 @@ impl Default for Options {
             header_block_size_limit: 64 << 10,
             continuation_count_limit: 8,
             concurrent_stream_count_limit: 100,
-            connect_protocol: true,
+            connect_protocol: false,
             reset_budget: Budget {
                 capacity: 1000,
                 refill_rate: 33,
