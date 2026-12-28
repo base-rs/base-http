@@ -213,15 +213,16 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// A decoder for the frames `role` receives, reading 16 KiB at a time,
-    /// checking text and assembling messages of up to
+    /// A decoder for the frames `role` receives, reading 16 KiB and 16 bytes
+    /// at a time, room for a 16 KiB message's frame with its header, checking
+    /// text and assembling messages of up to
     /// [`DEFAULT_MESSAGE_SIZE_LIMIT`] bytes.
     pub fn new(role: Role) -> Self {
         Self {
             role,
             message_size_limit: DEFAULT_MESSAGE_SIZE_LIMIT,
             validate: true,
-            input: StreamBuffer::new(),
+            input: StreamBuffer::with_read_size(super::DEFAULT_READ_SIZE),
             state: State::Header,
             failed: None,
             kind: MessageKind::Binary,
@@ -252,9 +253,9 @@ impl Decoder {
     }
 
     /// Offer reads into [`input`](Self::input) `read_size` bytes of room, 16
-    /// KiB by default; a message in one frame larger than that grows the
-    /// input in steps of at most 256 KiB as it arrives, and the input returns
-    /// to the read size once emptied.
+    /// KiB and 16 bytes by default; a message in one frame larger than that
+    /// grows the input in steps of at most 256 KiB as it arrives, and the
+    /// input returns to the read size once emptied.
     ///
     /// # Panics
     ///

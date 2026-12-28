@@ -312,7 +312,7 @@ fn session(
 }
 
 // Rounds counted, after rounds that warm the session up: within the first
-// thousand, the input's storage grows once, from 16 to 32 KiB, when a read
+// thousand, the input's storage grows once, to twice its size, when a read
 // needs room behind a frame it holds in part (`StreamBuffer::make_room`).
 const ROUNDS: usize = 2_000;
 const WARM: usize = 1_500;

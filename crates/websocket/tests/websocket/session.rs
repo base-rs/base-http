@@ -10,7 +10,7 @@ use std::{future::Future, io, pin::pin, task::Poll};
 use base_http::body::{BufferList, BufferedBody, End, Read, ReadableBody, SharedBuffer};
 use base_http_websocket::{
     session,
-    wire::{Decoder, Message, Role},
+    wire::{Decoder, Message, Role, apply_mask},
 };
 use base_scheduler::Cancellation;
 use futures_lite::future::{block_on, poll_fn};
@@ -500,4 +500,93 @@ fn a_giving_body_adds_only_what_each_read_gives() {
         panic!("a message");
     };
     assert_eq!(bytes, payload(12_000));
+}
+
+// A body that gives `first`, shared rather than copied, and then reads the
+// rest of `stream`.
+struct GivesThenReads {
+    first: Option<SharedBuffer>,
+    stream: Stream,
+}
+
+impl ReadableBody for GivesThenReads {
+    type Error = io::Error;
+
+    fn close(&mut self, _: Option<io::Error>) {}
+
+    async fn read(
+        &mut self,
+        buffer: &mut BufferList,
+        limit: usize,
+        _: &Cancellation,
+    ) -> Result<Read, io::Error> {
+        Ok(match self.first.take() {
+            Some(first) => {
+                let size = first.len();
+                buffer.give(first);
+                Read { size, end: None }
+            }
+            None => self.stream.fill(buffer, limit),
+        })
+    }
+
+    fn try_read(&mut self, _: &mut BufferList, _: usize) -> Result<Option<Read>, io::Error> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_16_kib_message_is_read_once_by_default() {
+    // A read into the input's lent room, and one into the body buffer's own
+    // storage after a body gave, are each offered room for the frame of a
+    // 16 KiB message with its header, so that it takes one read.
+    // A server reads a client's frame, whose header is 8 bytes; a client, a
+    // server's, of 4.
+    let never = Cancellation::never();
+    for role in [Role::Server, Role::Client] {
+        let frame = binary(role, &payload(16 * 1024));
+        let mut decoder = Decoder::new(role);
+        let mut body = Stream::new(frame.clone(), usize::MAX);
+        let read = block_on(session::read(&mut decoder, &mut body, &never)).unwrap();
+        assert_eq!(read.size, frame.len());
+        assert_eq!(
+            decoder.next_message().unwrap(),
+            Some(Message::Binary(payload(16 * 1024)[..].into()))
+        );
+        let mut decoder = Decoder::new(role);
+        let mut body = GivesThenReads {
+            first: Some(SharedBuffer::from(binary(role, &payload(2000)))),
+            stream: Stream::new(frame.clone(), usize::MAX),
+        };
+        block_on(session::read(&mut decoder, &mut body, &never)).unwrap();
+        assert_eq!(
+            decoder.next_message().unwrap(),
+            Some(Message::Binary(payload(2000)[..].into()))
+        );
+        let read = block_on(session::read(&mut decoder, &mut body, &never)).unwrap();
+        assert_eq!(read.size, frame.len());
+        assert_eq!(
+            decoder.next_message().unwrap(),
+            Some(Message::Binary(payload(16 * 1024)[..].into()))
+        );
+    }
+}
+
+// A whole binary frame of `payload`, of 126 to 65,535 bytes, as `role`
+// receives it: masked from a client, with an 8-byte header, and plain from a
+// server, with a 4-byte one.
+fn binary(role: Role, payload: &[u8]) -> Vec<u8> {
+    if role == Role::Client {
+        return plain(FIN | BINARY, payload);
+    }
+    let length = u16::try_from(payload.len()).unwrap();
+    assert!(length >= 126);
+    let key = [1, 2, 3, 4];
+    let mut frame = vec![FIN | BINARY, 0x80 | 126];
+    frame.extend(length.to_be_bytes());
+    frame.extend(key);
+    let start = frame.len();
+    frame.extend(payload);
+    apply_mask(&mut frame[start..], key, 0);
+    frame
 }
