@@ -545,8 +545,11 @@ impl<'scope> RequestBodyWriter<'scope> {
     /// and finish the request when `end` is given, with its trailers. The
     /// data is sent from the caller's buffer, with its chunk's framing in one
     /// vectored write; no future is boxed, so in steady state a write
-    /// allocates nothing of its own. A write that is cancelled or dropped,
-    /// or fails for the exchange's own reasons, abandons the exchange. One whose transport
+    /// allocates nothing of its own. A started write that is cancelled or
+    /// dropped, or fails for the exchange's own reasons, abandons the
+    /// exchange; one whose cancellation has already fired returns
+    /// `Error::Cancelled` without starting, leaving the buffer and the
+    /// exchange as they were. One whose transport
     /// fails, or whose stream the peer resets or whose connection ends, ends
     /// the output instead and leaves the response to be read, as a server
     /// may answer before the request is complete (RFC 9110 §7.5); later
@@ -600,11 +603,12 @@ impl<'scope> RequestBodyWriter<'scope> {
         // Each write returns once it is sent, and one that fails or is
         // dropped takes the sink, so the sink is idle. The caller's buffer is
         // exchanged for the idle owner's, which is empty, and sent by the
-        // sink's write in place, so that a write allocates nothing; the
-        // caller has its buffer back, emptied, once the write is sent. A
-        // write dropped meanwhile cancels the exchange, through the guard,
-        // before the guard drops the sink with its write in progress; both
-        // then release the request writer as abandoned, as before.
+        // sink's write in place, so that in steady state a write allocates
+        // nothing of its own; the caller has its buffer back, emptied, once
+        // the write is sent. A write dropped meanwhile cancels the exchange,
+        // through the guard, before the guard drops the sink with its write
+        // in progress; both then release the request writer as abandoned, as
+        // before.
         let (upload, slot) = sink.idle_owner().upload();
         debug_assert!(upload.is_empty() && slot.is_none());
         std::mem::swap(upload, buffer);
