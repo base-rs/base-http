@@ -1572,3 +1572,67 @@ author = { name = "Jingyi Chen", email = "chejingy@amazon.com" }
 path = "crates/hpack/tests/hpack/round_trip.rs"
 time = 2024-03-10T12:33:00+13:00
 author = { name = "Samuel Williams", email = "samuel.williams@oriontransfer.co.nz" }
+
+# The WebSocket conformance suite's cases, ported from Autobahn|Testsuite under the Apache License 2.0, as crates/websocket-conformance/license-autobahn.md lists. Its notice names the holder, typedef int GmbH, without years; earlier ones named Tavendo GmbH, whose copyrights passed to Crossbar.io Technologies GmbH in 2017, in ebb8203, since renamed typedef int GmbH. The years are those of the first notice on these files, "Copyright 2011 Tavendo GmbH", in the repository's first commit, a79c621, and of the last commit to them, 5c9f341, first released in Autobahn|Testsuite v25.10.1, which renamed the notice and changed `fuzzing.py`'s and `data1.html`'s report links. The revision the suite ports is 6ed6f43, from which v25.10.1's image is built; the ported files are the same at 9afe7cf, which the suite's links name.
+
+[[contribution]]
+paths = [
+	"crates/websocket-conformance/src/autobahn.rs",
+	"crates/websocket-conformance/src/cases/permessage_deflate.rs",
+	"crates/websocket-conformance/src/cases/section_5_2.rs",
+	"crates/websocket-conformance/src/cases/section_5_4.rs",
+	"crates/websocket-conformance/src/cases/section_5_5.rs",
+	"crates/websocket-conformance/src/cases/section_5_6.rs",
+	"crates/websocket-conformance/src/cases/section_7.rs",
+	"crates/websocket-conformance/src/cases/section_8_1.rs",
+	"crates/websocket-conformance/src/list.rs",
+	"crates/websocket-conformance/src/model/data.rs",
+	"crates/websocket-conformance/src/model/extension/request.rs",
+	"crates/websocket-conformance/data/data1.json",
+	"crates/websocket-conformance/data/data1.html",
+	"crates/websocket-conformance/scripts/cases.py",
+]
+origin = "autobahn"
+license = "Apache-2.0"
+time = 2011-07-27T18:30:24+02:00
+author = { name = "typedef int GmbH" }
+
+[[contribution]]
+paths = [
+	"crates/websocket-conformance/src/autobahn.rs",
+	"crates/websocket-conformance/src/cases/permessage_deflate.rs",
+	"crates/websocket-conformance/src/cases/section_5_2.rs",
+	"crates/websocket-conformance/src/cases/section_5_4.rs",
+	"crates/websocket-conformance/src/cases/section_5_5.rs",
+	"crates/websocket-conformance/src/cases/section_5_6.rs",
+	"crates/websocket-conformance/src/cases/section_7.rs",
+	"crates/websocket-conformance/src/cases/section_8_1.rs",
+	"crates/websocket-conformance/src/list.rs",
+	"crates/websocket-conformance/src/model/data.rs",
+	"crates/websocket-conformance/src/model/extension/request.rs",
+	"crates/websocket-conformance/data/data1.json",
+	"crates/websocket-conformance/data/data1.html",
+	"crates/websocket-conformance/scripts/cases.py",
+]
+origin = "autobahn"
+license = "Apache-2.0"
+time = 2025-10-04T22:00:40+02:00
+author = { name = "typedef int GmbH" }
+
+# The forms of permessage-deflate offers and responses, and the arguments of Autobahn's requests of an offer, in the conformance suite's extension model, ported from Autobahn|Python's `autobahn/websocket/compress_deflate.py` under the MIT License: version 0.10.9, which Autobahn|Testsuite's image runs, whose notice reads "Copyright (c) Tavendo GmbH". The years are those of the first and last commits to that file at v0.10.9, cf10233b: 1e2f05ba, which began it as `autobahn/autobahn/compress.py`, and 772d3a51.
+
+[[contribution]]
+paths = [
+	"crates/websocket-conformance/src/model/extension.rs",
+	"crates/websocket-conformance/src/model/extension/request.rs",
+]
+time = 2013-06-08T11:58:35+02:00
+author = { name = "Tavendo GmbH" }
+
+[[contribution]]
+paths = [
+	"crates/websocket-conformance/src/model/extension.rs",
+	"crates/websocket-conformance/src/model/extension/request.rs",
+]
+time = 2015-03-10T15:14:05+01:00
+author = { name = "Tavendo GmbH" }

@@ -46,7 +46,8 @@ jobs:
       - name: Require that the published crates depend on no TLS implementation
         run: |
           # Normal and build dependencies only, the fixtures and tests bringing their own, with every feature and for every target, so that no optional or platform-specific dependency escapes.
-          packages=$(cargo tree --locked --workspace --exclude base-http-fixtures --exclude base-http-bake --all-features --target all -e normal,build --prefix none --format '{p}')
+          # The WebSocket conformance suite is excluded as the fixtures and bake are: it is a test tool, and its runner's optional TLS, for a server under test at a `wss://` URL, is not one of base-http's standard interfaces, which are what rustls must be replaceable without breaking (`design/transport.md`).
+          packages=$(cargo tree --locked --workspace --exclude base-http-fixtures --exclude base-http-bake --exclude base-http-websocket-conformance --all-features --target all -e normal,build --prefix none --format '{p}')
           if grep -E '^(rustls|ring|aws-lc-rs|aws-lc-sys|openssl|native-tls) v' <<<"$packages" | sed 's/ (\*)$//' | sort -u | grep .; then
             echo "A published crate depends on the TLS implementations above; TLS is reached through base-endpoint's provider-neutral traits." >&2
             exit 1

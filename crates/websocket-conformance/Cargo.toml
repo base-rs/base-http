@@ -1,0 +1,66 @@
+[package]
+name = "base-http-websocket-conformance"
+version = "0.8.0"
+edition = "2024"
+rust-version = "1.92"
+# The suite's own code is MIT; the cases ported from Autobahn|Testsuite are Apache-2.0, as `license-autobahn.md` records.
+license = "MIT AND Apache-2.0"
+repository = "https://github.com/base-rs/base-http"
+description = "A WebSocket conformance suite: RFC 6455 cases and Autobahn|Testsuite's, run by a test peer with its own reference model"
+readme = "readme.md"
+keywords = ["websocket", "conformance", "rfc6455", "autobahn"]
+categories = ["web-programming::websocket", "development-tools::testing"]
+include = ["src/**", "data/**", "context/**", "scripts/cases.py", "Cargo.toml", "readme.md", "license.md", "license-autobahn.md"]
+# Unpublished until base-http-websocket is published.
+publish = false
+
+[package.metadata.conformance]
+# The suite is its own reference model: it never reaches an implementation of any Base protocol.
+forbidden = [
+	"base-http",
+	"base-http1",
+	"base-http2",
+	"base-http-hpack",
+	"base-http-websocket",
+	"base-http-protocol",
+	"base-http-server",
+	"base-http-client",
+	"base-http-fixtures",
+	"base-scheduler-tokio",
+	"tokio",
+	"http",
+	"http-body",
+	"hyper",
+]
+
+[dependencies]
+base-conformance = { version = "0.1", features = ["network"] }
+# The peer's compressor for permessage-deflate's default window; the model decompresses with its own decoder.
+miniz_oxide = "0.9"
+# The runner's TLS, for a server at a `wss://` URL, with aws-lc-rs as its cryptographic provider, as base-endpoint's default TLS implementation has.
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"], optional = true }
+serde = { version = "1", default-features = false, features = ["std", "derive"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[dev-dependencies]
+# The reference implementation's permessage-deflate, a DEFLATE implementation other than the model's.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# The reference server's TLS, with a certificate for `localhost`, for the runner's `wss://`.
+rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+# A routed client that resets its connection, with `SO_LINGER` of zero.
+socket2 = "0.6"
+
+[features]
+# The runner binary, with its JSON Lines and JUnit reports, `list`, `export`, and the comparison with Autobahn's reports.
+runner = ["base-conformance/runner", "dep:serde", "dep:serde_json"]
+# The runner, speaking TLS to a server at a `wss://` URL.
+tls = ["runner", "base-conformance/tls", "dep:rustls"]
+
+[[bin]]
+name = "base-http-websocket-conformance"
+path = "src/main.rs"
+required-features = ["runner"]
+
+[lints.rust]
+unsafe_code = "forbid"

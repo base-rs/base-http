@@ -190,9 +190,9 @@ dependencies = [
 
 [[package]]
 name = "bake-license"
-version = "0.2.11"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c907ffd64928dd921b217737445f253ad0b38aa270fbba58f9f7c26b77f4f8c3"
+checksum = "b55da3748f6bcb0167b9ac44ee7f827157a7521b263d173cba5abfcf13f3de5e"
 dependencies = [
  "bake",
  "base-markdown",
@@ -284,6 +284,11 @@ name = "base-conformance"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47c702f47b0505bf3d6009359780ed8f3b6289e6868a1a5114d719f1daab6ad7"
+dependencies = [
+ "rustls",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "base-console"
@@ -456,10 +461,12 @@ name = "base-http-websocket"
 version = "0.0.0"
 dependencies = [
  "base-buffer",
+ "base-conformance",
  "base-http",
  "base-http-client",
  "base-http-fixtures",
  "base-http-server",
+ "base-http-websocket-conformance",
  "base-scheduler",
  "base-scheduler-native",
  "event-listener",
@@ -467,6 +474,20 @@ dependencies = [
  "getrandom 0.4.3",
  "sha1_smol",
  "tungstenite",
+]
+
+[[package]]
+name = "base-http-websocket-conformance"
+version = "0.8.0"
+dependencies = [
+ "base-conformance",
+ "flate2",
+ "miniz_oxide",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2",
 ]
 
 [[package]]
@@ -884,7 +905,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1559,7 +1580,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1844,7 +1865,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

@@ -12,7 +12,7 @@ categories = ["web-programming", "network-programming"]
 include = ["src/**", "tests/**", "design/**", "/Cargo.toml", "/readme.md", "/license.md"]
 
 [workspace]
-members = ["crates/http1", "crates/hpack", "crates/hpack-conformance", "crates/http2", "crates/protocol", "crates/server", "crates/client", "crates/content", "crates/websocket", "crates/fixtures", "bake"]
+members = ["crates/http1", "crates/hpack", "crates/hpack-conformance", "crates/http2", "crates/protocol", "crates/server", "crates/client", "crates/content", "crates/websocket", "crates/websocket-conformance", "crates/fixtures", "bake"]
 exclude = ["benchmarks"]
 resolver = "3"
 
@@ -28,6 +28,9 @@ pool_max_idle_per_host = "hyper-util's legacy client builder method, which the c
 max_message_size = "tungstenite's `WebSocketConfig` method, which the WebSocket oracle and benchmark configure."
 max_frame_size = "tungstenite's `WebSocketConfig` method, which the WebSocket oracle and benchmark configure."
 set_max_message_size = "fastwebsockets' `WebSocket` method, which the WebSocket benchmark configures."
+max_window_bits = "RFC 7692's permessage-deflate parameters, `server_max_window_bits` and `client_max_window_bits`, which the WebSocket conformance suite names after them."
+server_max_window_bits = "RFC 7692's permessage-deflate parameter, which the WebSocket conformance suite negotiates."
+client_max_window_bits = "RFC 7692's permessage-deflate parameter, which the WebSocket conformance suite negotiates."
 
 [dependencies]
 arrayvec = "0.7.6"
