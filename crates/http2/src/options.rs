@@ -36,6 +36,13 @@ pub struct Options {
     /// The most CONTINUATION frames in a received header block.
     pub continuation_count_limit: usize,
     /// `SETTINGS_MAX_CONCURRENT_STREAMS` advertised and enforced.
+    ///
+    /// A server ignores the late frames of as many of the peer's streams it
+    /// reset as twice this, at least 50 and at most 8192, forgetting the
+    /// oldest first; past them, late frames are the peer's errors. Above 4096,
+    /// a server that resets more of the peer's streams within one round trip
+    /// than the record keeps treats late frames on the oldest of them as
+    /// errors: DATA draws `STREAM_CLOSED`, and HEADERS end the connection.
     pub concurrent_stream_count_limit: u32,
     /// Whether a server advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL`,
     /// accepting extended CONNECT (RFC 8441). A client ignores it.

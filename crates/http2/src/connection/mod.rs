@@ -196,6 +196,11 @@ pub struct Connection {
     local_goaway: Option<StreamId>,
     remote_goaway: Option<StreamId>,
     reset_bucket: Bucket,
+    // The peer's streams this endpoint reset, oldest first, as many as
+    // `reset_record_length_limit` allows: their frames still in flight are
+    // ignored, where frames on the peer's other closed streams are its
+    // errors (RFC 9113 §5.1).
+    reset_streams: VecDeque<StreamId>,
     glitch_bucket: Bucket,
     queued_control: usize,
     output: Output,
@@ -280,6 +285,7 @@ impl Connection {
             local_goaway: None,
             remote_goaway: None,
             reset_bucket: Bucket::new(options.reset_budget, now),
+            reset_streams: VecDeque::new(),
             glitch_bucket: Bucket::new(options.glitch_budget, now),
             queued_control: 0,
             output: Output::default(),
@@ -592,6 +598,7 @@ impl Connection {
             ));
         }
         self.control(&frame::rst_stream(stream, code))?;
+        self.record_reset(stream);
         if self.remove(stream).is_some_and(|stream| stream.announced) {
             self.events.push_back(Event::Reset {
                 stream,
@@ -601,6 +608,41 @@ impl Connection {
             });
         }
         Ok(())
+    }
+
+    // Note that this endpoint reset `id`. Of the peer's streams, the record
+    // keeps the latest, so that the frames the peer sent before it learned
+    // of the reset are ignored. RFC 9113 §5.1 lets an endpoint limit how long
+    // it ignores them, so the oldest is forgotten first. Only a server reads
+    // the record, since a client's peer opens no streams.
+    fn record_reset(&mut self, id: StreamId) {
+        if self.role == Role::Client || self.is_local(id) {
+            return;
+        }
+        if self.reset_streams.len() >= self.reset_record_length_limit() {
+            self.reset_streams.pop_front();
+        }
+        self.reset_streams.push_back(id);
+    }
+
+    // The most streams the reset record keeps: twice the concurrent streams
+    // allowed, at least 50, as the `h2` crate's record of its resets is
+    // bounded, and at most 8192, so that looking a frame's stream up in it
+    // stays cheap.
+    fn reset_record_length_limit(&self) -> usize {
+        (self.options.concurrent_stream_count_limit as usize)
+            .saturating_mul(2)
+            .clamp(50, 8192)
+    }
+
+    // Whether frames on the peer's closed stream `id` are ignored: it is one
+    // this endpoint reset, whose frames may still be in flight, or one above
+    // the last stream this endpoint's GOAWAY processes. Frames on its other
+    // closed streams are the peer's errors (RFC 9113 §5.1). The record is
+    // searched from its latest reset, which late frames usually follow.
+    fn ignores_closed(&self, id: StreamId) -> bool {
+        self.local_goaway.is_some_and(|last| id > last)
+            || self.reset_streams.iter().rev().any(|&reset| reset == id)
     }
 
     fn remove(&mut self, id: StreamId) -> Option<Stream> {
@@ -669,8 +711,14 @@ impl Connection {
         } else if self.role == Role::Client {
             return Err(ConnectionError::protocol("HEADERS on a server stream"));
         } else if id <= self.last_remote {
-            // RFC 9113 §5.1: a closed stream, minimally processed; skipped
-            // identifiers are closed too (§5.1.1).
+            // RFC 9113 §5.1: a closed stream this endpoint ignores is
+            // minimally processed. On any other, HEADERS is a connection
+            // error: a skipped identifier's must be (§5.1.1), and a stream
+            // closed both ways, or reset by the peer, cannot be told apart
+            // from one.
+            if !self.ignores_closed(id) {
+                return Err(ConnectionError::protocol("HEADERS on a closed stream"));
+            }
             Target::Discard(None)
         } else {
             self.last_remote = id;
@@ -924,9 +972,18 @@ impl Connection {
                 return Err(ConnectionError::protocol("DATA on an idle stream"));
             }
             // RFC 9113 §5.1: a closed stream's data counts toward the
-            // connection window, and its credit returns.
+            // connection window, and its credit returns. Empty data without
+            // END_STREAM is a glitch there too. On a peer's stream this
+            // endpoint does not ignore, data is a stream error, and the reset
+            // records the stream, so that its later frames are ignored.
             self.release_connection(flow_size as usize);
-            return Ok(());
+            if data_size == 0 && !end_stream {
+                self.glitch(now)?;
+            }
+            if self.is_local(id) || self.ignores_closed(id) {
+                return Ok(());
+            }
+            return self.reset_stream(id, ErrorCode::STREAM_CLOSED, "DATA on a closed stream", now);
         };
         let refusal = if stream.remote != Remote::Body {
             Some((
@@ -1579,6 +1636,7 @@ impl Connection {
     pub fn cancel(&mut self, id: StreamId, code: ErrorCode) {
         if self.closed.is_none() && self.remove(id).is_some() {
             self.output.extend(&frame::rst_stream(id, code));
+            self.record_reset(id);
         }
     }
 
