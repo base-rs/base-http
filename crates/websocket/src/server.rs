@@ -358,7 +358,10 @@ where
                 // Polled first, and whenever its waker woke.
                 stop.woken.store(true, Ordering::Relaxed);
             }
-            if stop.woken.swap(false, Ordering::Acquire)
+            // A load first: the flag is almost always clear, and a swap is a
+            // locked instruction on every poll.
+            if stop.woken.load(Ordering::Relaxed)
+                && stop.woken.swap(false, Ordering::Acquire)
                 && stopping
                     .as_mut()
                     .poll(&mut Context::from_waker(&waker))
