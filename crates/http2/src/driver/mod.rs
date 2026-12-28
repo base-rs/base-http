@@ -82,10 +82,15 @@ const INPUT_SLOT_COUNT: usize = UNREAD_SIZE_LIMIT / frame::INITIAL_FRAME_SIZE_LI
 const BULK_READ_SIZE: usize = 8 << 10;
 
 /// How long the input keeps its pool after its last read of at least
-/// `BULK_READ_SIZE`, before its storage returns to the heap; and how often,
-/// after that, the reader looks whether the application still holds a slot,
-/// keeping the pool until it holds none.
+/// `BULK_READ_SIZE`, before its storage returns to the heap; and how long,
+/// after that, the reader first waits to look whether the application still
+/// holds a slot, keeping the pool until it holds none.
 const INPUT_IDLE_PERIOD: Duration = Duration::from_millis(250);
+
+/// The longest the reader waits between looks at a kept pool: each look that
+/// finds a slot still held doubles the wait, up to this, so that a payload
+/// the application keeps wakes its connection rarely.
+const INPUT_HOLD_PERIOD_LIMIT: Duration = Duration::from_secs(8);
 
 /// The most slices one vectored write gathers.
 const SLICE_COUNT: usize = 64;
@@ -408,11 +413,13 @@ impl Driver {
         // The input's pool, while the input reads into it or the
         // application holds any of its slots; whether the input reads into
         // it; and when to look again whether a bulk read has come since
-        // `read_at`, or whether the application still holds a slot. The
+        // `read_at`, or whether the application still holds a slot, after
+        // `hold_period`, which grows while it does. The
         // connection's timer meets that with the connection's deadlines, once
         // for each idle period however many reads come.
         let mut pool: Option<SlotPool> = None;
         let mut pooled = false;
+        let mut hold_period = INPUT_IDLE_PERIOD;
         let mut release = None;
         let mut read_at = clock.now();
         loop {
@@ -499,7 +506,8 @@ impl Driver {
                         // holds none.
                         if !pooled && let Some(kept) = &pool {
                             if kept.available_count() < kept.buffer_count() {
-                                release = Some(now + INPUT_IDLE_PERIOD);
+                                release = Some(now + hold_period);
+                                hold_period = (hold_period * 2).min(INPUT_HOLD_PERIOD_LIMIT);
                                 #[cfg(test)]
                                 self.note(|probe| probe.hold_count += 1);
                             } else {
@@ -532,11 +540,14 @@ impl Driver {
                             probe.largest_storage_size.max(input.capacity());
                     });
                     let unread = self.receive(input, now)?;
-                    // Smaller reads, such as PING or a small message, gain
-                    // nothing from the pool, which they copy out of, and do
-                    // not keep it.
+                    // Only bulk reads put off the input's return to the
+                    // heap: smaller ones, such as PING or a small message,
+                    // are copied out of the pool, and a peer sending large
+                    // frames in small reads goes back to the heap's storage,
+                    // as before the pool, rather than keep one for them.
                     if n >= BULK_READ_SIZE {
                         read_at = now;
+                        hold_period = INPUT_IDLE_PERIOD;
                         if !pooled {
                             #[cfg(test)]
                             let built = pool.is_none();

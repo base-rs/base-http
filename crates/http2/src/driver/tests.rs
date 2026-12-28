@@ -910,7 +910,8 @@ fn the_input_keeps_its_pool_while_reads_come_and_returns_a_partial_frame_to_the_
 // read in each idle period: the input returns to the heap each time, but the
 // pool, its slots held by the payloads waiting, is kept and used again, so
 // the connection builds one slab rather than one for each period; it is
-// dropped once the handler has read them all.
+// dropped once the handler has read them all, the reader looking less often
+// while they wait.
 #[test]
 fn a_pool_whose_slots_are_held_is_used_again_rather_than_built_beside() {
     let clock = TestClock::new();
@@ -943,12 +944,30 @@ fn a_pool_whose_slots_are_held_is_used_again_rather_than_built_beside() {
             assert_eq!(probe.drop_count, 0, "{probe:?}");
         }
         assert!(driver.probe().hold_count >= 16);
+        // With no bulk read, each look that finds the slots held doubles the
+        // wait for the next, from 500 ms after the last: in 100 ms steps,
+        // the looks come at steps 3, 8, 18 and 38.
+        let mut looks = Vec::new();
+        for step in 1..=40 {
+            let before = driver.probe().hold_count;
+            clock.advance(Duration::from_millis(100));
+            delivered(&peer).await;
+            if driver.probe().hold_count > before {
+                looks.push(step);
+            }
+        }
+        assert_eq!(looks, [3, 8, 18, 38]);
         // Once the handler has read every payload, the pool is dropped.
         release.send(()).unwrap();
         peer.send(id, &[], true);
         peer.until(|peer| peer.ended(id)).await;
         assert_eq!(peer.received[&id], body);
-        clock.advance(Duration::from_millis(300));
+        // The next look, 4 s after the one at step 38, so 3.8 s after the
+        // steps, finds none held.
+        clock.advance(Duration::from_millis(3_700));
+        delivered(&peer).await;
+        assert_eq!(driver.probe().drop_count, 0);
+        clock.advance(Duration::from_millis(100));
         delivered(&peer).await;
         let probe = driver.probe();
         assert_eq!((probe.pool_count, probe.drop_count), (1, 1), "{probe:?}");
