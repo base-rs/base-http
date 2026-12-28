@@ -230,3 +230,149 @@ fn fan_out_of_a_large_owned_message_allocates_nothing_per_connection() {
         }
     }
 }
+
+// An input that reads a chunk of frames over and over, copying it into the
+// room the session lends, so that it allocates nothing itself.
+struct Repeating {
+    chunk: Vec<u8>,
+    offset: usize,
+}
+
+impl base_http::body::ReadableBody for Repeating {
+    type Error = std::io::Error;
+
+    fn close(&mut self, _: Option<std::io::Error>) {}
+
+    async fn read(
+        &mut self,
+        buffer: &mut base_http::body::BufferList,
+        limit: usize,
+        _: &base_scheduler::Cancellation,
+    ) -> std::io::Result<base_http::body::Read> {
+        let rest = &self.chunk[self.offset..];
+        let spare = buffer.spare_up_to(limit.min(rest.len()));
+        let n = spare.len();
+        spare.copy_from_slice(&rest[..n]);
+        buffer.filled(n);
+        self.offset = (self.offset + n) % self.chunk.len();
+        Ok(base_http::body::Read::more(n))
+    }
+}
+
+// An output that takes whatever it is given at once.
+struct Sink;
+
+impl base_http::body::WritableBody for Sink {
+    type Error = std::io::Error;
+
+    async fn write(
+        &mut self,
+        buffer: &mut base_http::body::BufferList,
+        _: Option<base_http::body::End>,
+        _: &base_scheduler::Cancellation,
+    ) -> std::io::Result<()> {
+        buffer.clear();
+        Ok(())
+    }
+
+    async fn flush(&mut self, _: &base_scheduler::Cancellation) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn close_write(&mut self, _: Option<std::io::Error>) {}
+
+    fn abort(&mut self) {}
+}
+
+// A server session over `Repeating` client frames of `size` bytes, answering
+// each.
+fn session(
+    clock: &base_scheduler_native::NativeScheduler,
+    size: usize,
+) -> base_http_websocket::WebSocket<'_, Repeating, Sink, base_scheduler_native::NativeScheduler> {
+    let mut encoder = Encoder::new(Role::Client);
+    let mut chunk = Vec::new();
+    // Enough frames that a read of the session's read size ends within one.
+    for _ in 0..(64 * 1024 / (size + 14)).max(2) {
+        chunk.extend(frame(
+            &mut encoder,
+            MessageKind::Binary,
+            true,
+            &vec![3; size],
+        ));
+    }
+    let input = Repeating { chunk, offset: 0 };
+    base_http_websocket::WebSocket::new(
+        Role::Server,
+        input,
+        Sink,
+        clock,
+        base_http_websocket::Options::default(),
+    )
+}
+
+// Rounds counted, after rounds that warm the session up: within the first
+// thousand, the input's storage grows once, from 16 to 32 KiB, when a read
+// needs room behind a frame it holds in part (`StreamBuffer::make_room`).
+const ROUNDS: usize = 2_000;
+const WARM: usize = 1_500;
+
+#[test]
+fn a_server_session_allocates_nothing_per_frame() {
+    use base_scheduler::Cancellation;
+    let clock = base_scheduler_native::NativeScheduler::new().unwrap();
+    let never = Cancellation::never();
+    let reply = Message::Binary((&b"ok"[..]).into());
+    // Small messages answered with a small reply, and large ones echoed,
+    // shared where they arrived.
+    for size in [16, 70_000] {
+        let mut websocket = session(&clock, size);
+        futures_lite::future::block_on(async {
+            let mut before = 0;
+            for round in 0..ROUNDS + WARM {
+                if round == WARM {
+                    before = allocations();
+                }
+                let message = websocket.read(&never).await.unwrap();
+                if size > 1024 {
+                    let owned = message.into_owned();
+                    websocket.send(&owned, &never).await.unwrap();
+                } else {
+                    websocket.send(&reply, &never).await.unwrap();
+                }
+            }
+            assert_eq!(allocations() - before, 0, "unsplit, {size} B");
+        });
+    }
+}
+
+#[test]
+fn a_duplex_server_session_allocates_nothing_per_frame() {
+    use base_scheduler::Cancellation;
+    let clock = base_scheduler_native::NativeScheduler::new().unwrap();
+    let never = Cancellation::never();
+    let reply = Message::Binary((&b"ok"[..]).into());
+    for size in [16, 70_000] {
+        let mut websocket = session(&clock, size);
+        let allocated = futures_lite::future::block_on(websocket.duplex(
+            async |reader, sender| {
+                let mut before = 0;
+                for round in 0..ROUNDS + WARM {
+                    if round == WARM {
+                        before = allocations();
+                    }
+                    let message = reader.read(&never).await?;
+                    if size > 1024 {
+                        let owned = message.into_owned();
+                        sender.send(&owned, &never).await?;
+                    } else {
+                        sender.send(&reply, &never).await?;
+                    }
+                }
+                Ok(allocations() - before)
+            },
+            &never,
+        ));
+        assert_eq!(allocated.unwrap(), 0, "duplex, {size} B");
+    }
+}

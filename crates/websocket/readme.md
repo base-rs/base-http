@@ -1,8 +1,107 @@
 # Base HTTP WebSocket
 
-WebSocket ([RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html)) over Base HTTP bodies, inspired by Socketry's `protocol-websocket` and `async-websocket`. It is in development and not yet published: so far it provides the `wire` module, the protocol without I/O, and the `session` module, which reads `base-http` bodies into the decoder and writes messages into body buffers, on which the handshake will be built, as the [WebSocket design](https://github.com/base-rs/base-http/blob/main/design/websocket.md) describes.
+WebSocket ([RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html)) over Base HTTP bodies, inspired by Socketry's `protocol-websocket` and `async-websocket`. It is in development and not yet published. A server accepts a WebSocket in its handler, with `server::accept`, and returns the session as the switching response's body; a client opens one with `client::connect`, behind the `client` feature. Either way the session, a `WebSocket`, reads and sends messages, closes with the closing handshake within a timeout, keeps the connection alive with pings, and can run full duplex, its reader and sender in one task. Under them, the `wire` module is the protocol without I/O, and the `session` module reads Base HTTP bodies into its decoder, as the [WebSocket design](https://github.com/base-rs/base-http/blob/main/design/websocket.md) describes. Only version 13 of the protocol, RFC 6455's, is spoken, and permessage-deflate is not yet supported.
 
-## Usage
+## Accepting a WebSocket
+
+`accept` tells a handshake from an ordinary request, and checks it: the version, the key, the subprotocols offered and the `Origin`, which by default, when present, must name the request's own host and port. An accepted handshake is answered with `respond`, whose response body is the session: the server writes the switching response, then hands the body the connection, and the `Application` runs over it until it returns, when the session closes with 1000, or fails, when it closes with 1011.
+
+```rust
+use base_http::{
+    Request, Response, Status,
+    body::{EmptyBody, ReadableBody, WritableBody},
+};
+use base_http_websocket::{
+    Error, WebSocket,
+    server::{AcceptOptions, Accepted, Application, Session, accept},
+    wire::Message,
+};
+use base_scheduler::{Cancellation, Clock};
+
+/// Sends every text and binary message back.
+struct Echo;
+
+impl Application for Echo {
+    async fn run<I: ReadableBody, O: WritableBody, C: Clock + ?Sized>(
+        self,
+        websocket: &mut WebSocket<'_, I, O, C>,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
+        loop {
+            match websocket.read(cancellation).await? {
+                message @ (Message::Text(_) | Message::Binary(_)) => {
+                    // Kept past the next read, which reuses the input.
+                    let owned = message.into_owned();
+                    websocket.send(&owned, cancellation).await?;
+                }
+                Message::Close(_) => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// In a handler: the session for a handshake, or the response that declines
+/// one, or the request back when it is not one.
+fn handle<B: ReadableBody>(
+    request: Request<B>,
+    options: &AcceptOptions,
+) -> Result<Response<Session<B, Echo>>, Result<Response<EmptyBody>, Request<B>>> {
+    match accept(request, options) {
+        Accepted::Upgrade(upgrade) => Ok(upgrade.respond(Echo)),
+        Accepted::Declined(response) => Err(Ok(response)),
+        Accepted::Ordinary(request) => Err(Err(request)),
+    }
+}
+# let _ = (handle::<EmptyBody>, Status::OK);
+```
+
+[`examples/echo.rs`](examples/echo.rs) is a whole server, with a handler whose body is the session or an empty body.
+
+## Opening a WebSocket
+
+With the `client` feature, `connect` sends the handshake through a base-http-client `Client`'s direct path and checks the server's answer, and the session's input and output are the response's body and the request's writer:
+
+```rust
+# #[cfg(feature = "client")]
+# mod example {
+use base_http::{Method, RequestMetadata};
+use base_http_client::Client;
+use base_http_websocket::{
+    client::{ConnectError, ConnectOptions, connect},
+    wire::Message,
+};
+use base_scheduler::{Cancellation, Clock};
+
+async fn hello<C: Clock>(
+    client: &Client<'_>,
+    clock: &C,
+    cancellation: &Cancellation,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut request = RequestMetadata::new(Method::GET);
+    request.path = Some("/chat".into());
+    let mut options = ConnectOptions::default();
+    options.protocols = vec!["chat".to_owned()];
+    let connected = match connect(client, request, clock, &options, cancellation).await {
+        Ok(connected) => connected,
+        // The server answered without switching.
+        Err(ConnectError::Declined(response)) => {
+            return Err(format!("declined with {}", response.status).into());
+        }
+        Err(error) => return Err(error.to_string().into()),
+    };
+    let mut websocket = connected.websocket;
+    websocket.send(&Message::Text("hello".into()), cancellation).await?;
+    let reply = websocket.read(cancellation).await?.into_owned();
+    println!("{:?}", reply.as_message());
+    websocket.close(base_http_websocket::wire::CloseCode::NORMAL, "", cancellation).await?;
+    Ok(())
+}
+# }
+```
+
+## The codec
+
 
 The `wire` module frames bytes without knowing where they come from. A client encodes and masks a message, and a server decodes it:
 

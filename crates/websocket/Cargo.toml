@@ -21,14 +21,32 @@ base-buffer = "0.5"
 # Sessions read Base HTTP bodies.
 base-http = { version = "0.8.0", path = "../.." }
 base-scheduler = "0.9.0"
+# Wakes a duplex run's waits made from another task.
+event-listener = "5.4.2"
+# The handshake's accept value is base64 of a SHA-1 hash.
+sha1_smol = "1.0.1"
+# A client's mask keys and handshake keys.
+getrandom = "0.4"
+# `connect`, over the client's direct path.
+base-http-client = { version = "0.8.0", path = "../client", optional = true }
+
+[features]
+client = ["dep:base-http-client"]
 
 [dev-dependencies]
+base-http-fixtures = { path = "../fixtures" }
+base-http-server = { version = "0.8.0", path = "../server" }
+base-scheduler-native = "0.9.0"
 futures-lite = "2.6.1"
 tungstenite = { version = "0.30.0", default-features = false }
 
 # The differential oracle compares the decoder with tungstenite.
 [target.'cfg(fuzzing)'.dependencies]
 tungstenite = { version = "0.30.0", default-features = false }
+
+[[example]]
+name = "autobahn_client"
+required-features = ["client"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
