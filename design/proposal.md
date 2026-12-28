@@ -65,7 +65,7 @@ No new executor, reactor, system resolver, or runtime-selection feature belongs 
 | `base-pool` | General resource admission, leases, reservations and lifecycle. | Runtime-independent synchronization; scheduler interface where cancellation/clocks are needed. No HTTP dependency. |
 | `base-http-protocol` | Shared HTTP engine selection, ALPN policy and client/server connection factories. The current factories return HTTP/1 codec pairs; the [HTTP/2 connection contract](http2.md#connection-contract-and-protocol-selection) replaces them with a closed enum of selected connections in M6. | Enabled protocol codecs and transport-neutral stream capabilities; no encryption implementation. |
 | `base-endpoint` | Connection/binding establishment, plaintext stream capabilities and optional TLS providers with explicit progress ownership. | Scheduler interface; optional rustls. No HTTP dependency. |
-| `base-quic` (later) | Native QUIC transport state, with loss recovery and congestion control implemented from RFC 9002 rather than copied, and scheduler-driven UDP packet/timer progress. | `base-quic-wire`, scheduler interface; rustls QUIC handshake/key support. No HTTP dependency. |
+| `base-quic` (later) | Native QUIC transport state, with loss recovery and congestion control implemented from RFC 9002 rather than copied, and scheduler-driven UDP packet/timer progress. | `base-quic-wire`, scheduler interface; QUIC handshake and keys through `base-endpoint`'s provider-neutral `tls::quic` traits, implemented with rustls by the default provider, decided on 2026-12-28 ([QUIC and HTTP/3](http3.md#rationale)). No HTTP dependency. |
 | `base-http3` (later) | Native HTTP/3 mapping, connection/control streams and client/server protocol drivers over QUIC. | `base-http`, `base-http-qpack`, `base-quic`, `base-message` for indexed section interpretation, scheduler interface. |
 | `base-quic-wire` (later) | Sub-crate of the `base-quic` workspace (`crates/wire`). QUIC version-independent header parsing and the connection-identifier format shared by endpoints and routers; see [QUIC and HTTP/3](http3.md). | Focused support only, including AES for encrypted identifiers; other cryptographic primitives optional. No TLS, scheduler or HTTP dependency. |
 | `base-quic-router` (later) | Sub-crate of the `base-quic` workspace (`crates/router`). Stateless forwarding of QUIC datagrams to endpoints by connection identifier, without TLS termination; see [stateless QUIC routing](quic-routing.md). | `base-quic-wire`, scheduler interface; optional AEAD primitives behind a feature, for Retry offload. No TLS, `base-quic` or HTTP dependency. |
@@ -115,7 +115,7 @@ flowchart TD
     SERVER --> IO
     IO -. optional .-> TLS[base-endpoint: TLS]
     TLS --> RUSTLS[rustls]
-    QUIC --> RUSTLS
+    QUIC --> TLS
     QUIC --> SCHED
     QUIC --> WIRE[base-quic-wire]
     ROUTER[base-quic-router] --> WIRE
@@ -367,7 +367,7 @@ Drive transport I/O directly through scheduler capabilities and retain ownership
 
 Preserve the same semantic messages, body contracts and multiplex selection boundary. Do not route HTTP/3 through the TCP byte-stream abstraction. QUIC supplies streams, transport credit, packet processing and timers; HTTP/3 also needs its control streams and QPACK. [RFC 9114](https://www.rfc-editor.org/rfc/rfc9114.html).
 
-The reviewed Ruby implementation wraps native ngtcp2/nghttp3. Implement the transport in `base-quic` and the HTTP mapping in `base-http3`. The QUIC crate owns transport state, reliable streams, acknowledgments/loss recovery, congestion/flow control, packet protection and lifecycle. Keep its protocol core driven by explicit packet/time inputs, with a scheduler-driven UDP/timer owner alongside it. Use rustls's QUIC handshake/key interface. The TLS byte-stream driver, currently in `base-endpoint::tls`, remains a separate path.
+The reviewed Ruby implementation wraps native ngtcp2/nghttp3. Implement the transport in `base-quic` and the HTTP mapping in `base-http3`. The QUIC crate owns transport state, reliable streams, acknowledgments/loss recovery, congestion/flow control, packet protection and lifecycle. Keep its protocol core driven by explicit packet/time inputs, with a scheduler-driven UDP/timer owner alongside it. Reach TLS through `base_endpoint::tls::quic`, which the default provider implements with rustls's QUIC handshake and keys. The TLS byte-stream driver, currently in `base-endpoint::tls`, remains a separate path.
 
 The [component evaluation](components.md) retains `quinn-proto`, ngtcp2 and quiche as implementation references and interoperability peers. Loss recovery and congestion control are implemented natively from RFC 9002, without copied code, as the [QUIC requirements](http3.md#quic-transport-core-and-driver) describe. Settle packet-buffer ownership, connection routing/migration, shutdown and the relevant `Send`/driver contracts through the native QUIC implementation. This is an independently scoped transport project rather than a small HTTP/3 adapter.
 
