@@ -33,7 +33,7 @@ Client codecs, sending requests:
   - its method is `GET` and its protocol is in the mapped set.
 - Such a request is sent only after the peer advertised `SETTINGS_ENABLE_CONNECT_PROTOCOL`. Such a request waits for the peer's SETTINGS, even when [HTTP/2 client admission](http2.md#client-admission) admits other requests earlier.
 - A request whose method is not `CONNECT` and whose protocol is not in the mapped set is sent as an ordinary request with its method and no `:protocol`. Its response is ordinary.
-- A request with a mapped protocol and a method other than `GET` or `CONNECT`, an extended CONNECT without a path, or one to a peer that did not advertise extended CONNECT fails before any of it is sent. The error identifies the request as unsent. Whether the client then picks another connection or version is application or retry policy; selecting connections by extended-CONNECT support is not decided.
+- A request with a mapped protocol and a method other than `GET` or `CONNECT`, an extended CONNECT without a path, or one to a peer that did not advertise extended CONNECT fails before any of it is sent. The error identifies the request as unsent. Whether the client then picks another connection or version is application or retry policy, except for WebSocket `connect`, which selects its connection by extended-CONNECT support, as the HTTP/2 extended CONNECT item of [what WebSocket depends on](websocket.md#what-exists-and-what-this-depends-on) records.
 
 Client codecs, reading responses:
 
