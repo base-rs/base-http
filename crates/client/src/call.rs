@@ -36,7 +36,8 @@ struct Upload<'scope, B> {
 /// so that yielding every 128 writes, as tokio's per-task budget does after
 /// 128 operations in a poll, adds about 1% to a long upload's user-space
 /// instructions, against about 4–5% every 16. A body of fewer reads than
-/// this, such as one in memory, which is read whole, never yields.
+/// this never yields, such as one in memory of fewer chunks, each of which
+/// is read whole.
 const UNWAITED_WRITES: usize = 128;
 
 /// Why an upload stopped before its end.
@@ -96,8 +97,9 @@ impl<B: ReadableBody> Upload<'_, B> {
             // stops a read waiting then.
             let (buffer, end, exchange) = self.sink.upload();
             debug_assert!(buffer.is_empty() && end.is_none());
-            // Each read takes what the body gives: memory whole, without a
-            // copy, and a source a buffer's read size at a time.
+            // Each read takes what the body gives: memory a whole chunk at a
+            // time, without a copy, and a source a buffer's read size at a
+            // time.
             let read = match self.source.try_read(buffer, usize::MAX) {
                 Ok(Some(read)) => Ok(read),
                 Ok(None) => {
