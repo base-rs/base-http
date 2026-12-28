@@ -31,7 +31,7 @@ The [three-party TCP tests](../crates/server/tests/server/proxy.rs) verify:
 
 The [deterministic codec tests](../crates/http1/tests/codec/main.rs) cover request framing and short writes, response fragmentation, interim sequencing, trailer delivery, bodyless responses, close-delimited input, malformed/truncated input, cancellation, abandonment and switch classification. Existing server upgrade/CONNECT tests remain in place.
 
-These are focused protocol and lifecycle tests. The test forwarding helper handles ordinary HTTP/1 messages; it is not a production proxy policy layer. Client switch responses expose raw input, but outgoing client tunnel coordination remains unimplemented.
+These are focused protocol and lifecycle tests. The test forwarding helper handles ordinary HTTP/1 messages; it is not a production proxy policy layer. The client opens CONNECT and upgrade tunnels over HTTP/1 with `open_request`, writing and reading raw once the response has switched. It refuses writes with data until then, and after a declined switch; holding them until the switch instead is future work.
 
 ## Symmetric application interface
 

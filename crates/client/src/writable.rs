@@ -16,6 +16,7 @@ use crate::{
 use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{
     InterimHandler, InterimResponses, Method, Path, RequestMetadata, Response, ResponseMetadata,
+    Status,
     body::{BufferList, DynReadableBody, End, Read, ReadableBody, WritableBody},
 };
 use base_http1::{DetachedBody, RequestWriter, ResponseReader};
@@ -344,7 +345,21 @@ impl<'scope> Client<'scope> {
     }
 
     /// Open with explicit fields, authority and optional content length.
-    /// Managed tunnels/upgrades and automatic request replay remain unsupported.
+    /// A request with a `protocol`, or a CONNECT, opens a tunnel. Once its
+    /// response has switched, a 101 with the protocol or a 2xx to CONNECT,
+    /// the writer sends the tunnel's bytes raw, while the response body reads
+    /// the peer's. Until then a write with data fails with
+    /// `Error::Unsupported("writing a tunnel before its response has
+    /// switched")`, and after a declined switch with
+    /// `Error::Unsupported("writing a tunnel whose switch was declined")`,
+    /// sending nothing, so that the server never reads the tunnel's bytes as
+    /// a request; ending the output sends nothing either. The connection is
+    /// retired after it. Tunnels open over HTTP/1 only, so far: over an HTTP/2 connection
+    /// the request fails with `Error::Unsupported("tunnels over HTTP/2")`,
+    /// and the connection keeps serving. The version is known only once a
+    /// connection is chosen, so with none pooled the client may dial and
+    /// negotiate HTTP/2 only to refuse the tunnel. Automatic request replay remains
+    /// unsupported.
     pub async fn open_request(
         &self,
         metadata: RequestMetadata,
@@ -369,11 +384,15 @@ impl<'scope> Client<'scope> {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        if metadata.method == Method::CONNECT
-            || metadata.protocol.is_some()
-            || metadata.fields.contains("upgrade")
-        {
-            return Err(Error::Unsupported("managed client tunnels and upgrades"));
+        // A tunnel, a CONNECT or an upgrade naming its protocol, is opened
+        // as any request is, its head sent without a body; once the response
+        // has switched, the writer sends the tunnel's bytes raw, refusing
+        // them before, and the response body reads them, and the connection
+        // is retired after it.
+        // An `Upgrade` field without a protocol is not one the client can
+        // follow.
+        if metadata.protocol.is_none() && metadata.fields.contains("upgrade") {
+            return Err(Error::Unsupported("upgrades without a protocol"));
         }
         if metadata
             .scheme
@@ -526,6 +545,9 @@ impl RequestBodyWriter<'_> {
         }
         if buffer.is_empty() && end.is_none() {
             return Ok(());
+        }
+        if !buffer.is_empty() {
+            self.exchange.check_tunnel()?;
         }
         let ends = end.is_some();
         let mut guard = Writing {
@@ -891,6 +913,11 @@ pub(crate) struct ExchangeCompletion<'scope> {
     /// reads it once the write that set it has completed, which orders the
     /// two.
     stopped: AtomicBool,
+    /// Where a tunnel's switch stands, one of `NOT_TUNNEL`, `AWAITING`,
+    /// `SWITCHED` and `DECLINED`. The response sets it once its head is read,
+    /// before the caller can see the head, and the writer reads it before
+    /// sending data.
+    tunnel: AtomicU8,
 }
 struct CompletionState<'scope> {
     active: Option<base_pool::MultiplexUse<crate::Connection<'scope>>>,
@@ -939,7 +966,34 @@ impl<'scope> ExchangeCompletion<'scope> {
             output_mode: AtomicU8::new(ABANDONED),
             output_finished: AtomicWaker::new(),
             stopped: AtomicBool::new(false),
+            tunnel: AtomicU8::new(NOT_TUNNEL),
         })
+    }
+    /// Note that the exchange opens a tunnel, whose writes wait for its
+    /// switch.
+    fn await_switch(&self) {
+        self.tunnel.store(AWAITING, Ordering::Release);
+    }
+    /// Note whether a tunnel's response switched, once its head is read.
+    fn switch_answered(&self, switched: bool) {
+        if self.tunnel.load(Ordering::Acquire) == AWAITING {
+            let answer = if switched { SWITCHED } else { DECLINED };
+            self.tunnel.store(answer, Ordering::Release);
+        }
+    }
+    /// Whether data may be written: a tunnel's only once its response has
+    /// switched, so that nothing the server might read as a request is sent
+    /// before it agrees, nor after it declines.
+    fn check_tunnel(&self) -> Result<(), Error> {
+        match self.tunnel.load(Ordering::Acquire) {
+            AWAITING => Err(Error::Unsupported(
+                "writing a tunnel before its response has switched",
+            )),
+            DECLINED => Err(Error::Unsupported(
+                "writing a tunnel whose switch was declined",
+            )),
+            _ => Ok(()),
+        }
     }
     /// Note that the peer stopped the request; the output is returned
     /// complete.
@@ -1009,6 +1063,11 @@ impl<'scope> ExchangeCompletion<'scope> {
         }
     }
 }
+
+const NOT_TUNNEL: u8 = 0;
+const AWAITING: u8 = 1;
+const SWITCHED: u8 = 2;
+const DECLINED: u8 = 3;
 
 pub(crate) const ABANDONED: u8 = 0;
 pub(crate) const COMPLETE: u8 = 1;
@@ -1088,6 +1147,10 @@ where
                          observer: Box<dyn Observer + 'scope>,
                          lifetime: Cancellation| {
         let exchange = output.completion.clone();
+        let connect = metadata.method == Method::CONNECT;
+        if connect || metadata.protocol.is_some() {
+            exchange.await_switch();
+        }
         let local = exchange.cancellation.clone();
         let writing = writing_cache.take(|| {
             owned_sink(
@@ -1130,6 +1193,12 @@ where
                     &lifetime,
                 )
                 .await?;
+                // As the codec switches: a 101 to an upgrade, or a 2xx to a
+                // CONNECT.
+                input.completion.switch_answered(
+                    metadata.status == Status::SWITCHING_PROTOCOLS
+                        || (connect && metadata.status.is_success()),
+                );
                 Ok(HeadRead {
                     metadata,
                     body: ResponseInput {

@@ -37,7 +37,9 @@ fn rejected_calls_close_their_bodies_without_dialing() {
             let error = client.call(tunnel, &never).await.err().unwrap();
             assert_eq!(
                 chain(&error),
-                ["unsupported HTTP client operation: managed client tunnels and upgrades"]
+                [
+                    "unsupported HTTP client operation: tunnels and upgrades through call; open them with open_request"
+                ]
             );
         }
         assert_eq!(closed.load(Ordering::Relaxed), 4);
@@ -62,6 +64,15 @@ fn rejected_calls_close_their_bodies_without_dialing() {
             .unwrap();
         assert!(matches!(error, Error::Unsupported(_)));
         assert_eq!(closed.load(Ordering::Relaxed), 6);
+        // As is one the client cannot open.
+        let mut encrypted = request();
+        encrypted.metadata.scheme = Some(Scheme::from("HTTPS"));
+        let error = base_http::Handler::call(&client, encrypted, &mut context, &never)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, Error::Unsupported(_)));
+        assert_eq!(closed.load(Ordering::Relaxed), 7);
         assert_eq!(client.pool_stats().total(), 0);
     });
 }

@@ -107,7 +107,7 @@ RFC 8470 requires the early-data rules of intermediaries. Applying the server's 
 
 ### Scope
 
-The proxy handler and its integration with `base-http-client` and `base-http-server`. Forwarding tunnels and protocol switches needs managed client tunnels, CONNECT, HTTP/1 upgrades and extended CONNECT in `base-http-client`, which currently rejects all of them before dialing; they are a prerequisite. Cross-version WebSocket translation is covered by [load balancer layers](middleware.md#load-balancer-layers).
+The proxy handler and its integration with `base-http-client` and `base-http-server`. Forwarding tunnels and protocol switches needs managed client tunnels, CONNECT, HTTP/1 upgrades and extended CONNECT in `base-http-client`, whose `open_request` opens CONNECT and HTTP/1 upgrades but not yet tunnels over HTTP/2; they are a prerequisite. Cross-version WebSocket translation is covered by [load balancer layers](middleware.md#load-balancer-layers).
 
 ### Validation
 

@@ -71,6 +71,36 @@ fn concurrent_requests_are_multiplexed_on_one_connection() {
 }
 
 #[test]
+fn a_tunnel_is_refused_over_http2_without_a_stream_and_the_connection_keeps_serving() {
+    let (address, origin) = peer(|listener| {
+        let mut origin = Origin::accept(&listener, base_http2::Options::default());
+        origin.until(|origin| !origin.requests().is_empty());
+        // Only the ordinary request opened a stream.
+        let ids = origin.requests();
+        assert_eq!(ids.len(), 1);
+        origin.echo_paths(&ids);
+        origin.closed();
+    });
+    run(address, async |client: &Client<'_>| {
+        let mut connect = RequestMetadata::new(Method::CONNECT);
+        connect.authority = Some("example.com:443".into());
+        let mut upgrade = RequestMetadata::new(Method::GET);
+        upgrade.path = Some("/chat".into());
+        upgrade.protocol = Some(base_http::Protocol::new("websocket").unwrap());
+        for metadata in [connect, upgrade] {
+            let opened = client.open_request(metadata, &Cancellation::never()).await;
+            assert!(matches!(
+                opened.err(),
+                Some(Error::Unsupported("tunnels over HTTP/2"))
+            ));
+        }
+        assert_eq!(get(client, "/after").await.unwrap(), b"/after");
+        assert_eq!(client.pool_stats().total(), 1);
+    });
+    origin.join().unwrap();
+}
+
+#[test]
 fn admission_follows_the_servers_limit_on_concurrent_streams() {
     let (address, origin) = peer(|listener| {
         let mut origin = Origin::accept(

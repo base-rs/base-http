@@ -23,8 +23,8 @@ fn client_states_describe_themselves_without_a_cause() {
         (Error::Abandoned, "HTTP client response abandoned"),
         (Error::InvalidOptions, "invalid HTTP client limits"),
         (
-            Error::Unsupported("managed client tunnels and upgrades"),
-            "unsupported HTTP client operation: managed client tunnels and upgrades",
+            Error::Unsupported("tunnels and upgrades through call; open them with open_request"),
+            "unsupported HTTP client operation: tunnels and upgrades through call; open them with open_request",
         ),
     ];
     for (error, message) in errors {
