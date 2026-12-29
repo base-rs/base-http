@@ -25,7 +25,7 @@ use event_listener::Event;
 use futures_channel::oneshot;
 use futures_util::{
     FutureExt,
-    future::{Either, select},
+    future::{Either, poll_immediate, select},
 };
 use std::{
     future::Future,
@@ -625,7 +625,7 @@ impl<R: ReadableStream, W: WritableStream> Http1Connection<'_, R, W> {
         };
         // A cancelled close stops this at once, having marked the output
         // incomplete.
-        closing.within(|| output.cease(closing.io)).await;
+        closing.within(output.cease(closing.io)).await;
         lock(&self.codecs).output = Some(output);
         self.returned();
         true
@@ -714,7 +714,7 @@ impl<C: Clock> Closing<'_, C> {
     ) -> Result<Closed, Error> {
         let ends = !self.io.is_cancelled() && output.is_complete();
         if ends {
-            self.within(|| output.finish(self.io)).await;
+            self.within(output.finish(self.io)).await;
         }
         // Both directions close regardless of the other's result.
         let input_closed = input.close().await;
@@ -725,18 +725,21 @@ impl<C: Clock> Closing<'_, C> {
     }
 }
 impl<C: Clock> Closing<'_, C> {
-    /// Wait for the future `finishing` makes within the close time. Zero
-    /// polls it once, without a timer. A time the clock cannot represent
-    /// means no bound but `io`; `timeout` would instead fail at once and end
-    /// the close. The future is made where it runs, rather than moved there,
-    /// so this future holds it once.
-    async fn within<F: std::future::Future + Send>(&self, finishing: impl FnOnce() -> F) {
+    /// Wait for `finishing` within the close time. Zero polls it once,
+    /// without a timer. A time the clock cannot represent means no bound but
+    /// `io`; `timeout` would instead fail at once and end the close. The
+    /// returned future is whichever of the three applies, built from
+    /// combinators rather than an `async` body, which would hold `finishing`
+    /// both as its argument and as what it awaits.
+    fn within<F: Future + Send>(&self, finishing: F) -> impl Future<Output = ()> + Send {
         if self.time.is_zero() {
-            let _ = finishing().now_or_never();
+            Either::Left(poll_immediate(finishing).map(drop))
         } else if self.clock.now().checked_add(self.time).is_some() {
-            let _ = self.clock.timeout(self.time, finishing()).await;
+            Either::Right(Either::Left(
+                self.clock.timeout(self.time, finishing).map(drop),
+            ))
         } else {
-            let _ = finishing().await;
+            Either::Right(Either::Right(finishing.map(drop)))
         }
     }
 }
@@ -1057,7 +1060,7 @@ where
     let ends = write.is_ok() && !io.is_cancelled();
     let _ = read;
     if ends {
-        closing.within(|| writer.finish(io)).await;
+        closing.within(writer.finish(io)).await;
     }
     let input_closed = reader.close().await;
     let output_closed = writer.close().await;
@@ -1073,7 +1076,44 @@ mod tests {
     use base_http::{Method, RequestMetadata};
     use base_scheduler_native::NativeScheduler;
     use futures_lite::future::{block_on, yield_now, zip};
-    use std::{io::Read, net::TcpListener, thread};
+    use std::{
+        hint::black_box,
+        io::Read,
+        mem::{align_of_val, size_of_val},
+        net::TcpListener,
+        thread,
+    };
+
+    #[test]
+    fn bounding_a_finish_by_the_close_time_holds_it_once() {
+        // A finish that holds 4 KiB while it waits.
+        fn finishing() -> impl Future<Output = ()> + Send {
+            let held = [0_u8; 4096];
+            async move {
+                yield_now().await;
+                black_box(&held);
+            }
+        }
+        let scheduler = NativeScheduler::new().unwrap();
+        let io = Cancellation::never();
+        let closing = Closing {
+            clock: &scheduler,
+            time: Duration::from_secs(1),
+            io: &io,
+        };
+        let timeout = size_of_val(&scheduler.timeout(closing.time, finishing()));
+        let bounded = closing.within(finishing());
+        let size = size_of_val(&bounded);
+        // At most a discriminant, padded to the future's alignment, more
+        // than the timeout, which holds it once.
+        assert!(
+            size <= timeout + align_of_val(&bounded),
+            "{size} bytes for a {timeout}-byte timeout"
+        );
+        // Run it too, so that the finish it bounds runs.
+        block_on(bounded);
+        block_on(scheduler.shutdown());
+    }
 
     #[test]
     fn opening_an_admitted_use_after_the_session_closes_fails_and_releases_it() {

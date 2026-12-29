@@ -13,7 +13,7 @@ use base_http1::{LentInput, RequestReader, ResponseWriter};
 use base_scheduler::{Cancellation, Clock, Parent};
 use futures_util::{
     FutureExt,
-    future::{Either, select},
+    future::{Either, poll_immediate, select},
 };
 use std::{pin::pin, sync::Arc, time::Duration};
 
@@ -234,7 +234,7 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
             // sends no `close_notify`. A close that is not clean comes with a
             // failed result or a forced stop, so over TLS teardown aborts
             // rather than send `close_notify` and wait for it.
-            within_close_time(clock, *close_time, || async {
+            within_close_time(clock, *close_time, async {
                 if output.finish(io).await.is_ok() && lingers {
                     let _ = input.discard(io).await;
                 }
@@ -251,22 +251,23 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
     }
 }
 
-/// Run the close `closing` makes for at most `close_time`, dropping it when
-/// the time passes. Zero polls it once, without a timer. A time the clock
-/// cannot represent means no bound but the I/O signal the close observes;
-/// `timeout` would instead fail at once and end the close. The close is made
-/// where it runs, rather than moved there, so this future holds it once.
-pub(crate) async fn within_close_time<C: Clock, F: Future + Send>(
+/// Run `closing` for at most `close_time`, dropping it when the time passes.
+/// Zero polls it once, without a timer. A time the clock cannot represent
+/// means no bound but the I/O signal the close observes; `timeout` would
+/// instead fail at once and end the close. The returned future is whichever
+/// of the three applies, built from combinators rather than an `async` body,
+/// which would hold `closing` both as its argument and as what it awaits.
+pub(crate) fn within_close_time<C: Clock, F: Future + Send>(
     clock: &C,
     close_time: Duration,
-    closing: impl FnOnce() -> F,
-) {
+    closing: F,
+) -> impl Future<Output = ()> + Send {
     if close_time.is_zero() {
-        let _ = closing().now_or_never();
+        Either::Left(poll_immediate(closing).map(drop))
     } else if clock.now().checked_add(close_time).is_some() {
-        let _ = clock.timeout(close_time, closing()).await;
+        Either::Right(Either::Left(clock.timeout(close_time, closing).map(drop)))
     } else {
-        closing().await;
+        Either::Right(Either::Right(closing.map(drop)))
     }
 }
 
@@ -445,5 +446,43 @@ where
         if !input.is_reusable() {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base_scheduler_native::NativeScheduler;
+    use futures_lite::future::{block_on, yield_now};
+    use std::{
+        hint::black_box,
+        mem::{align_of_val, size_of_val},
+    };
+
+    // A close that holds 4 KiB while it waits.
+    fn closing() -> impl Future<Output = ()> + Send {
+        let held = [0_u8; 4096];
+        async move {
+            yield_now().await;
+            black_box(&held);
+        }
+    }
+
+    #[test]
+    fn bounding_a_close_by_the_close_time_holds_it_once() {
+        let scheduler = NativeScheduler::new().unwrap();
+        let close_time = Duration::from_secs(1);
+        let timeout = size_of_val(&scheduler.timeout(close_time, closing()));
+        let bounded = within_close_time(&scheduler, close_time, closing());
+        let size = size_of_val(&bounded);
+        // At most a discriminant, padded to the future's alignment, more
+        // than the timeout, which holds it once.
+        assert!(
+            size <= timeout + align_of_val(&bounded),
+            "{size} bytes for a {timeout}-byte timeout"
+        );
+        // Run it too, so that the close it bounds runs.
+        block_on(bounded);
+        block_on(scheduler.shutdown());
     }
 }
