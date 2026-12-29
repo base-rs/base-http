@@ -5,7 +5,7 @@
 //! the caller's buffers, and receives its interim responses, then its final
 //! one.
 
-use super::{Driver, Entry, Error, Heads, IncomingBody, State, body::Inbox, set_waker};
+use super::{Driver, Entry, Error, Heads, IncomingBody, State, body::Inbox, register, set_waker};
 use crate::{SendError, frame::StreamId};
 use base_buffer::BufferList;
 use base_http::{RequestMetadata, Response, ResponseMetadata, body::End};
@@ -13,7 +13,7 @@ use base_scheduler::Cancellation;
 use std::{
     future::{Future, poll_fn},
     pin::pin,
-    task::{Context, Poll, Waker, ready},
+    task::{Context, Poll, ready},
 };
 
 /// What a client's stream receives in answer to its request.
@@ -239,16 +239,4 @@ fn reset_code(error: &Error) -> crate::ErrorCode {
         }
         _ => crate::ErrorCode::CANCEL,
     }
-}
-
-// Register a waiter for a change, once.
-fn register(wakers: &mut Vec<Waker>, context: &Context<'_>) {
-    if !wakers.iter().any(|waker| waker.will_wake(context.waker())) {
-        wakers.push(context.waker().clone());
-    }
-}
-
-// Wake every waiter for a change.
-pub(super) fn wake_all(wakers: &mut Vec<Waker>) {
-    wakers.drain(..).for_each(Waker::wake);
 }

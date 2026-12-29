@@ -2126,6 +2126,31 @@ mod client {
     }
 
     #[test]
+    fn a_sender_waiting_for_room_in_the_output_is_registered_once() {
+        let clock = TestClock::new();
+        let driver = driver(&clock);
+        let never = Cancellation::never();
+        block_on(async {
+            let post = request(Method::POST, "/");
+            let (id, _) = driver.open(&post, None, false, &never).await.unwrap();
+            // All but a byte of the initial credit takes the output, which
+            // nothing writes, past its limit, with credit left; with less
+            // credit, the send would wait for more forever.
+            assert!(driver.lock().connection.send_capacity(id) > 65_534);
+            let mut buffer = BufferList::new();
+            buffer.extend(&[7; 65_534]);
+            driver.send(id, &mut buffer, None, &never).await.unwrap();
+            assert!(driver.lock().connection.output().len() >= OUTPUT_SIZE_LIMIT);
+            buffer.extend(b"x");
+            let mut waiting = pin!(driver.send(id, &mut buffer, None, &never));
+            for _ in 0..3 {
+                assert!(poll_once(waiting.as_mut()).await.is_none());
+            }
+            assert_eq!(driver.lock().room.len(), 1);
+        });
+    }
+
+    #[test]
     fn admission_follows_the_peers_settings_until_it_goes_away() {
         let clock = TestClock::new();
         let driver = driver(&clock);

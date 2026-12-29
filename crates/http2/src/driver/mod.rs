@@ -632,7 +632,7 @@ impl Driver {
     fn settle(&self, state: &mut State, result: Result<(), ConnectionError>) -> Result<(), Error> {
         self.dispatch(state);
         // Settings, closed streams and GOAWAY change what a client may open.
-        client::wake_all(&mut state.capacity);
+        wake_all(&mut state.capacity);
         state.wake_writer();
         if let Err(error) = result {
             self.end(state, Ended::Failed(error));
@@ -759,8 +759,8 @@ impl Driver {
         }
         wake(&mut state.accept_waker);
         wake(&mut state.reader_waker);
-        client::wake_all(&mut state.capacity);
-        state.room.drain(..).for_each(Waker::wake);
+        wake_all(&mut state.capacity);
+        wake_all(&mut state.room);
         state.wake_writer();
     }
 
@@ -781,7 +781,7 @@ impl Driver {
                 let output = state.connection.output();
                 if !output.is_empty() {
                     std::mem::swap(output, &mut list);
-                    state.room.drain(..).for_each(Waker::wake);
+                    wake_all(&mut state.room);
                     return Poll::Ready(false);
                 }
                 if state.is_finished() {
@@ -889,7 +889,7 @@ impl Driver {
             .expect("a reset keeps the stream's entry");
         entry.sending = false;
         state.retire(id);
-        client::wake_all(&mut state.capacity);
+        wake_all(&mut state.capacity);
         state.wake_writer();
     }
 
@@ -941,7 +941,7 @@ impl State {
                 entry.wake();
             }
             self.retire(id);
-            client::wake_all(&mut self.capacity);
+            wake_all(&mut self.capacity);
         }
     }
 
@@ -1016,6 +1016,19 @@ impl Wake for Alarm {
             waker.wake();
         }
     }
+}
+
+// Register a waiter for a change, once: a task polled again while it waits,
+// as one woken for another reason is, is not added again.
+fn register(wakers: &mut Vec<Waker>, context: &Context<'_>) {
+    if !wakers.iter().any(|waker| waker.will_wake(context.waker())) {
+        wakers.push(context.waker().clone());
+    }
+}
+
+// Wake every waiter for a change.
+fn wake_all(wakers: &mut Vec<Waker>) {
+    wakers.drain(..).for_each(Waker::wake);
 }
 
 fn set_waker(slot: &mut Option<Waker>, context: &Context<'_>) {
