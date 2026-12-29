@@ -7,8 +7,8 @@
 use std::{
     fmt,
     future::{Future, poll_fn},
-    pin::pin,
-    task::Poll,
+    pin::{Pin, pin},
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -417,6 +417,8 @@ impl<'c, I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'c, I, O
                 // Answered before the next frame is decoded, and not after
                 // this side's close.
                 Control::Ping(pong) => self.pong = Some(pong),
+                // Not boxed, unlike the other closes: its future is smaller
+                // than `receive`'s, which shares its room in this one.
                 Control::Close(code) => self.closed_by_peer(code, cancellation).await?,
                 Control::None => {}
             }
@@ -543,7 +545,10 @@ impl<'c, I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'c, I, O
         let clock = self.clock;
         let timeout = self.options.close_timeout;
         let send = self.closing == Closing::Open;
-        let closing = async {
+        // The handshake is boxed: a session closes at most once, unless a
+        // close is cancelled and tried again, so the futures that may close
+        // it, such as `finish`'s, hold a pointer to it rather than its state.
+        let closing = cold(clock.timeout(timeout, async {
             if send {
                 self.send_close(Some((code, reason)), cancellation).await?;
                 self.closing = Closing::Sent;
@@ -555,10 +560,10 @@ impl<'c, I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'c, I, O
                 }
             }
             self.wait_for_end(cancellation).await
-        };
-        match within(clock, timeout, closing).await {
-            Some(result) => result,
-            None => {
+        }));
+        match closing.await {
+            Ok(result) => result,
+            Err(_) => {
                 self.closing = Closing::Done;
                 self.end_output_abruptly();
                 Err(Error::CloseTimeout)
@@ -610,7 +615,8 @@ impl<'c, I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'c, I, O
         if !self.input_ended {
             let clock = self.clock;
             let timeout = self.options.close_timeout;
-            let _ = within(clock, timeout, self.discard(cancellation)).await;
+            // Boxed, as the close is: a session lingers at most once.
+            let _ = cold(clock.timeout(timeout, self.discard(cancellation))).await;
         }
     }
 
@@ -678,13 +684,16 @@ impl<'c, I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'c, I, O
         self.pong = None;
         let clock = self.clock;
         let timeout = self.options.close_timeout;
-        let failing = async {
+        // Boxed, as the close is: a session fails at most once, so `read`'s
+        // future, which may fail it, holds a pointer to the failure rather
+        // than its state.
+        let failing = cold(clock.timeout(timeout, async {
             if answer {
                 self.out.close(Some((error.code(), error.reason())));
             }
             self.end_output(cancellation).await
-        };
-        if matches!(within(clock, timeout, failing).await, Some(Ok(()))) {
+        }));
+        if matches!(failing.await, Ok(Ok(()))) {
             if lingers {
                 self.failure = Some(error);
                 self.linger(cancellation).await;
@@ -935,14 +944,25 @@ pub(crate) async fn receive<I: ReadableBody, C: Clock + ?Sized>(
     }
 }
 
-// Run `future` within `timeout` on `clock`: `None` when the time passes
-// first or the timer fails.
-pub(crate) async fn within<C: Clock + ?Sized, F: Future + Send>(
-    clock: &C,
-    timeout: Duration,
-    future: F,
-) -> Option<F::Output> {
-    clock.timeout(timeout, future).await.ok()
+// A cold path's future, boxed, so that the futures of the paths that may
+// take it hold a pointer rather than its state, and polled out of line, so
+// that their code does not grow with it.
+#[must_use = "futures do nothing unless polled"]
+pub(crate) struct Cold<F>(Pin<Box<F>>);
+
+#[cold]
+#[inline(never)]
+pub(crate) fn cold<F: Future>(future: F) -> Cold<F> {
+    Cold(Box::pin(future))
+}
+
+impl<F: Future> Future for Cold<F> {
+    type Output = F::Output;
+
+    #[inline(never)]
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
+        self.0.as_mut().poll(context)
+    }
 }
 
 // Copy `payload` after what `buffer` holds, masked with `mask` when given.

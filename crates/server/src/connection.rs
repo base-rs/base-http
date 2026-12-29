@@ -226,11 +226,6 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
                 && input
                     .input()
                     .is_some_and(|input| !input.has_ended() && !input.is_switched());
-            let closing = async {
-                if output.finish(io).await.is_ok() && lingers {
-                    let _ = input.discard(io).await;
-                }
-            };
             // The close time bounds the whole close, ending the output as well
             // as discarding input, since a client that stops reading can hold
             // either, whether or not the connection lingers. Zero gives
@@ -239,7 +234,12 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
             // sends no `close_notify`. A close that is not clean comes with a
             // failed result or a forced stop, so over TLS teardown aborts
             // rather than send `close_notify` and wait for it.
-            within_close_time(clock, *close_time, closing).await;
+            within_close_time(clock, *close_time, || async {
+                if output.finish(io).await.is_ok() && lingers {
+                    let _ = input.discard(io).await;
+                }
+            })
+            .await;
         }
         // Both cleanups run regardless of the exchange or the other cleanup result.
         let input_closed = input.close().await;
@@ -251,21 +251,22 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
     }
 }
 
-/// Run a connection's close for at most `close_time`, dropping it when the
-/// time passes. Zero polls it once, without a timer. A time the clock cannot
-/// represent means no bound but the I/O signal the close observes; `timeout`
-/// would instead fail at once and end the close.
-pub(crate) async fn within_close_time<C: Clock>(
+/// Run the close `closing` makes for at most `close_time`, dropping it when
+/// the time passes. Zero polls it once, without a timer. A time the clock
+/// cannot represent means no bound but the I/O signal the close observes;
+/// `timeout` would instead fail at once and end the close. The close is made
+/// where it runs, rather than moved there, so this future holds it once.
+pub(crate) async fn within_close_time<C: Clock, F: Future + Send>(
     clock: &C,
     close_time: Duration,
-    closing: impl Future + Send,
+    closing: impl FnOnce() -> F,
 ) {
     if close_time.is_zero() {
-        let _ = closing.now_or_never();
+        let _ = closing().now_or_never();
     } else if clock.now().checked_add(close_time).is_some() {
-        let _ = clock.timeout(close_time, closing).await;
+        let _ = clock.timeout(close_time, closing()).await;
     } else {
-        closing.await;
+        closing().await;
     }
 }
 

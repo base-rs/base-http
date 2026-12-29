@@ -625,7 +625,7 @@ impl<R: ReadableStream, W: WritableStream> Http1Connection<'_, R, W> {
         };
         // A cancelled close stops this at once, having marked the output
         // incomplete.
-        closing.within(output.cease(closing.io)).await;
+        closing.within(|| output.cease(closing.io)).await;
         lock(&self.codecs).output = Some(output);
         self.returned();
         true
@@ -714,7 +714,7 @@ impl<C: Clock> Closing<'_, C> {
     ) -> Result<Closed, Error> {
         let ends = !self.io.is_cancelled() && output.is_complete();
         if ends {
-            self.within(output.finish(self.io)).await;
+            self.within(|| output.finish(self.io)).await;
         }
         // Both directions close regardless of the other's result.
         let input_closed = input.close().await;
@@ -725,16 +725,18 @@ impl<C: Clock> Closing<'_, C> {
     }
 }
 impl<C: Clock> Closing<'_, C> {
-    /// Wait for `finishing` within the close time. Zero polls it once,
-    /// without a timer. A time the clock cannot represent means no bound but
-    /// `io`; `timeout` would instead fail at once and end the close.
-    async fn within<F: std::future::Future + Send>(&self, finishing: F) {
+    /// Wait for the future `finishing` makes within the close time. Zero
+    /// polls it once, without a timer. A time the clock cannot represent
+    /// means no bound but `io`; `timeout` would instead fail at once and end
+    /// the close. The future is made where it runs, rather than moved there,
+    /// so this future holds it once.
+    async fn within<F: std::future::Future + Send>(&self, finishing: impl FnOnce() -> F) {
         if self.time.is_zero() {
-            let _ = finishing.now_or_never();
+            let _ = finishing().now_or_never();
         } else if self.clock.now().checked_add(self.time).is_some() {
-            let _ = self.clock.timeout(self.time, finishing).await;
+            let _ = self.clock.timeout(self.time, finishing()).await;
         } else {
-            let _ = finishing.await;
+            let _ = finishing().await;
         }
     }
 }
@@ -1055,7 +1057,7 @@ where
     let ends = write.is_ok() && !io.is_cancelled();
     let _ = read;
     if ends {
-        closing.within(writer.finish(io)).await;
+        closing.within(|| writer.finish(io)).await;
     }
     let input_closed = reader.close().await;
     let output_closed = writer.close().await;
