@@ -267,6 +267,17 @@ impl<R: ReadableStream> RequestReader<R> {
         &self.buffer[self.start..self.end]
     }
 
+    // Give back the buffer when it holds nothing. A switched protocol
+    // reading into room of at least the read size reads around it; a
+    // smaller read allocates it again through `spare`, and keeps it.
+    pub(crate) fn release_drained(&mut self) {
+        if self.start == self.end {
+            self.buffer = Vec::new();
+            self.start = 0;
+            self.end = 0;
+        }
+    }
+
     async fn fill(&mut self, cancellation: &Cancellation) -> Result<bool, Error> {
         let spare = self.spare();
         let n = self
@@ -592,6 +603,14 @@ impl Framing {
 pub struct IncomingBody<'a, R> {
     input: &'a mut RequestReader<R>,
     state: BodyState,
+}
+
+#[cfg(test)]
+impl<R> IncomingBody<'_, R> {
+    // The capacity of the input's buffer.
+    pub(crate) fn buffer_capacity(&self) -> usize {
+        self.input.buffer.capacity()
+    }
 }
 
 pub(crate) struct BodyState {
