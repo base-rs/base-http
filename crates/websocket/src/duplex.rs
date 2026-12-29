@@ -31,8 +31,8 @@ use event_listener::EventListener;
 
 use crate::{
     websocket::{
-        Closing, Control, Error, OUTGOING, Options, Outgoing, Pong, WebSocket, control, decode,
-        receive, within,
+        Closing, Control, Error, OUTGOING, Options, Outgoing, Pong, WebSocket, cold, control,
+        decode, receive,
     },
     wire::{CloseCode, Decoder, Event, Message, MessageKind, ProtocolError, Role, Sendable},
 };
@@ -163,9 +163,10 @@ impl<I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'_, I, O, C>
                     polled
                 });
                 if closing {
-                    match within(clock, timeout, draining).await {
-                        Some(result) => written = Some(result),
-                        None => {
+                    // Boxed, as the close is: the run drains once.
+                    match cold(clock.timeout(timeout, draining)).await {
+                        Ok(result) => written = Some(result),
+                        Err(_) => {
                             writer.set(None);
                             finished = false;
                         }
@@ -202,10 +203,11 @@ impl<I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'_, I, O, C>
             self.linger(cancellation).await;
         }
         if waits {
-            match within(clock, timeout, self.wait_for_end(cancellation)).await {
-                Some(Ok(())) => {}
-                Some(Err(error)) => return Err(error),
-                None => return Err(Error::CloseTimeout),
+            // Boxed, as the close is: a client waits for the end at most once.
+            match cold(clock.timeout(timeout, self.wait_for_end(cancellation))).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(Error::CloseTimeout),
             }
         }
         application
