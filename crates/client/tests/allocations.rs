@@ -142,9 +142,28 @@ fn http1_writes_allocate_nothing_per_write() {
 #[cfg(feature = "http2")]
 #[test]
 fn http2_writes_allocate_nothing_per_write() {
+    http2_writes(base_http2::Options::default());
+}
+
+// Windows larger than loopback's socket buffers, so that the client's
+// writes outrun what the socket takes and its output backs up behind its
+// writer, as it does on a network slower than the client, rather than
+// waiting for credit.
+#[cfg(feature = "http2")]
+#[test]
+fn http2_writes_allocate_nothing_per_write_when_the_output_backs_up() {
+    http2_writes(base_http2::Options {
+        stream_window_size: 16 << 20,
+        connection_window_size: 16 << 20,
+        ..base_http2::Options::default()
+    });
+}
+
+#[cfg(feature = "http2")]
+fn http2_writes(server: base_http2::Options) {
     use support::http2::{Origin, options};
-    let (address, origin) = peer(|listener| {
-        let mut origin = Origin::accept(&listener, base_http2::Options::default());
+    let (address, origin) = peer(move |listener| {
+        let mut origin = Origin::accept(&listener, server);
         for index in 0..REQUESTS {
             origin.until(|origin| origin.requests().len() > index);
             let id = origin.requests()[index];
