@@ -8,7 +8,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-base-buffer = "0.5.1"
+base-buffer = "0.5.2"
 base-http2 = { path = ".." }
 libfuzzer-sys = "0.4"
 

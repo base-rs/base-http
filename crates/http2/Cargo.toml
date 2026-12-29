@@ -14,7 +14,7 @@ include = ["src/**", "examples/**", "/Cargo.toml", "/readme.md", "/license.md"]
 [dependencies]
 # Input is read into a `StreamBuffer`, DATA payloads are kept as `SharedBuffer`s
 # and output is assembled in a `BufferList`.
-base-buffer = "0.5.1"
+base-buffer = "0.5.2"
 # The driver reads and writes the transport's directions and meets deadlines
 # with the scheduler's clock.
 base-endpoint = "0.8.0"
