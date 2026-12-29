@@ -511,6 +511,22 @@ impl<'scope> WritableRequest<'scope> {
     }
 }
 
+/// How many writes in a row request output starts without waiting before it
+/// gives way, returning `Pending` once with its task woken, so that a
+/// transport that takes every write at once, as from a server reading as
+/// fast as loopback allows, keeps neither the response head, polled in the
+/// same task, nor the task's worker from other tasks and timers, for as long
+/// as the writes go on, which for a stream may be forever. Giving way costs
+/// a poll of whatever shares the task and a turn of the executor, thousands
+/// of instructions. Giving way every 128 writes, as tokio's per-task budget
+/// does after 128 operations in a poll, the count and its giving way add
+/// under 1% to a long upload's user-space instructions through `call`, and
+/// through [`RequestBodyWriter::write`] about 1% 64 KiB at a time and 2%
+/// 1 KiB at a time; `call` giving way every 16 writes cost about 4–5%.
+/// Fewer writes never give way, such as those of a body in memory of fewer
+/// chunks, each of which is read whole.
+pub(crate) const UNWAITED_WRITES: u8 = 128;
+
 /// Direct request output. Each write sends from the caller's buffer, without a
 /// copy, exchanging it for the empty buffer of the sink that owns the request
 /// writer and running the sink's write in place, so that no write is boxed
@@ -520,6 +536,8 @@ pub struct RequestBodyWriter<'scope> {
     sink: Option<PushSink<'scope>>,
     exchange: Arc<ExchangeCompletion<'scope>>,
     ended: bool,
+    /// The writes started in a row without waiting; see [`UNWAITED_WRITES`].
+    unwaited: u8,
     completion: Option<Result<(), Error>>,
 }
 struct Writing<'a, 'scope> {
@@ -541,6 +559,16 @@ impl Drop for Writing<'_, '_> {
     }
 }
 impl<'scope> RequestBodyWriter<'scope> {
+    /// Output that writes through `sink` for `exchange`.
+    fn new(sink: PushSink<'scope>, exchange: Arc<ExchangeCompletion<'scope>>) -> Self {
+        Self {
+            sink: Some(sink),
+            exchange,
+            ended: false,
+            unwaited: 0,
+            completion: None,
+        }
+    }
     /// Write all of the buffer's data, emptying the buffer once it is sent,
     /// and finish the request when `end` is given, with its trailers. The
     /// data is sent from the caller's buffer, with its chunk's framing in one
@@ -562,13 +590,27 @@ impl<'scope> RequestBodyWriter<'scope> {
     /// request would have kept it (RFC 9112 §9.5), even for a write already
     /// waiting, and the connection's session then ends its sending side.
     /// Once started, a write that fails or is dropped leaves the buffer
-    /// empty: what it did not send is discarded with the output.
+    /// empty: what it did not send is discarded with the output. After 128
+    /// writes in a row that did not wait, the next gives way once, returning
+    /// `Pending` with its task woken, before it starts, so that a response
+    /// polled in the same task is seen even when the transport takes every
+    /// write at once.
     pub async fn write(
         &mut self,
         buffer: &mut BufferList,
         end: Option<End>,
         cancellation: &Cancellation,
     ) -> Result<(), Error> {
+        if self.unwaited == UNWAITED_WRITES {
+            std::future::poll_fn(|cx| {
+                if self.give_way(cx) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+        }
         if cancellation.is_cancelled() || self.exchange.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -615,9 +657,14 @@ impl<'scope> RequestBodyWriter<'scope> {
         *slot = end;
         sink.start_send_unpin(cancellation.clone())
             .expect("an idle sink accepts a write");
+        let mut waited = false;
         let written = guard
             .exchange
-            .unless_rest_declined(std::future::poll_fn(|cx| sink.poll_flush_unpin(cx)))
+            .unless_rest_declined(std::future::poll_fn(|cx| {
+                let flushed = sink.poll_flush_unpin(cx);
+                waited |= flushed.is_pending();
+                flushed
+            }))
             .await;
         let Some(result) = written else {
             // The server declined the rest: the write is dropped unfinished,
@@ -640,6 +687,7 @@ impl<'scope> RequestBodyWriter<'scope> {
         }
         guard.armed = false;
         drop(guard);
+        self.unwaited = if waited { 0 } else { self.unwaited + 1 };
         if ends || self.exchange.is_stopped() {
             self.ended = true;
             self.sink.take();
@@ -718,12 +766,16 @@ impl<'scope> RequestBodyWriter<'scope> {
     /// Poll until the previous write is done, for callers that interleave
     /// output with other work. The write in progress stays in the sink, so a
     /// dropped poll loses nothing. After the end, the sink is released once
-    /// it is written.
+    /// it is written. After [`UNWAITED_WRITES`] writes in a row started
+    /// without waiting, it gives way once, before it drives the last of them.
     pub(crate) fn poll_writable(
         &mut self,
         cx: &mut Context<'_>,
         cancellation: &Cancellation,
     ) -> Poll<Result<(), Error>> {
+        if self.give_way(cx) {
+            return Poll::Pending;
+        }
         if cancellation.is_cancelled() || self.exchange.cancellation.is_cancelled() {
             return Poll::Ready(Err(Error::Cancelled));
         }
@@ -742,6 +794,7 @@ impl<'scope> RequestBodyWriter<'scope> {
             .as_mut()
             .expect("output retains its sink until its end is written or its transport fails");
         let Poll::Ready(written) = sink.poll_ready_unpin(cx) else {
+            self.unwaited = 0;
             return Poll::Pending;
         };
         if let Err(error) = written {
@@ -820,6 +873,18 @@ impl<'scope> RequestBodyWriter<'scope> {
         self.ended = sink.idle_owner().upload().1.is_some();
         sink.start_send_unpin(cancellation.clone())
             .expect("a ready sink accepts a write");
+        self.unwaited += 1;
+    }
+    /// Give way once [`UNWAITED_WRITES`] writes in a row have started
+    /// without waiting: wake the task, so that it is polled again at once,
+    /// and count afresh. Returns whether the caller is to return `Pending`.
+    fn give_way(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.unwaited < UNWAITED_WRITES {
+            return false;
+        }
+        self.unwaited = 0;
+        cx.waker().wake_by_ref();
+        true
     }
 }
 impl WritableBody for RequestBodyWriter<'_> {
@@ -1432,12 +1497,7 @@ where
             cancellation: local.clone(),
         };
         WritableRequest {
-            output: RequestBodyWriter {
-                sink: Some(Reused::new(writing)),
-                exchange,
-                ended: false,
-                completion: None,
-            },
+            output: RequestBodyWriter::new(Reused::new(writing), exchange),
             response,
         }
     };

@@ -27,19 +27,6 @@ struct Upload<'scope, B> {
     cancellation: Cancellation,
 }
 
-/// How many writes in a row an upload makes without waiting before it
-/// yields, so that a transport that takes every write at once, as from a
-/// server reading as fast as loopback allows, neither keeps the call from
-/// its response head, nor its worker from other tasks and timers, for as
-/// long as the body lasts, which for a stream may be forever. A yield costs
-/// a poll of the head and a turn of the executor, thousands of instructions,
-/// so that yielding every 128 writes, as tokio's per-task budget does after
-/// 128 operations in a poll, adds about 1% to a long upload's user-space
-/// instructions, against about 4–5% every 16. A body of fewer reads than
-/// this never yields, such as one in memory of fewer chunks, each of which
-/// is read whole.
-const UNWAITED_WRITES: usize = 128;
-
 /// Why an upload stopped before its end.
 struct Halt {
     error: Error,
@@ -55,24 +42,12 @@ impl<B: ReadableBody> Upload<'_, B> {
     /// any end it returned stay in the sink until they are written, the sink
     /// retains a write in progress, and a pending read consumes nothing. It
     /// returns `Pending` when the transport or the source makes it wait, and
-    /// yields once it has started [`UNWAITED_WRITES`] writes without waiting,
-    /// before it drives the last of them.
+    /// when the sink gives way, once it has started
+    /// [`UNWAITED_WRITES`](crate::writable::UNWAITED_WRITES) writes without
+    /// waiting, before it drives the last of them.
     async fn run(&mut self) -> Result<(), Halt> {
-        let mut unwaited = 0;
         loop {
-            let writable = poll_fn(|cx| {
-                if unwaited == UNWAITED_WRITES {
-                    unwaited = 0;
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                let writable = self.sink.poll_writable(cx, &self.cancellation);
-                if writable.is_pending() {
-                    unwaited = 0;
-                }
-                writable
-            })
-            .await;
+            let writable = poll_fn(|cx| self.sink.poll_writable(cx, &self.cancellation)).await;
             if let Err(error) = writable {
                 return Err(Halt {
                     error,
@@ -134,7 +109,6 @@ impl<B: ReadableBody> Upload<'_, B> {
             }
             *end = read.end;
             self.sink.start(&self.cancellation);
-            unwaited += 1;
         }
     }
 
@@ -174,7 +148,8 @@ enum Uploaded {
 /// reading or closes the connection, and that ends the poll, which lets
 /// other tasks run. A transport that accepts every write at once, as from a
 /// server reading as fast as loopback allows, is seen when the upload
-/// yields, after [`UNWAITED_WRITES`] such writes. A request that should not
+/// yields, after [`UNWAITED_WRITES`](crate::writable::UNWAITED_WRITES)
+/// such writes. A request that should not
 /// send its body before the server agrees to take it asks with
 /// `Expect: 100-continue` (RFC 9110 §10.1.1). An HTTP/2 upload waits for the
 /// connection's driver to take each write, so its head is polled at each
