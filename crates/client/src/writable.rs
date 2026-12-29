@@ -573,9 +573,14 @@ impl<'scope> RequestBodyWriter<'scope> {
     /// and finish the request when `end` is given, with its trailers. The
     /// data is sent from the caller's buffer, with its chunk's framing in one
     /// vectored write; no future is boxed, so in steady state a write
-    /// allocates nothing of its own. A started write that is cancelled or
-    /// dropped, or fails for the exchange's own reasons, abandons the
-    /// exchange; one whose cancellation has already fired returns
+    /// allocates nothing of its own. The emptied buffer keeps its storage
+    /// for the next write while it keeps being needed, and may also keep, to
+    /// reuse, storage that earlier writes' data was sent from; a caller that
+    /// keeps the buffer through a quiet period may call
+    /// [`BufferList::clear`] to give back whatever of that storage the
+    /// connection has finished sending from. A started write that
+    /// is cancelled or dropped, or fails for the exchange's own reasons,
+    /// abandons the exchange; one whose cancellation has already fired returns
     /// `Error::Cancelled` without starting, leaving the buffer and the
     /// exchange as they were. One whose transport
     /// fails, or whose stream the peer resets or whose connection ends, ends

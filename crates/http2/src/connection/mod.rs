@@ -1554,7 +1554,11 @@ impl Connection {
     /// after its header with
     /// `BufferList::append_from`; end the stream when `end_stream` and all
     /// of `data` fits. Return the size sent, 0 with nothing written when no
-    /// data fits and the stream does not end.
+    /// data fits and the stream does not end. When the frame takes part of a
+    /// list that is all own data, the list's data is first made one shared
+    /// segment of its storage, where base-buffer allows it, so that the
+    /// output holds this frame's payload and later ones' as ranges of it,
+    /// until they are written, rather than copies.
     #[inline]
     pub fn send_data_from(
         &mut self,
@@ -1564,6 +1568,15 @@ impl Connection {
     ) -> Result<usize, SendError> {
         let size = data.len();
         self.data_frame(id, size, end_stream, |list, size| {
+            // Own data this frame would cut is shared whole first, when it
+            // is large enough to share, so that this frame and the ones
+            // after it are ranges of its storage rather than copies: the
+            // output then holds their headers, handles on that storage and
+            // at most 1 KiB of each frame, rather than growing to hold their
+            // payloads while the writer is behind.
+            if size < data.len() && data.shared_size() == 0 {
+                share_own(data);
+            }
             list.append_from(data, size);
             true
         })
@@ -1740,6 +1753,22 @@ impl Connection {
     /// Whether streams remain open.
     pub fn is_idle(&self) -> bool {
         self.streams.is_empty()
+    }
+}
+
+// Turn a list that is all own data into one shared segment of its storage,
+// when its storage may be shared as `take_front` would share it, and leave
+// it as it is otherwise, for `append_from` to copy what each frame takes: a
+// fence that fails copies nothing. With no shared data, `own_mut` gives the
+// list's whole data and moves none of it. Out of line, so that a frame it is
+// not needed for pays for its caller's test alone.
+#[inline(never)]
+fn share_own(data: &mut BufferList) {
+    let size = data.len();
+    if data.own_mut().fence(0..size)
+        && let Some(piece) = data.take_front(size)
+    {
+        data.push(piece);
     }
 }
 
