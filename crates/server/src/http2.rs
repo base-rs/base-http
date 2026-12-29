@@ -195,7 +195,7 @@ impl<R: ReadableStream + Send, W: WritableStream> Http2Connection<R, W> {
         if result.is_ok() {
             // End the output, so the client reads the GOAWAY and then the end
             // of the stream; over TLS, `close_notify` too.
-            within_close_time(clock, *close_time, || async {
+            within_close_time(clock, *close_time, async {
                 let _ = writer.finish(io).await;
             })
             .await;
