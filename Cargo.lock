@@ -276,9 +276,9 @@ dependencies = [
 
 [[package]]
 name = "base-buffer"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfb7c49f1aaa1cb10b0b2b6e141fd02748ca80203f76b384a74ed981f320be4b"
+checksum = "d220915a38d3db0bd31c31dcfc9299cd3e3921ad4622e55949b824435d5b9e56"
 
 [[package]]
 name = "base-conformance"

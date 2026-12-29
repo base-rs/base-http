@@ -209,6 +209,12 @@ impl Inbox {
 /// on a client. Reading returns the data's flow-control credit to the peer;
 /// dropping or closing the body before its end abandons the rest of the
 /// input, as [`Connection::abandon`](crate::Connection::abandon) describes.
+///
+/// Its data may share the storage the connection read it into, a slot of
+/// the connection's input pool, which a piece keeps allocated, with the
+/// rest of the pool's 576 KiB, for as long as it is held, after the
+/// connection ends too. Copy data kept beyond the exchange, such as a body
+/// cached, rather than keep the pieces read.
 #[derive(Debug)]
 pub struct IncomingBody {
     queue: Inbox,

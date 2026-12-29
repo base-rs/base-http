@@ -77,7 +77,7 @@ fn receive(driver: &Driver, peer: &mut Peer, clock: &TestClock) -> Result<(), Er
     peer.flush();
     let mut input = StreamBuffer::new();
     input.extend(&peer.to_server.take(&mut Context::from_waker(Waker::noop())));
-    driver.receive(&mut input, clock.now())
+    driver.receive(&mut input, clock.now()).map(drop)
 }
 
 fn send(
