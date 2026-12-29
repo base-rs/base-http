@@ -4,7 +4,7 @@
 //! Sending a stream's messages: heads at once, and bodies a frame at a
 //! time as credit and the output's room allow.
 
-use super::{Driver, Error, OUTPUT_SIZE_LIMIT, State, set_waker};
+use super::{Driver, Error, OUTPUT_SIZE_LIMIT, State, register, set_waker};
 use crate::{ErrorCode, SendError, frame::StreamId};
 use base_http::{
     Response,
@@ -306,7 +306,7 @@ pub(super) fn poll_writable(
         return Poll::Pending;
     }
     if output_is_full(state) {
-        state.room.push(context.waker().clone());
+        register(&mut state.room, context);
         return Poll::Pending;
     }
     let frame_size = state.connection.remote_settings().frame_size_limit as usize;
