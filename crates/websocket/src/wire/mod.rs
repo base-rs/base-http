@@ -40,6 +40,7 @@ pub(crate) mod message;
 mod utf8;
 
 pub use close::{CloseCode, ClosePayload};
+pub(crate) use decoder::close_frame;
 pub use decoder::{Data, Decoder, Event, Payload};
 pub use encoder::{Encoder, FrameHeader};
 pub use error::ProtocolError;

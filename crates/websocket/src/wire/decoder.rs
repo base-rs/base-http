@@ -409,6 +409,23 @@ impl Decoder {
         self.state == State::Closed
     }
 
+    // The control frame found, its kind and payload, however it was decoded,
+    // or `None` for anything else. The session asks after every frame, so
+    // this reads the decoder's state rather than building the message or
+    // piece found.
+    #[inline]
+    pub(crate) fn found_control(&self) -> Option<(ControlKind, &[u8])> {
+        match self.ready {
+            Ready::Control {
+                kind,
+                start,
+                length,
+                ..
+            } => Some((kind, &self.input.data()[start..start + length])),
+            _ => None,
+        }
+    }
+
     // The control frame found, as a message, out of the data messages' way.
     #[inline(never)]
     fn control_message(&self, kind: ControlKind, start: usize, length: usize) -> Message<'_> {
@@ -1430,7 +1447,7 @@ fn message(kind: MessageKind, validate: bool, bytes: Bytes<'_>) -> Message<'_> {
 // A close frame's code and reason, which `parse_close` accepted when the frame
 // was found, and parses again, checking its reason as UTF-8 again: none if
 // the payload was changed in the input since.
-fn close_frame(payload: &[u8]) -> Option<CloseFrame<'_>> {
+pub(crate) fn close_frame(payload: &[u8]) -> Option<CloseFrame<'_>> {
     parse_close(payload).unwrap_or(None)
 }
 
