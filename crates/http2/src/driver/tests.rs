@@ -1037,6 +1037,421 @@ fn a_pool_whose_slots_are_held_is_used_again_rather_than_built_beside() {
     assert!(driver.error().is_none());
 }
 
+// A handler that has not read its body yet, while the peer sends, in each
+// idle period, a bulk read and then a frame larger than a slot, read into a
+// slot of the second pool: the input returns to the heap each time, and the
+// second pool is kept while the handler holds a slot of it and used again, so
+// the connection builds one; the first, whose slots the handler holds none of,
+// is dropped at each look and built again by the next bulk read. The second
+// is dropped once the handler has read every payload.
+#[test]
+fn a_second_pool_whose_slots_are_held_is_used_again_rather_than_built_beside() {
+    let options = Options {
+        frame_size_limit: 1 << 16,
+        ..Options::default()
+    };
+    let clock = TestClock::new();
+    let driver = server(options.clone(), &clock);
+    let mut peer = Peer::new(options);
+    let (release, stalled) = futures_channel::oneshot::channel::<()>();
+    let stalled = Mutex::new(Some(stalled));
+    let pipes = pipes(&peer);
+    let served = serve(&driver, pipes, &clock, |incoming| {
+        let driver = driver.clone();
+        // Only the first request stalls.
+        let stalled = lock(&stalled).take();
+        async move {
+            if let Some(stalled) = stalled {
+                let _ = stalled.await;
+            }
+            echo(&driver, incoming).await;
+        }
+    });
+    let part_size = 16_384 + 65_536;
+    let body: Vec<u8> = (0..4 * part_size as u32).map(|i| (i % 233) as u8).collect();
+    let scenario = async {
+        // The server's settings allow the peer frames of 64 KiB.
+        peer.until(|peer| {
+            peer.events
+                .iter()
+                .any(|event| matches!(event, Event::Settings))
+        })
+        .await;
+        let id = peer.open("/echo", Some(body.len() as u64), false);
+        peer.until(|peer| peer.connection.send_capacity(id) >= body.len())
+            .await;
+        for (period, part) in body.chunks(part_size).enumerate() {
+            let (bulk, large) = part.split_at(16_384);
+            peer.send(id, bulk, false);
+            delivered(&peer).await;
+            peer.send(id, large, period == 3);
+            delivered(&peer).await;
+            let probe = driver.probe();
+            assert_eq!(
+                probe.largest_pooled_storage_size, LARGE_SLOT_SIZE,
+                "{probe:?}"
+            );
+            clock.advance(Duration::from_millis(300));
+            delivered(&peer).await;
+            let probe = driver.probe();
+            assert_eq!(
+                (probe.pool_count, probe.large_pool_count),
+                (period + 1, 1),
+                "{probe:?}"
+            );
+            assert_eq!(probe.release_count, period + 1, "{probe:?}");
+            assert_eq!(
+                (probe.drop_count, probe.large_drop_count),
+                (period + 1, 0),
+                "{probe:?}"
+            );
+        }
+        assert!(driver.probe().hold_count >= 4);
+        // Once the handler has read every payload, a look drops the second
+        // pool.
+        release.send(()).unwrap();
+        peer.until(|peer| peer.ended(id)).await;
+        assert_eq!(peer.received[&id], body);
+        while driver.probe().large_drop_count == 0 {
+            clock.advance(Duration::from_millis(100));
+            delivered(&peer).await;
+        }
+        // The next large frame builds another of each.
+        let part = &body[..part_size];
+        let id = peer.open("/echo", Some(part.len() as u64), false);
+        let (bulk, large) = part.split_at(16_384);
+        peer.send(id, bulk, false);
+        delivered(&peer).await;
+        peer.send(id, large, true);
+        peer.until(|peer| peer.ended(id)).await;
+        assert_eq!(peer.received[&id], part);
+        let probe = driver.probe();
+        assert_eq!(
+            (probe.pool_count, probe.large_pool_count),
+            (5, 2),
+            "{probe:?}"
+        );
+        peer.to_server.close();
+    };
+    let (served, ()) = block_on(zip(served, scenario));
+    assert!(matches!(served.read, Some(Ok(()))));
+    assert!(served.write.is_ok());
+    assert!(driver.error().is_none());
+}
+
+// A handler that keeps a payload read into the second pool, after a bulk
+// read into the heap's storage took the first: at the next look, the first
+// pool, whose slots the handler holds none of, is dropped, and only the
+// second is kept, until the handler has read the payload.
+#[test]
+fn a_payload_kept_in_the_second_pool_lets_the_first_go_at_the_next_look() {
+    let options = Options {
+        frame_size_limit: 1 << 16,
+        ..Options::default()
+    };
+    let clock = TestClock::new();
+    let driver = server(options.clone(), &clock);
+    let mut peer = Peer::new(options);
+    let (release, stalled) = futures_channel::oneshot::channel::<()>();
+    let stalled = Mutex::new(Some(stalled));
+    let pipes = pipes(&peer);
+    let served = serve(&driver, pipes, &clock, |incoming| {
+        let driver = driver.clone();
+        let stalled = lock(&stalled).take();
+        async move {
+            if let Some(stalled) = stalled {
+                let _ = stalled.await;
+            }
+            echo(&driver, incoming).await;
+        }
+    });
+    let body: Vec<u8> = (0..16_384 + 65_536u32).map(|i| (i % 227) as u8).collect();
+    let scenario = async {
+        // The server's settings allow the peer frames of 64 KiB.
+        peer.until(|peer| {
+            peer.events
+                .iter()
+                .any(|event| matches!(event, Event::Settings))
+        })
+        .await;
+        let id = peer.open("/echo", Some(body.len() as u64), false);
+        peer.until(|peer| peer.connection.send_capacity(id) >= body.len())
+            .await;
+        peer.send(id, &body[..16_384], false);
+        delivered(&peer).await;
+        peer.send(id, &body[16_384..], true);
+        delivered(&peer).await;
+        clock.advance(Duration::from_millis(300));
+        delivered(&peer).await;
+        let probe = driver.probe();
+        assert_eq!(
+            (
+                probe.pool_count,
+                probe.large_pool_count,
+                probe.release_count
+            ),
+            (1, 1, 1),
+            "{probe:?}"
+        );
+        assert_eq!(
+            (probe.drop_count, probe.large_drop_count, probe.hold_count),
+            (1, 0, 1),
+            "{probe:?}"
+        );
+        release.send(()).unwrap();
+        peer.until(|peer| peer.ended(id)).await;
+        assert_eq!(peer.received[&id], body);
+        while driver.probe().large_drop_count == 0 {
+            clock.advance(Duration::from_millis(100));
+            delivered(&peer).await;
+        }
+        assert_eq!(driver.probe().drop_count, 1);
+        peer.to_server.close();
+    };
+    let (served, ()) = block_on(zip(served, scenario));
+    assert!(matches!(served.read, Some(Ok(()))));
+    assert!(served.write.is_ok());
+    assert!(driver.error().is_none());
+}
+
+// A handler that keeps two payloads, the second read into the first pool,
+// while another echoes a frame read into the second: at the next look, the
+// second pool, whose slots no handler holds, is dropped, and only the first
+// is kept, so that the next large frame builds another second pool.
+#[test]
+fn a_payload_kept_in_the_first_pool_lets_the_second_go_at_the_next_look() {
+    let options = Options {
+        frame_size_limit: 1 << 16,
+        ..Options::default()
+    };
+    let clock = TestClock::new();
+    let driver = server(options.clone(), &clock);
+    let mut peer = Peer::new(options);
+    let (release, stalled) = futures_channel::oneshot::channel::<()>();
+    let stalled = Mutex::new(Some(stalled));
+    let pipes = pipes(&peer);
+    let served = serve(&driver, pipes, &clock, |incoming| {
+        let driver = driver.clone();
+        // Only the first request stalls.
+        let stalled = lock(&stalled).take();
+        async move {
+            if let Some(stalled) = stalled {
+                let _ = stalled.await;
+            }
+            echo(&driver, incoming).await;
+        }
+    });
+    let kept: Vec<u8> = (0..2 * 16_384u32).map(|i| (i % 223) as u8).collect();
+    let large: Vec<u8> = (0..65_536u32).map(|i| (i % 211) as u8).collect();
+    let next: Vec<u8> = (0..16_384 + 65_536u32).map(|i| (i % 199) as u8).collect();
+    let scenario = async {
+        // The server's settings allow the peer frames of 64 KiB.
+        peer.until(|peer| {
+            peer.events
+                .iter()
+                .any(|event| matches!(event, Event::Settings))
+        })
+        .await;
+        let stalled_id = peer.open("/echo", Some(kept.len() as u64), false);
+        delivered(&peer).await;
+        // The first bulk read is read into the heap's storage and takes the
+        // first pool; the second is read into it, and kept unread.
+        peer.send(stalled_id, &kept[..16_384], false);
+        delivered(&peer).await;
+        peer.send(stalled_id, &kept[16_384..], true);
+        delivered(&peer).await;
+        let id = peer.open("/echo", Some(large.len() as u64), false);
+        peer.until(|peer| peer.connection.send_capacity(id) >= large.len())
+            .await;
+        peer.send(id, &large, true);
+        peer.until(|peer| peer.ended(id)).await;
+        assert_eq!(peer.received[&id], large);
+        clock.advance(Duration::from_millis(300));
+        delivered(&peer).await;
+        let probe = driver.probe();
+        assert_eq!(
+            (
+                probe.pool_count,
+                probe.large_pool_count,
+                probe.release_count
+            ),
+            (1, 1, 1),
+            "{probe:?}"
+        );
+        assert_eq!(
+            (probe.drop_count, probe.large_drop_count, probe.hold_count),
+            (0, 1, 1),
+            "{probe:?}"
+        );
+        let id = peer.open("/echo", Some(next.len() as u64), false);
+        peer.until(|peer| peer.connection.send_capacity(id) >= next.len())
+            .await;
+        peer.send(id, &next[..16_384], false);
+        delivered(&peer).await;
+        peer.send(id, &next[16_384..], true);
+        peer.until(|peer| peer.ended(id)).await;
+        assert_eq!(peer.received[&id], next);
+        let probe = driver.probe();
+        assert_eq!(
+            (probe.pool_count, probe.large_pool_count),
+            (1, 2),
+            "{probe:?}"
+        );
+        release.send(()).unwrap();
+        peer.until(|peer| peer.ended(stalled_id)).await;
+        assert_eq!(peer.received[&stalled_id], kept);
+        peer.to_server.close();
+    };
+    let (served, ()) = block_on(zip(served, scenario));
+    assert!(matches!(served.read, Some(Ok(()))));
+    assert!(served.write.is_ok());
+    assert!(driver.error().is_none());
+}
+
+// The input, returned to the heap partway through a large frame at the look
+// that drops both pools, reads the rest on the heap, and only the next bulk
+// read builds a pool again, counted.
+#[test]
+fn a_large_frame_returned_to_the_heap_partway_builds_no_pool_unseen() {
+    let options = Options {
+        frame_size_limit: 1 << 16,
+        ..Options::default()
+    };
+    let clock = TestClock::new();
+    let driver = server(options.clone(), &clock);
+    let mut peer = Peer::new(options);
+    let pipes = pipes(&peer);
+    let served = serve(&driver, pipes, &clock, |incoming| {
+        let driver = driver.clone();
+        async move { echo(&driver, incoming).await }
+    });
+    let body: Vec<u8> = (0..16_384 + 65_536 + 16_384u32)
+        .map(|i| (i % 229) as u8)
+        .collect();
+    let scenario = async {
+        // The server's settings allow the peer frames of 64 KiB.
+        peer.until(|peer| {
+            peer.events
+                .iter()
+                .any(|event| matches!(event, Event::Settings))
+        })
+        .await;
+        let id = peer.open("/echo", Some(body.len() as u64), false);
+        peer.until(|peer| peer.connection.send_capacity(id) >= body.len())
+            .await;
+        peer.send(id, &body[..16_384], false);
+        delivered(&peer).await;
+        let size = peer
+            .connection
+            .send_data_exact(id, 65_536, false, |list, size| {
+                list.extend(&body[16_384..16_384 + size]);
+                true
+            })
+            .unwrap();
+        assert_eq!(size, 65_536);
+        let output = peer.connection.output();
+        let frame: Vec<u8> = output.segments().flatten().copied().collect();
+        output.clear();
+        peer.to_server.push(&frame[..30_000]);
+        delivered(&peer).await;
+        clock.advance(Duration::from_millis(300));
+        delivered(&peer).await;
+        let probe = driver.probe();
+        assert_eq!(
+            (
+                probe.pool_count,
+                probe.large_pool_count,
+                probe.release_count
+            ),
+            (1, 1, 1),
+            "{probe:?}"
+        );
+        assert_eq!(
+            (probe.drop_count, probe.large_drop_count),
+            (1, 1),
+            "{probe:?}"
+        );
+        peer.to_server.push(&frame[30_000..]);
+        peer.send(id, &body[16_384 + 65_536..], true);
+        peer.until(|peer| peer.ended(id)).await;
+        assert_eq!(peer.received[&id], body);
+        assert_eq!(driver.probe().pool_count, 2);
+        peer.to_server.close();
+    };
+    let (served, ()) = block_on(zip(served, scenario));
+    assert!(matches!(served.read, Some(Ok(()))));
+    assert!(served.write.is_ok());
+    assert!(driver.error().is_none());
+}
+
+// A handler that keeps every payload it reads: once it keeps them in all of
+// the second pool's slots but one, the frames go to heap blocks, as before
+// the pool, rather than the pool's last free slot, whose payloads would be
+// copied when taken.
+#[test]
+fn large_frames_kept_by_the_application_are_never_read_into_the_last_free_slot() {
+    let options = Options {
+        frame_size_limit: 1 << 16,
+        ..Options::default()
+    };
+    let clock = TestClock::new();
+    let driver = server(options.clone(), &clock);
+    let mut peer = Peer::new(options);
+    let kept = Mutex::new(Vec::new());
+    let pipes = pipes(&peer);
+    let served = serve(&driver, pipes, &clock, |incoming| {
+        let driver = driver.clone();
+        let kept = &kept;
+        async move {
+            let mut body = incoming.request.body;
+            let mut buffer = BufferList::new();
+            loop {
+                let read = body
+                    .read(&mut buffer, usize::MAX, &incoming.cancellation)
+                    .await
+                    .unwrap();
+                if read.end.is_some() {
+                    break;
+                }
+            }
+            lock(kept).extend(buffer.segments().flatten().copied());
+            let response = Response::new(Status::OK, base_http::body::EmptyBody);
+            driver
+                .send_response(incoming.stream, response, &incoming.cancellation)
+                .await
+                .unwrap();
+            driver.finish(incoming.stream);
+        }
+    });
+    let body: Vec<u8> = (0..12 * 65_536u32).map(|i| (i % 227) as u8).collect();
+    let scenario = async {
+        // The server's settings allow the peer frames of 64 KiB.
+        peer.until(|peer| {
+            peer.events
+                .iter()
+                .any(|event| matches!(event, Event::Settings))
+        })
+        .await;
+        let id = peer.open("/", Some(body.len() as u64), false);
+        peer.until(|peer| peer.connection.send_capacity(id) >= body.len())
+            .await;
+        peer.send(id, &body, true);
+        peer.until(|peer| peer.ended(id)).await;
+        let probe = driver.probe();
+        assert_eq!(
+            (probe.large_pool_count, probe.exhausted_read_count),
+            (1, 0),
+            "{probe:?}"
+        );
+        peer.to_server.close();
+    };
+    let (served, ()) = block_on(zip(served, scenario));
+    assert!(matches!(served.read, Some(Ok(()))));
+    assert!(served.write.is_ok());
+    assert!(driver.error().is_none());
+    assert_eq!(*lock(&kept), body);
+}
+
 // Reads smaller than a bulk read, such as PING, do not put off the input's
 // return to the heap.
 #[test]
@@ -1313,12 +1728,15 @@ fn a_frame_larger_than_a_slot_is_read_whole() {
         peer.until(|peer| peer.ended(id)).await;
         assert_eq!(peer.received[&id], body);
         // The frame larger than a slot, and the 64 KiB ones after it, were
-        // each read to their end in larger storage reserved for them, in a
-        // few reads rather than one for each byte past a slot. The last,
-        // after the 64 KiB frames' block, more than twice its payload, was
-        // read without a reservation, rather than reserved in that block,
-        // whose payload would be copied: only it was left partial.
+        // each read to their end in a slot of the second pool reserved for
+        // them, in a few reads rather than one for each byte past a slot.
+        // The last, after the 64 KiB frames' slot, more than twice its
+        // payload, was read without a reservation, rather than reserved in
+        // that storage, whose payload would be copied: only it was left
+        // partial.
         assert!(driver.probe().pool_count > 0);
+        assert_eq!(driver.probe().large_pool_count, 1);
+        assert_eq!(driver.probe().largest_pooled_storage_size, LARGE_SLOT_SIZE);
         assert!(driver.probe().largest_storage_size > INPUT_SLOT_SIZE);
         assert_eq!(driver.probe().partial_count, 1, "{:?}", driver.probe());
         assert!(driver.probe().read_count < 100, "{:?}", driver.probe());
