@@ -60,19 +60,39 @@ const OUTPUT_SIZE_LIMIT: usize = 64 << 10;
 
 /// The size of each slot of the pool the input takes its storage from: room
 /// for a frame of the default maximum size, 16 KiB of payload after its
-/// 9-byte header, and a read after it, less those 9 bytes, so that the
-/// frame's payload is at least half its storage and shared with the
-/// application rather than copied.
-const INPUT_SLOT_SIZE: usize = 32 << 10;
+/// 9-byte header, the next frame's header, read with it, and about 4 KiB of
+/// small frames before it, such as a request's HEADERS, so that the frame's
+/// payload is at least half its storage and shared with the application
+/// rather than copied. It does not follow a raised `frame_size_limit`:
+/// base-buffer shares a piece of a slot only when it is at least about half
+/// of it, so slots of more than 32 KiB would copy the 16 KiB payloads most
+/// peers send, and a larger frame is read into storage from the heap
+/// instead.
+const INPUT_SLOT_SIZE: usize = 20 << 10;
+
+/// The largest frame payload, in `SETTINGS_MAX_FRAME_SIZE`'s measure, that
+/// is read to its end and the next header in room reserved as its header
+/// arrives: a frame larger than a slot then takes one heap block rather than
+/// one that grows as the frame comes, whose payload may be copied. It is
+/// reserved so only while the input's storage is no larger than twice its
+/// payload. From a slot or a block others hold, its payload is then about
+/// half of the block or more and shared from it, and what a header commits
+/// ahead of the frame's bytes is a block of at most about twice this, as
+/// base-buffer at least doubles storage it outgrows. In rarer cases, such as
+/// from a block just short of the frame and the next header, one that cannot
+/// be compacted, or a larger free block base-buffer reuses, the payload may
+/// be copied, as before the pool. Larger frames
+/// grow their storage as their bytes come, as before the pool.
+const RESERVED_FRAME_SIZE_LIMIT: usize = 64 << 10;
 
 /// Unread DATA on the connection beyond which the reader lets the
 /// application run after each read before it reads again: 16 frames of the
 /// default maximum size.
 const UNREAD_SIZE_LIMIT: usize = 16 * frame::INITIAL_FRAME_SIZE_LIMIT as usize;
 
-/// The slots in the input's pool, a slab of 576 KiB: one for each frame of
+/// The slots in the input's pool, a slab of 360 KiB: one for each frame of
 /// the default maximum size the unread limit admits, since a slot holds one
-/// such frame and the start of the next, which moves on; one for the frame
+/// such frame and the next one's header, which moves on; one for the frame
 /// being read; and one the pool keeps free, so that payloads are shared
 /// rather than copied.
 const INPUT_SLOT_COUNT: usize = UNREAD_SIZE_LIMIT / frame::INITIAL_FRAME_SIZE_LIMIT as usize + 2;
@@ -221,6 +241,11 @@ struct Probe {
     read_count: usize,
     yield_count: usize,
     largest_storage_size: usize,
+    // Reads after which the input, reading into its pool, held more of a
+    // frame than its header, which moves on when its slot fills.
+    partial_count: usize,
+    // The largest storage the input held while its pool had a slot out.
+    largest_pooled_storage_size: usize,
     // The size of the input's storage after its last return to the heap.
     released_storage_size: usize,
 }
@@ -373,15 +398,20 @@ impl Driver {
     /// or once the connection has ended otherwise.
     ///
     /// After a read of 8 KiB or more, the input takes its storage from a
-    /// pool of eighteen 32 KiB slots once its storage must move: a DATA
+    /// pool of eighteen 20 KiB slots once its storage must move: a DATA
     /// frame's payload is then handed to the application in its slot,
     /// without an allocation or a copy, while the pool has a slot free, and
     /// copied otherwise.
-    /// While the frame the input holds the start of fits a slot, a read fills
-    /// at most the room left in a slot after it, so that the frame and the
-    /// read share one. While more than 256 KiB of DATA wait unread, the
-    /// reader lets the application run after each read before it reads
-    /// again, so that the payloads its handlers read release their slots.
+    /// While the input reads into its pool, a frame of at least half a slot,
+    /// and with a payload of at most 64 KiB, is read to its end and the next
+    /// frame's header, with that room reserved first, so that a slot, or a
+    /// heap block for a frame larger than a slot, ends where a frame does
+    /// and only the header moves on to the next. Otherwise, while the frame
+    /// the input holds the start of fits a slot, a read fills at most the
+    /// room left in a slot after it, so that the frame and the read share
+    /// one. While more than 256 KiB of DATA wait unread, the reader lets the
+    /// application run after each read before it reads again, so that the
+    /// payloads its handlers read release their slots.
     /// Once no read of 8 KiB or more has come for 250 ms, the input returns
     /// to the heap; the pool is kept, and used again by the next such read,
     /// until the application holds none of its slots, when it is dropped.
@@ -422,25 +452,57 @@ impl Driver {
         let mut hold_period = INPUT_IDLE_PERIOD;
         let mut release = None;
         let mut read_at = clock.now();
+        // Whether room is reserved for a frame read to its end.
+        let mut reserved = false;
         loop {
             let step = {
-                // A partial frame that fits a slot and the read after it
-                // share one, rather than moving to larger storage, whose
-                // pieces are copied. The data begins with the frame's header,
-                // once `receive` has processed what came before it, so it is
-                // less than a frame; a frame larger than a slot, or a preface,
-                // is read without the limit. The limit is kept above 0, which
-                // would read as the end of input, should that ever not hold.
+                // The data begins with the frame's header, once `receive`
+                // has processed what came before it, so it is less than a
+                // frame. A frame whose payload will be shared, at least half
+                // a slot, is read to its end and the next header, in room
+                // reserved for them, so that the slot ends at the frame's end
+                // and its next frame does not start there: the start would
+                // move to a fresh slot, copied, while the payload holds this
+                // one. A frame larger than a slot, up to the reservation
+                // limit, is read so into one heap block, while the input's
+                // storage is a slot or a block no larger than twice its
+                // payload: base-buffer moves held heap storage to storage as
+                // large, so that from a larger block the payload would be
+                // copied and the block committed ahead of its bytes. Otherwise
+                // a partial frame that fits a slot and the read
+                // after it share one, rather than moving to larger storage,
+                // whose pieces are copied; a frame larger than a slot, or a
+                // preface, is read without the limit. The limit is kept above
+                // 0, which would read as the end of input, should that ever
+                // not hold.
                 let frame_size = match input.data() {
                     [high, middle, low, ..] => {
                         frame::HEADER_SIZE + u32::from_be_bytes([0, *high, *middle, *low]) as usize
                     }
                     _ => 0,
                 };
-                let limit = if frame_size <= INPUT_SLOT_SIZE {
-                    INPUT_SLOT_SIZE.saturating_sub(input.len()).max(1)
+                let limit = if pooled
+                    && frame_size * 2 >= INPUT_SLOT_SIZE
+                    && frame_size <= frame::HEADER_SIZE + RESERVED_FRAME_SIZE_LIMIT
+                    && (frame_size + frame::HEADER_SIZE <= INPUT_SLOT_SIZE
+                        || input.capacity() <= 2 * (frame_size - frame::HEADER_SIZE))
+                {
+                    let room = (frame_size + frame::HEADER_SIZE)
+                        .saturating_sub(input.len())
+                        .max(1);
+                    input.reserve(room);
+                    reserved = true;
+                    room
                 } else {
-                    usize::MAX
+                    if reserved {
+                        input.reserve(0);
+                        reserved = false;
+                    }
+                    if frame_size <= INPUT_SLOT_SIZE {
+                        INPUT_SLOT_SIZE.saturating_sub(input.len()).max(1)
+                    } else {
+                        usize::MAX
+                    }
                 };
                 let mut read = pin!(input.read_from(limit, async |spare| {
                     reader.read_into(spare, cancellation).await
@@ -540,6 +602,18 @@ impl Driver {
                             probe.largest_storage_size.max(input.capacity());
                     });
                     let unread = self.receive(input, now)?;
+                    #[cfg(test)]
+                    self.note(|probe| {
+                        probe.partial_count +=
+                            usize::from(pooled && input.len() > frame::HEADER_SIZE);
+                        if pool
+                            .as_ref()
+                            .is_some_and(|pool| pool.available_count() < pool.buffer_count())
+                        {
+                            probe.largest_pooled_storage_size =
+                                probe.largest_pooled_storage_size.max(input.capacity());
+                        }
+                    });
                     // Only bulk reads put off the input's return to the
                     // heap: smaller ones, such as PING or a small message,
                     // are copied out of the pool, and a peer sending large
