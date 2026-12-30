@@ -23,6 +23,49 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 pub(crate) type Work<'scope, T> = Pin<Box<dyn Future<Output = T> + Send + 'scope>>;
+
+/// Box `work` to be polled with a budget of the scheduler's of its own, as a
+/// task of its own would be, so that driver work, and connection drivers polled
+/// in place, which the driver polls one after another, each in a fixed order,
+/// cannot spend the task's budget in every poll and keep the work polled after
+/// it in the same task, as a response body read alongside the driver, from ever
+/// completing an operation. Each still gives way once its own budget is spent,
+/// waking itself. Each of its polls also spends a unit of the task's budget,
+/// and once those are spent it gives way without being polled, so that a poll
+/// of the driver polls at most the budget's count of such work, each completing
+/// at most the budget's count of operations, rather than that count for every
+/// piece of work ready. The budget is base-scheduler's
+/// ([`base_scheduler::budget`]), which base-scheduler's own backends charge;
+/// the Tokio adapter's operations charge Tokio's instead, which this neither
+/// renews nor sees.
+pub(crate) fn budgeted<'scope>(work: impl Future<Output = ()> + Send + 'scope) -> Work<'scope, ()> {
+    Box::pin(Budgeted { work })
+}
+
+pin_project! {
+    // A future polled as [`budgeted`] describes.
+    struct Budgeted<F> {
+        #[pin]
+        work: F,
+    }
+}
+
+impl<F: Future> Future for Budgeted<F> {
+    type Output = F::Output;
+
+    // A struct, as the server's `Budgeted` is, rather than an `async` block
+    // around a `poll_fn`: in the server, that shape cost about 2% more of an
+    // HTTP/1 request's instructions and of a 16 MiB HTTP/2 download's.
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<F::Output> {
+        let Poll::Ready(unit) = base_scheduler::budget::poll_proceed(cx) else {
+            return Poll::Pending;
+        };
+        unit.made_progress();
+        let work = self.project().work;
+        base_scheduler::budget::budget(|| work.poll(cx))
+    }
+}
 type Factory<'scope> = Box<
     dyn Fn(
             MultiplexBuildPermit<Connection<'scope>>,
@@ -51,12 +94,15 @@ pub(crate) struct Queue<'scope> {
     request_count_limit: usize,
 }
 impl<'scope> Queue<'scope> {
-    pub(crate) fn push_work(&self, work: Work<'scope, ()>) -> Result<(), Error> {
-        self.push(work, |state| &mut state.work)
+    pub(crate) fn push_work(
+        &self,
+        work: impl Future<Output = ()> + Send + 'scope,
+    ) -> Result<(), Error> {
+        self.push(budgeted(work), |state| &mut state.work)
     }
     /// Queue a connection's driver, which runs where the driver's parent decides.
-    fn push_connection(&self, work: Work<'scope, ()>) -> Result<(), Error> {
-        self.push(work, |state| &mut state.connections)
+    fn push_connection(&self, work: impl Future<Output = ()> + Send + 'scope) -> Result<(), Error> {
+        self.push(budgeted(work), |state| &mut state.connections)
     }
     fn push(
         &self,
@@ -382,7 +428,7 @@ where
             // The driver places the connection, in place or as a scope task. One destroyed,
             // panicking or never spawned before it reports readiness drops `ready`, which
             // reports the connection closed.
-            queue.push_connection(Box::pin(connection::run(
+            queue.push_connection(connection::run(
                 scheduler,
                 endpoint,
                 options,
@@ -391,7 +437,7 @@ where
                 lifetime,
                 ready,
                 Arc::downgrade(&queue),
-            )))?;
+            ))?;
             // Only an abandoned driver drops construction before it reports readiness.
             established.await.unwrap_or(Err(Error::Closed))
         }) as Work<'scope, _>
@@ -588,6 +634,63 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    // Work that spends every unit of the budget it is polled with, and
+    // records how many it spent.
+    struct Spender<'a>(&'a std::sync::atomic::AtomicU32);
+
+    impl Future for Spender<'_> {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+            let mut spent = 0;
+            while let Poll::Ready(unit) = base_scheduler::budget::poll_proceed(cx) {
+                unit.made_progress();
+                spent += 1;
+            }
+            self.0.store(spent, std::sync::atomic::Ordering::Relaxed);
+            Poll::Ready(())
+        }
+    }
+
+    #[test]
+    fn budgeted_work_has_a_budget_of_its_own_but_spends_a_unit_of_the_task_s() {
+        use base_scheduler::budget::{self, BUDGET_COUNT, Progress};
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicU32, Ordering},
+            },
+            task::{Context, Waker},
+        };
+        let wakes = Arc::new(Wakes::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        budget::budget(|| {
+            // Leave the task one unit.
+            for _ in 1..BUDGET_COUNT {
+                assert!(
+                    budget::poll_proceed(&mut cx)
+                        .map(Progress::made_progress)
+                        .is_ready()
+                );
+            }
+            // The work spends a whole budget of its own, and the task's last unit.
+            let spent = AtomicU32::new(u32::MAX);
+            assert!(pin!(budgeted(Spender(&spent))).poll(&mut cx).is_ready());
+            assert_eq!(spent.load(Ordering::Relaxed), BUDGET_COUNT);
+            // With the task's budget spent, work gives way unpolled, waking itself.
+            let woken = wakes.0.load(Ordering::Relaxed);
+            let unpolled = AtomicU32::new(u32::MAX);
+            assert!(
+                pin!(budgeted(Spender(&unpolled)))
+                    .poll(&mut cx)
+                    .is_pending()
+            );
+            assert_eq!(unpolled.load(Ordering::Relaxed), u32::MAX);
+            assert_eq!(wakes.0.load(Ordering::Relaxed), woken + 1);
+        });
     }
 
     #[test]

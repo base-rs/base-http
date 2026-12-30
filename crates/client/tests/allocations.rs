@@ -28,7 +28,7 @@ use std::{
     cell::Cell,
     io::{BufRead, Read, Write},
 };
-use support::{accept, head, peer, run_endpoint};
+use support::{Root, accept, head, peer, run_endpoint_in};
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
@@ -189,10 +189,15 @@ fn http1_writes_allocate_nothing_per_write() {
         }
     });
     let mut counted = Vec::new();
-    run_endpoint(Endpoint::new(address), Options::default(), async |client| {
-        counted = write_pieces(&client, Warm::Fixed).await;
-        client.begin_close();
-    });
+    run_endpoint_in(
+        Root::Unbudgeted,
+        Endpoint::new(address),
+        Options::default(),
+        async |client| {
+            counted = write_pieces(&client, Warm::Fixed).await;
+            client.begin_close();
+        },
+    );
     peer.join().unwrap();
     assert_eq!(counted, [0; REQUESTS], "{SIZES:?} B");
 }
@@ -237,10 +242,15 @@ fn http2_writes(server: base_http2::Options) {
         origin.closed();
     });
     let mut counted = Vec::new();
-    run_endpoint(Endpoint::new(address), options(), async |client| {
-        counted = write_pieces(&client, Warm::Quiet).await;
-        client.begin_close();
-    });
+    run_endpoint_in(
+        Root::Unbudgeted,
+        Endpoint::new(address),
+        options(),
+        async |client| {
+            counted = write_pieces(&client, Warm::Quiet).await;
+            client.begin_close();
+        },
+    );
     origin.join().unwrap();
     assert_eq!(counted, [0; REQUESTS], "{SIZES:?} B");
 }

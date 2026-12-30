@@ -33,14 +33,14 @@ path = "src/echo_load.rs"
 
 [dependencies]
 # A session's reading through an upgraded HTTP/1 connection.
-base-endpoint = "0.8.0"
+base-endpoint = "0.9.0"
 base-http = { path = "../.." }
 base-http1 = { path = "../../crates/http1" }
-base-scheduler = "=0.9.2"
+base-scheduler = "=0.10.0"
 base-http-websocket = { path = "../../crates/websocket" }
 # The end-to-end echo benchmark's servers and client.
 base-http-server = { path = "../../crates/server" }
-base-scheduler-native = "=0.9.2"
+base-scheduler-native = "=0.10.0"
 futures-util = { version = "0.3.31", default-features = false, features = ["sink"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 # Compared for decoding and unmasking, as servers receiving masked frames.

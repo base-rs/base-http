@@ -741,7 +741,7 @@ pub async fn broken_server<S: Scheduler, H: Borrow<App>>(context: &Context<'_, S
 
 /// A response body shorter than its declared length fails the client's read.
 ///
-/// Over HTTP/1 the server abandons the connection, so the cause depends on the transport: plaintext reports a truncated message, and TLS reports the missing close notification instead. Over HTTP/2 the server resets the stream alone, with `INTERNAL_ERROR`, over either transport.
+/// Over HTTP/1 the server abandons the connection, so the cause depends on the transport: plaintext reports a truncated message, and TLS reports the missing close notification instead, as an I/O error of kind `UnexpectedEof`. Over HTTP/2 the server resets the stream alone, with `INTERNAL_ERROR`, over either transport.
 pub async fn incorrect_length<S: Scheduler, H: Borrow<App>>(context: &Context<'_, S, H>) {
     let mut response = context
         .client()
@@ -757,23 +757,26 @@ pub async fn incorrect_length<S: Scheduler, H: Borrow<App>>(context: &Context<'_
         .await
         .expect_err("a truncated body must fail");
     let chain = crate::error_chain(&error);
-    // The innermost cause each transport reports.
-    const CAUSES: [(&str, &str); 2] = [
-        ("http", "truncated HTTP/1 message"),
-        ("https", "TLS close notification"),
-    ];
     let scheme = context.endpoint().scheme();
-    let expected = if context.version() == Version::Http2 {
-        "reset by the peer with INTERNAL_ERROR"
+    let cause = if context.version() == Version::Http2 {
+        innermost(&chain, "reset by the peer with INTERNAL_ERROR")
+    } else if scheme == "http" {
+        innermost(&chain, "truncated HTTP/1 message")
     } else {
-        let (_, expected) = CAUSES
-            .iter()
-            .find(|(known, _)| *known == scheme)
-            .expect("a known scheme");
-        expected
+        // TLS reports the missing close notification by its kind, since its
+        // message is rustls's own.
+        assert_eq!(scheme, "https", "a known scheme");
+        let error: &(dyn std::error::Error + 'static) = &error;
+        std::iter::successors(Some(error), |error| error.source())
+            .filter_map(|error| error.downcast_ref::<std::io::Error>())
+            .any(|error| error.kind() == std::io::ErrorKind::UnexpectedEof)
     };
-    let cause = chain.last().expect("an error message").contains(expected);
     assert!(cause, "unexpected failure: {chain:?}");
+}
+
+// Whether the innermost of `chain`'s messages contains `expected`.
+fn innermost(chain: &[String], expected: &str) -> bool {
+    chain.last().expect("an error message").contains(expected)
 }
 
 /// A request trailer sent after the server has received the request head reaches the handler over HTTP/1.1. HTTP/1.0 cannot frame trailers, so the client sends the data with its length and the handler receives no trailer.

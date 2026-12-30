@@ -42,7 +42,7 @@ fn run<'scope>(
     options: Options,
     application: impl AsyncFnOnce(Client<'scope>),
 ) {
-    block_on(async {
+    scheduler.block_on(async {
         let (client, driver) = Client::new(scheduler, Endpoint::new(address), options).unwrap();
         let lifetime = Cancellation::new();
         // Bound a broken test: on expiry the driver and the application are dropped, and the scheduler still shuts down before the test fails.

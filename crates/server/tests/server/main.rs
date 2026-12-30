@@ -2,6 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 mod accept_errors;
+mod budget;
 mod end_to_end;
 mod endpoint;
 mod graceful_shutdown;

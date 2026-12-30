@@ -102,8 +102,27 @@ pub fn run_endpoint<Sec: SecurityFor<NativeScheduler> + 'static>(
     options: Options,
     application: impl for<'scope> AsyncFnOnce(Client<'scope>),
 ) {
+    run_endpoint_in(Root::Native, endpoint, options, application);
+}
+
+/// What polls a test's client and its driver.
+pub enum Root {
+    /// `NativeScheduler::block_on`, which gives each of their polls the scheduler's budget, as a task's are.
+    Native,
+    /// `futures_lite::future::block_on`, which sets no budget: for the allocation tests, since `NativeScheduler::block_on` allocates each time its root waits, as base-scheduler-native 0.10.0 does. Only the `allocations` target, which includes this file by its path, uses it.
+    #[allow(dead_code)]
+    Unbudgeted,
+}
+
+/// As [`run_endpoint`], with the client and its driver polled by `root`.
+pub fn run_endpoint_in<Sec: SecurityFor<NativeScheduler> + 'static>(
+    root: Root,
+    endpoint: Endpoint<Sec>,
+    options: Options,
+    application: impl for<'scope> AsyncFnOnce(Client<'scope>),
+) {
     let scheduler = NativeScheduler::new().unwrap();
-    block_on(async {
+    let run = async {
         let lifetime = Cancellation::new();
         let options = Options {
             pool: base_pool::Options {
@@ -125,7 +144,11 @@ pub fn run_endpoint<Sec: SecurityFor<NativeScheduler> + 'static>(
         let (driven, ()) = finished.expect("the client and its driver did not finish within 15 s");
         driven.unwrap();
         assert_eq!(stats.pool_stats().total(), 0);
-    });
+    };
+    match root {
+        Root::Native => scheduler.block_on(run),
+        Root::Unbudgeted => block_on(run),
+    }
 }
 
 /// Run a client that never dials. Its driver is dropped without being polled.
