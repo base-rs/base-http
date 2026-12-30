@@ -26,7 +26,7 @@ use std::{
 
 use base_buffer::OwnedBuffer;
 use base_http::body::{BodyError, BufferList, End, ReadableBody, WritableBody};
-use base_scheduler::{Cancellation, Clock, TimeoutError};
+use base_scheduler::{Cancellation, Clock, TimeoutError, budget};
 use event_listener::EventListener;
 
 use crate::{
@@ -119,8 +119,16 @@ impl<I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'_, I, O, C>
             let mut running = pin!(application(&mut reader, &sender));
             let mut application = None;
             let mut written = None;
+            // Whether the writer goes first in the next poll: set by a poll
+            // in which it did not go first, and by whose application's
+            // return the scheduler's budget was spent.
+            let mut writer_first = false;
             poll_fn(|context| {
                 shared.enter(context.waker());
+                let went_first = mem::take(&mut writer_first);
+                if went_first {
+                    poll_writer(writer.as_mut(), &mut written, context);
+                }
                 loop {
                     if application.is_none()
                         && let Poll::Ready(result) = running.as_mut().poll(context)
@@ -131,12 +139,26 @@ impl<I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'_, I, O, C>
                             state.dirty = true;
                         });
                     }
-                    if written.is_none()
-                        && let Some(writing) = writer.as_mut().as_pin_mut()
-                        && let Poll::Ready(result) = writing.poll(context)
-                    {
-                        written = Some(result);
+                    // An application whose reads never wait, as from a peer
+                    // sending as fast as the transport allows, may spend the
+                    // budget in every poll, which would refuse the writer's
+                    // operations in each, its pongs and queued frames then
+                    // waiting for the peer to stop: so once the budget is spent
+                    // by the application's return, in a poll in which the
+                    // writer did not go first, the writer goes first in the
+                    // next. Not probing after the writer went first keeps a
+                    // writer that spends the budget itself, as on a batch whose
+                    // write spends a unit on each part it takes, from going
+                    // first in every poll until the batch is written, refusing
+                    // the application's reads in each: under such contention
+                    // the two go first in turn. Probing gives the unit back
+                    // while one remains; polling the writer first in every poll
+                    // instead cost 11–22% of an echoed or broadcast message's
+                    // instructions.
+                    if !went_first && budget::poll_proceed(context).is_pending() {
+                        writer_first = true;
                     }
+                    poll_writer(writer.as_mut(), &mut written, context);
                     if application.is_some() {
                         shared.leave();
                         return Poll::Ready(());
@@ -998,6 +1020,22 @@ impl<O: WritableBody> Drop for Writer<'_, O> {
                 state.dirty = true;
             });
         }
+    }
+}
+
+// Poll the run's writer, while it runs and has not finished, keeping its
+// result once it has.
+#[inline(always)]
+fn poll_writer<F: Future>(
+    writer: Pin<&mut Option<F>>,
+    written: &mut Option<F::Output>,
+    context: &mut Context<'_>,
+) {
+    if written.is_none()
+        && let Some(writing) = writer.as_pin_mut()
+        && let Poll::Ready(result) = writing.poll(context)
+    {
+        *written = Some(result);
     }
 }
 

@@ -42,9 +42,7 @@ impl<B: ReadableBody> Upload<'_, B> {
     /// any end it returned stay in the sink until they are written, the sink
     /// retains a write in progress, and a pending read consumes nothing. It
     /// returns `Pending` when the transport or the source makes it wait, and
-    /// when the sink gives way, once it has started
-    /// [`UNWAITED_WRITES`](crate::writable::UNWAITED_WRITES) writes without
-    /// waiting, before it drives the last of them.
+    /// when the scheduler's budget makes a write give way.
     async fn run(&mut self) -> Result<(), Halt> {
         loop {
             let writable = poll_fn(|cx| self.sink.poll_writable(cx, &self.cancellation)).await;
@@ -140,16 +138,20 @@ enum Uploaded {
 /// copy the head's result once more.
 ///
 /// Each poll polls the upload before the head, so the head is first polled
-/// once the upload waits, yields, ends or fails: the request's head went out
-/// only as the exchange opened, so a head polled sooner has rarely arrived,
-/// and polling it for nothing cost 4–6% of an HTTP/1 1 KiB or 64 KiB
-/// request's instructions. A server that answers before the request is complete
+/// once the upload waits, gives way, ends or fails: the request's head went
+/// out only as the exchange opened, so a head polled sooner has rarely
+/// arrived, and polling it for nothing cost 4–6% of an HTTP/1 1 KiB or
+/// 64 KiB request's instructions. The head is read under a budget of its
+/// own, so an upload that spent the scheduler's budget does not keep it
+/// from being read. A server that answers before the request is complete
 /// (RFC 9110 §7.5) is seen once its transport pushes back, as when it stops
 /// reading or closes the connection, and that ends the poll, which lets
 /// other tasks run. A transport that accepts every write at once, as from a
-/// server reading as fast as loopback allows, is seen when the upload
-/// yields, after [`UNWAITED_WRITES`](crate::writable::UNWAITED_WRITES)
-/// such writes. A request that should not
+/// server reading as fast as loopback allows, is seen once the scheduler's
+/// budget makes the upload give way, after
+/// [`BUDGET_COUNT`](base_scheduler::budget::BUDGET_COUNT) operations in a
+/// poll that completed at once; under an executor that sets no budget, such
+/// an upload goes on until it waits or ends. A request that should not
 /// send its body before the server agrees to take it asks with
 /// `Expect: 100-continue` (RFC 9110 §10.1.1). An HTTP/2 upload waits for the
 /// connection's driver to take each write, so its head is polled at each
@@ -389,11 +391,11 @@ impl<'scope> Client<'scope> {
             Uploaded::Partly => {
                 // A closed queue drops this work, whose sink abandons the
                 // exchange.
-                let _ = self.queue.push_work(Box::pin(async move {
+                let _ = self.queue.push_work(async move {
                     if upload.run().await.is_err() {
                         upload.stop();
                     }
-                }));
+                });
             }
             Uploaded::Whole => {}
             Uploaded::Failed => upload.stop(),

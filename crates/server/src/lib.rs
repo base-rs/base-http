@@ -29,14 +29,15 @@ use futures_util::{
     future::{Either, select},
     stream::{FuturesUnordered, StreamExt},
 };
+use pin_project_lite::pin_project;
 use std::{
     fmt,
     future::{Future, poll_fn},
     io,
     net::SocketAddr,
-    pin::pin,
+    pin::{Pin, pin},
     sync::Arc,
-    task::Poll,
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -1141,11 +1142,11 @@ where
             let socket = accepted.map_err(base_http1::Error::from)?;
             statistics.connections += 1;
             // A connection owns everything it uses but what outlives the parent, so a scope can run it as a task.
-            connections.push(parent.place(connection(
+            connections.push(parent.place(budgeted(connection(
                 socket,
                 connections_cancel.clone(),
                 connections_io.clone(),
-            ))?);
+            )))?);
         }
     }
     .await;
@@ -1190,6 +1191,49 @@ where
             Ok(statistics)
         }
         Err(error) => Err(error),
+    }
+}
+
+/// Poll `work` with a budget of the scheduler's of its own, as a task of its
+/// own would be. Connections placed in the server's own task are polled one
+/// after another in the order they woke, and one whose operations never wait
+/// spends its whole budget and wakes itself first, so without this it would
+/// spend the task's budget in every poll, and the connections polled after it
+/// would never complete an operation. Each still gives way once its own budget
+/// is spent, waking itself. Each of its polls also spends a unit of the server
+/// task's budget, and once those are spent it gives way without being polled,
+/// so that a poll of the server polls at most the budget's count of
+/// connections, each completing at most the budget's count of operations,
+/// rather than that count for every connection ready. The budget is
+/// base-scheduler's ([`base_scheduler::budget`]), which base-scheduler's own
+/// backends charge; the Tokio adapter's operations charge Tokio's instead,
+/// which this neither renews nor sees.
+fn budgeted<F: Future>(work: F) -> Budgeted<F> {
+    Budgeted { work }
+}
+
+pin_project! {
+    // A future polled as [`budgeted`] describes.
+    struct Budgeted<F> {
+        #[pin]
+        work: F,
+    }
+}
+
+impl<F: Future> Future for Budgeted<F> {
+    type Output = F::Output;
+
+    // A struct rather than an `async fn` around a `poll_fn`, which cost
+    // about 2% more of an HTTP/1 request's server instructions, and of a
+    // 16 MiB HTTP/2 download's.
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let Poll::Ready(unit) = base_scheduler::budget::poll_proceed(cx) else {
+            return Poll::Pending;
+        };
+        unit.made_progress();
+        let work = self.project().work;
+        base_scheduler::budget::budget(|| work.poll(cx))
     }
 }
 
@@ -1350,6 +1394,72 @@ impl From<base_http_protocol::NegotiationError> for Error {
 mod tests {
     use super::*;
     use std::{error::Error as _, io};
+
+    #[derive(Default)]
+    struct Wakes(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for Wakes {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    // Work that spends every unit of the budget it is polled with, and
+    // records how many it spent.
+    struct Spender<'a>(&'a std::sync::atomic::AtomicU32);
+
+    impl Future for Spender<'_> {
+        type Output = ();
+
+        fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+            let mut spent = 0;
+            while let Poll::Ready(unit) = base_scheduler::budget::poll_proceed(cx) {
+                unit.made_progress();
+                spent += 1;
+            }
+            self.0.store(spent, std::sync::atomic::Ordering::Relaxed);
+            Poll::Ready(())
+        }
+    }
+
+    #[test]
+    fn budgeted_work_has_a_budget_of_its_own_but_spends_a_unit_of_the_task_s() {
+        use base_scheduler::budget::{self, BUDGET_COUNT, Progress};
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicU32, Ordering},
+            },
+            task::{Context, Waker},
+        };
+        let wakes = Arc::new(Wakes::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        budget::budget(|| {
+            // Leave the task one unit.
+            for _ in 1..BUDGET_COUNT {
+                assert!(
+                    budget::poll_proceed(&mut cx)
+                        .map(Progress::made_progress)
+                        .is_ready()
+                );
+            }
+            // The work spends a whole budget of its own, and the task's last unit.
+            let spent = AtomicU32::new(u32::MAX);
+            assert!(pin!(budgeted(Spender(&spent))).poll(&mut cx).is_ready());
+            assert_eq!(spent.load(Ordering::Relaxed), BUDGET_COUNT);
+            // With the task's budget spent, work gives way unpolled, waking itself.
+            let woken = wakes.0.load(Ordering::Relaxed);
+            let unpolled = AtomicU32::new(u32::MAX);
+            assert!(
+                pin!(budgeted(Spender(&unpolled)))
+                    .poll(&mut cx)
+                    .is_pending()
+            );
+            assert_eq!(unpolled.load(Ordering::Relaxed), u32::MAX);
+            assert_eq!(wakes.0.load(Ordering::Relaxed), woken + 1);
+        });
+    }
 
     #[test]
     fn a_stall_at_the_limit_ends_at_seven_eighths_of_it_rounded_down() {

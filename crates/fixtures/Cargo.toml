@@ -15,9 +15,9 @@ base-http-client = { version = "0.8.0", path = "../client" }
 # Without the server's default `tracing` feature, so that testing the server without it builds no `tracing` either.
 base-http-server = { version = "0.8.0", path = "../server", default-features = false }
 base-buffer = "0.5"
-base-endpoint = { version = "0.8.0", features = ["tls"] }
-base-scheduler = "0.9.2"
-base-scheduler-native = "0.9.2"
+base-endpoint = { version = "0.9.0", features = ["tls", "aws-lc-rs"] }
+base-scheduler = "0.10.0"
+base-scheduler-native = "0.10.0"
 event-listener = "5.4.2"
 futures-lite = "2.6.1"
 rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs", "pem"] }

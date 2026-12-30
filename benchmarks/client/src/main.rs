@@ -661,6 +661,7 @@ fn main() -> Result<()> {
                 blocking_operation_queue_length_limit: 1023,
                 timer_capacity: 1024,
                 stall_rescue: true,
+                ..NativeOptions::default()
             })?);
             let worker = scheduler.clone();
             let task = scheduler.spawn(async move {
@@ -720,6 +721,7 @@ fn native_scheduler() -> Result<Arc<NativeScheduler>> {
         timer_capacity: 1024,
         // Keep stall rescue on, the default, so the benchmark measures what users get. base-scheduler suggests turning it off for benchmarks, but on the hello benchmark its monitor thread used no CPU ticks over about 1.1 million requests.
         stall_rescue: true,
+        ..NativeOptions::default()
     })?))
 }
 /// Run the base-connection implementation, which has no client and so no endpoint, on a native scheduler.

@@ -16,9 +16,9 @@ checksum = "0cf188803ea46b30f4e13296a0227ac19306de0408089fe6c90f6dd38f48cdc9"
 
 [[package]]
 name = "base-endpoint"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b29457752301c31ed08f1b28d322e413f5f086212a6d5d8a9014285a15b3fd8"
+checksum = "0b785a1c3dd9aea4bf6d52611d4a288e2c768b1f9faa5ab2567e8916d5086d87"
 dependencies = [
  "base-scheduler",
  "rustls-pki-types",
@@ -62,9 +62,9 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler"
-version = "0.9.2"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dff1ea976e51def7229d98be5c2ccdbdf7581a1abe6e781b4a6673cf4009ad69"
+checksum = "5e42358c896fa6c931017e0fea9922f7e9180542737293c78c5f7aff5cb6663e"
 dependencies = [
  "base-buffer",
 ]

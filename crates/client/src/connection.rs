@@ -834,7 +834,7 @@ impl<'scope, R: ReadableStream + 'scope, W: WritableStream + 'scope>
             // having answered that it closes the connection, closes it
             // (RFC 9112 §9.6), failing the write, or drains it, letting the
             // write finish.
-            let work = Box::pin(async move {
+            let work = async move {
                 let result = owner
                     .value
                     .as_mut()
@@ -852,7 +852,7 @@ impl<'scope, R: ReadableStream + 'scope, W: WritableStream + 'scope>
                     Err(error) => owner.report_error(error.into()),
                 }
                 // Failure/drop returns the poisoned writer through the guard.
-            });
+            };
             // An abandoned driver drops the work, whose guard abandons the output.
             let _ = queue.push_work(work);
             return;

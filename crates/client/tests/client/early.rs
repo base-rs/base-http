@@ -701,10 +701,10 @@ fn lockstep() -> Server {
 }
 
 // Wait for a `lockstep` server's report, and check that the client ended its
-// output within about the 128 writes, of 1 KiB and a few bytes of framing
-// each, after which output gives way: within `SEEN`, which is twice that,
-// so that it admits only the first give-way, and so well before the server
-// stops reading at `LIMIT`.
+// output within about the scheduler's budget of 128 operations in a poll,
+// writes of 1 KiB and a few bytes of framing each, after which output gives
+// way: within `SEEN`, which is twice that, so that it admits only the first
+// give-way, and so well before the server stops reading at `LIMIT`.
 async fn stopped_early(ending: &mpsc::Receiver<(usize, bool)>) {
     let mut received = None;
     until(|| {
@@ -721,12 +721,13 @@ async fn stopped_early(ending: &mpsc::Receiver<(usize, bool)>) {
     assert!(end && total < SEEN, "the server read {total} bytes");
 }
 
-// A server that reads the request as fast as the client writes it never
-// makes the client's writes wait, and the client still sees, within the 128
-// writes after which an upload yields, the response that stops the upload,
-// rather than writing until the body ends, which this one never does. The
-// server reads at most `LIMIT`, then closes the connection, so that a client
-// that misses the response fails the test rather than hanging it.
+// A server that reads the request as fast as the client writes it never makes
+// the client's writes wait, and the client still sees, within the scheduler's
+// budget of 128 operations in a poll, after which the upload gives way, the
+// response that stops the upload, rather than writing until the body ends,
+// which this one never does. The server reads at most `LIMIT`, then closes the
+// connection, so that a client that misses the response fails the test rather
+// than hanging it.
 #[test]
 fn a_response_that_closes_the_connection_stops_an_upload_that_never_waits() {
     let Server {
@@ -1039,6 +1040,175 @@ fn a_response_that_closes_the_connection_stops_a_write_that_waits() {
         assert!(received.unwrap() < data.len());
         assert_eq!(body_of(&mut response).await, b"rrrrr");
         drop(response);
+        until(|| client.pool_stats().total() == 0).await;
+        client.begin_close();
+    });
+    peer.join().unwrap();
+}
+
+// A server that answers at once, keeping the connection, with a head whose
+// body it sends only once it has read `BODY_AFTER` of the request, which it
+// reads as fast as the client writes it, until the client reports that it
+// read the response's body or `LIMIT` is read. It then closes the
+// connection, and reports whether the client read the body first.
+const BODY_AFTER: usize = 256 << 10;
+
+/// A server's address and thread, what it has read, and its report.
+type Answering = (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<()>,
+    Arc<AtomicUsize>,
+    mpsc::Receiver<(usize, bool)>,
+);
+
+fn answering_lockstep(got: Arc<AtomicBool>) -> Answering {
+    let read = Arc::new(AtomicUsize::new(0));
+    let counter = read.clone();
+    let (ended, ending) = mpsc::channel::<(usize, bool)>();
+    let (address, peer) = peer(move |listener| {
+        let _release = Release(read.clone());
+        let mut stream = accept(&listener);
+        head(&mut stream);
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+            .unwrap();
+        let mut data = vec![0; 1 << 16];
+        let mut total = stream.buffer().len();
+        stream.consume(total);
+        let mut sent = false;
+        let first = loop {
+            read.store(total, Ordering::SeqCst);
+            if got.load(Ordering::SeqCst) {
+                break true;
+            }
+            if total >= LIMIT {
+                break false;
+            }
+            if !sent && total >= BODY_AFTER {
+                stream.get_mut().write_all(b"rrrrr").unwrap();
+                sent = true;
+            }
+            match stream.get_mut().read(&mut data).unwrap() {
+                0 => break false,
+                size => total += size,
+            }
+        };
+        ended.send((total, first)).unwrap();
+        let _ = stream.get_mut().shutdown(Shutdown::Both);
+    });
+    (address, peer, counter, ending)
+}
+
+// Once the head arrives, the rest of the upload is the driver's. Against a
+// server that reads it as fast as it is written, it spends the scheduler's
+// budget in every poll of the driver, and a response body read in the same
+// task, after the driver, must still be read.
+#[test]
+fn a_response_body_read_after_the_driver_is_not_starved_by_an_upload_it_finishes() {
+    let got = Arc::new(AtomicBool::new(false));
+    let (address, peer, read, ending) = answering_lockstep(got.clone());
+    let closes = Arc::new(AtomicUsize::new(0));
+    let upload = Lockstep {
+        given: 0,
+        read,
+        closes: closes.clone(),
+    };
+    let scheduler = NativeScheduler::new().unwrap();
+    run(&scheduler, address, Options::default(), async |client| {
+        let request = Request::new(Method::POST, "/", upload);
+        let mut response = client.call(request, &Cancellation::never()).await.unwrap();
+        assert_eq!(body_of(&mut response).await, b"rrrrr");
+        got.store(true, Ordering::SeqCst);
+        drop(response);
+        let mut received = None;
+        until(|| {
+            received = match ending.try_recv() {
+                Err(mpsc::TryRecvError::Disconnected) => panic!("the server failed"),
+                result => result.ok(),
+            };
+            received.is_some()
+        })
+        .await;
+        let (total, first) = received.unwrap();
+        assert!(
+            first,
+            "the body was read only after the server read {total} bytes and closed"
+        );
+        until(|| client.pool_stats().total() == 0).await;
+        client.begin_close();
+    });
+    peer.join().unwrap();
+}
+
+// Two requests' uploads, each the driver's once its head arrives, against a
+// server that reads each as fast as it is written: when the first reaches
+// `LIMIT`, the server closes both connections and reports what it read of
+// the other.
+#[test]
+fn an_upload_the_driver_finishes_does_not_starve_another() {
+    let counters = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+    let (ended, ending) = mpsc::channel::<[usize; 2]>();
+    let served = counters.clone();
+    let (address, peer) = peer(move |listener| {
+        let _release = [Release(served[0].clone()), Release(served[1].clone())];
+        let done = Arc::new(AtomicBool::new(false));
+        let connections: Vec<_> = (0..2)
+            .map(|_| {
+                let mut stream = accept(&listener);
+                let index = usize::from(head(&mut stream).starts_with("POST /b "));
+                let read = served[index].clone();
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    stream
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                    let mut data = vec![0; 1 << 16];
+                    let mut total = stream.buffer().len();
+                    stream.consume(total);
+                    while !done.load(Ordering::SeqCst) && total < LIMIT {
+                        read.store(total, Ordering::SeqCst);
+                        match stream.get_mut().read(&mut data) {
+                            Ok(0) | Err(_) => break,
+                            Ok(size) => total += size,
+                        }
+                    }
+                    done.store(true, Ordering::SeqCst);
+                    total
+                })
+            })
+            .collect();
+        let totals: Vec<usize> = connections.into_iter().map(|c| c.join().unwrap()).collect();
+        ended.send([totals[0], totals[1]]).unwrap();
+    });
+    let uploads = counters.clone().map(|read| Lockstep {
+        given: 0,
+        read,
+        closes: Arc::new(AtomicUsize::new(0)),
+    });
+    let scheduler = NativeScheduler::new().unwrap();
+    run(&scheduler, address, Options::default(), async |client| {
+        let never = Cancellation::never();
+        let [a, b] = uploads;
+        let (a, b) = zip(
+            client.call(Request::new(Method::POST, "/a", a), &never),
+            client.call(Request::new(Method::POST, "/b", b), &never),
+        )
+        .await;
+        drop((a.unwrap(), b.unwrap()));
+        let mut received = None;
+        until(|| {
+            received = match ending.try_recv() {
+                Err(mpsc::TryRecvError::Disconnected) => panic!("the server failed"),
+                result => result.ok(),
+            };
+            received.is_some()
+        })
+        .await;
+        let totals = received.unwrap();
+        let least = totals.iter().min().unwrap();
+        assert!(*least >= LIMIT / 4, "the server read {totals:?}");
         until(|| client.pool_stats().total() == 0).await;
         client.begin_close();
     });
