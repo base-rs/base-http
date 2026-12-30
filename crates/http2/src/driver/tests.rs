@@ -2360,6 +2360,7 @@ fn frame_count(driver: &Driver, kind: FrameType, stream: StreamId) -> usize {
 }
 
 mod edges;
+mod room;
 mod switch;
 
 /// A client's driver against an origin made of the sans-I/O server.
@@ -2932,6 +2933,62 @@ mod client {
             }
             assert_eq!(driver.lock().room.len(), 1);
         });
+    }
+
+    // A send waiting its turn for room leaves the queue when dropped, and
+    // one whose stream the peer resets is woken to learn it, though its
+    // cancellation, `never`, cannot wake it.
+    #[test]
+    fn a_sender_waiting_for_room_leaves_the_queue_when_dropped_or_reset() {
+        let clock = TestClock::new();
+        let driver = driver(&clock);
+        let mut origin = Origin::new(Options::default());
+        let (mut reader, mut writer) = origin.pipes();
+        let never = Cancellation::never();
+        let mut idle = Context::from_waker(Waker::noop());
+        let post = request(Method::POST, "/");
+        let (first, second) = block_on(async {
+            let (first, _) = driver.open(&post, None, false, &never).await.unwrap();
+            let (second, _) = driver.open(&post, None, false, &never).await.unwrap();
+            (first, second)
+        });
+        // The origin reads the heads, which the writer takes.
+        let mut writing = pin!(driver.write(&mut writer, &never));
+        assert!(writing.as_mut().poll(&mut idle).is_pending());
+        origin.poll(&mut idle);
+        assert!(origin.requested(first) && origin.requested(second));
+        // All but a byte of the connection's credit takes the output past
+        // its limit, which the writer is not polled to take.
+        let mut buffer = BufferList::new();
+        buffer.extend(&[7; 65_534]);
+        block_on(driver.send(first, &mut buffer, None, &never)).unwrap();
+        assert!(driver.lock().connection.output().len() >= OUTPUT_SIZE_LIMIT);
+        buffer.extend(b"x");
+        {
+            let mut sending = pin!(driver.send(first, &mut buffer, None, &never));
+            assert!(sending.as_mut().poll(&mut idle).is_pending());
+            assert_eq!(driver.lock().room.len(), 1);
+        }
+        assert_eq!(driver.lock().room.len(), 0);
+        let count = Arc::new(WakeCount::default());
+        let waker = Waker::from(count.clone());
+        let mut context = Context::from_waker(&waker);
+        let mut data = BufferList::new();
+        data.extend(b"y");
+        let mut sending = pin!(driver.send(second, &mut data, None, &never));
+        assert!(sending.as_mut().poll(&mut context).is_pending());
+        assert_eq!(driver.lock().room.len(), 1);
+        origin.connection.cancel(second, ErrorCode::CANCEL);
+        origin.flush();
+        let mut input = StreamBuffer::new();
+        let mut reading = pin!(driver.read(&mut reader, &mut input, &clock, &never));
+        assert!(reading.as_mut().poll(&mut idle).is_pending());
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.lock().room.len(), 0);
+        assert!(matches!(
+            sending.as_mut().poll(&mut context),
+            Poll::Ready(Err(_))
+        ));
     }
 
     #[test]

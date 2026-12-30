@@ -6,7 +6,10 @@
 //! ways (RFC 9113 §8.5, RFC 8441 §5), the request body its input and a
 //! [`StreamOutput`] its output.
 
-use super::{Driver, Error, register, send::output_is_full};
+use super::{
+    Driver, Error, register,
+    room::{RoomWait, Wait},
+};
 use crate::{ErrorCode, SendError, frame::StreamId};
 use base_http::{
     ResponseMetadata,
@@ -64,17 +67,17 @@ impl Driver {
     // for the writer to write it.
     async fn output_room(&self, id: StreamId, cancellation: &Cancellation) -> Result<(), Error> {
         let mut cancelled = pin!(cancellation.cancelled());
+        let mut wait = RoomWait::new(self, id);
         poll_fn(|context| {
             if cancelled.as_mut().poll(context).is_ready() {
                 return Poll::Ready(Err(Error::Cancelled));
             }
             let mut state = self.lock();
-            state.check(id)?;
-            if output_is_full(&mut state) {
-                register(&mut state.room, context);
-                return Poll::Pending;
+            if let Err(error) = state.check(id) {
+                state.leave_room(id);
+                return wait.polled(Poll::Ready(Err(error)));
             }
-            Poll::Ready(Ok(()))
+            wait.polled(state.poll_room(id, Wait::Flush, context).map(Ok))
         })
         .await
     }
@@ -90,7 +93,10 @@ impl Driver {
 /// frames are in the connection's output when it returns, and the
 /// connection's writer is woken to write them. `flush` waits until that
 /// output has room; once the output has ended in order it returns at once,
-/// as HTTP/1's switched output does once a write has ended it.
+/// as HTTP/1's switched output does once a write has ended it. A write or
+/// flush woken for its turn at the output's room is to be polled, or
+/// dropped: until it is, the connection's other senders waiting for room
+/// may wait for it, until the writer next takes the output.
 #[derive(Debug)]
 pub struct StreamOutput<'d> {
     driver: &'d Driver,

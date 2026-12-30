@@ -4,7 +4,11 @@
 //! Sending a stream's messages: heads at once, and bodies a frame at a
 //! time as credit and the output's room allow.
 
-use super::{Driver, Error, OUTPUT_SIZE_LIMIT, State, register, set_waker};
+use super::{
+    Driver, Error, OUTPUT_SIZE_LIMIT, State,
+    room::{RoomWait, Wait},
+    set_waker,
+};
 use crate::{ErrorCode, SendError, frame::StreamId};
 use base_http::{
     Response,
@@ -23,6 +27,10 @@ impl Driver {
     /// trailers. Once the head is sent, a body that fails, or a send that is
     /// cancelled, resets the stream; only a body that ends ends the stream.
     /// A response refused before its head leaves the stream to `finish`.
+    ///
+    /// A send woken for its turn at the output's room is to be polled, or
+    /// dropped: until it is, the connection's other senders waiting for
+    /// room may wait for it, until the writer next takes the output.
     pub async fn send_response<B: ReadableBody>(
         &self,
         id: StreamId,
@@ -121,7 +129,10 @@ impl Driver {
                 };
                 continue;
             }
-            let limit = self.writable(id, cancellation).await?;
+            let limit = match self.writable_now(id, cancellation) {
+                Some(limit) => limit,
+                None => self.writable(id, cancellation).await?,
+            };
             if limit == 0 {
                 // The declared size is sent: only the end may follow, which
                 // a read of one byte finds without a read at 0 spinning.
@@ -265,6 +276,27 @@ impl Driver {
         Ok(result?)
     }
 
+    // How much `id` may send at once, when it is not cancelled, has credit,
+    // and finds room in the output that no other sender waits for, as most
+    // frames do: `writable`'s ready case, without its wait. `None` changes
+    // nothing, and leaves every other case to `writable`.
+    #[inline(always)]
+    fn writable_now(&self, id: StreamId, cancellation: &Cancellation) -> Option<usize> {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        let mut state = self.lock();
+        if !state.has_free_room() || state.check(id).is_err() {
+            return None;
+        }
+        let capacity = state.connection.send_capacity(id);
+        if capacity == 0 {
+            return None;
+        }
+        let frame_size = state.connection.remote_settings().frame_size_limit as usize;
+        Some(capacity.min(frame_size))
+    }
+
     // Wait until `id` may send data, returning how much: some credit and
     // room in the output, or only its end when its declared size is sent.
     pub(super) async fn writable(
@@ -273,11 +305,12 @@ impl Driver {
         cancellation: &Cancellation,
     ) -> Result<usize, Error> {
         let mut cancelled = pin!(cancellation.cancelled());
+        let mut wait = RoomWait::new(self, id);
         poll_fn(|context| {
             if cancelled.as_mut().poll(context).is_ready() {
                 return Poll::Ready(Err(Error::Cancelled));
             }
-            poll_writable(&mut self.lock(), id, context)
+            wait.polled(poll_writable(&mut self.lock(), id, context))
         })
         .await
     }
@@ -296,10 +329,14 @@ pub(super) fn poll_writable(
     context: &mut Context<'_>,
 ) -> Poll<Result<usize, Error>> {
     if let Err(error) = state.check(id) {
+        state.leave_room(id);
         return Poll::Ready(Err(error));
     }
     let capacity = state.connection.send_capacity(id);
     if capacity == 0 {
+        // Waiting for credit, not for room, which a turn it was woken for
+        // passes to the next sender.
+        state.leave_room(id);
         if state.connection.send_remaining(id) == Some(0) {
             return Poll::Ready(Ok(0));
         }
@@ -311,10 +348,7 @@ pub(super) fn poll_writable(
         set_waker(&mut entry.sender, context);
         return Poll::Pending;
     }
-    if output_is_full(state) {
-        register(&mut state.room, context);
-        return Poll::Pending;
-    }
+    std::task::ready!(state.poll_room(id, Wait::Send, context));
     let frame_size = state.connection.remote_settings().frame_size_limit as usize;
     Poll::Ready(Ok(capacity.min(frame_size)))
 }

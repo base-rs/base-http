@@ -352,6 +352,9 @@ impl<'r, R: ReadableBody + ?Sized> ReadableBody for &'r mut R {
 /// A body producer, written from buffers with backpressure.
 /// Normal closure preserves accepted data; failure abandons unfinished output.
 /// Flushing exposes accepted data to the consumer, without promising peer receipt.
+/// A write or flush that waits may share its transport with others, as an HTTP/2
+/// stream shares its connection's output: one that is woken is to be polled again,
+/// or dropped, since until it is it may hold back the others.
 pub trait WritableBody: Send {
     type Error: std::error::Error + Send + Sync + 'static;
 
