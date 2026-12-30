@@ -2899,6 +2899,154 @@ fn credit_below_half_a_window_waits() {
     });
 }
 
+const CONNECT: &[(&str, &str)] = &[(":method", "CONNECT"), (":authority", "example.com:443")];
+
+#[test]
+fn a_server_switches_only_a_connect_and_only_with_a_2xx() {
+    let options = Options {
+        connect_protocol: true,
+        ..Options::default()
+    };
+    let extended: &[(&str, &str)] = &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "/chat"),
+    ];
+    both(Role::Server, options, |test| {
+        server(test);
+        let mut peer = Peer::new();
+        let mut bytes = peer.headers(1, REQUEST, false);
+        bytes.extend(peer.headers(3, CONNECT, false));
+        bytes.extend(peer.headers(5, extended, false));
+        test.feed(&bytes).unwrap();
+        test.events();
+        let ok = ResponseMetadata::new(Status::OK);
+        let refused = |reason| Err(SendError::Invalid(reason));
+        // Only a CONNECT switches, and only with a 2xx, without a declared
+        // length; each refusal leaves the stream to answer otherwise.
+        assert_eq!(
+            test.connection.switch(S1, &ok),
+            refused("switch on a request other than CONNECT")
+        );
+        let not_found = ResponseMetadata::new(Status::NOT_FOUND);
+        assert_eq!(
+            test.connection.switch(S3, &not_found),
+            refused("switch with a status other than 2xx")
+        );
+        let switching = ResponseMetadata::new(Status::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            test.connection.switch(S3, &switching),
+            refused("101 response")
+        );
+        let mut declared = ok.clone();
+        declared.fields.add("content-length", "5").unwrap();
+        assert_eq!(
+            test.connection.switch(S3, &declared),
+            refused("content-length on a switch")
+        );
+        assert!(test.take_output().is_empty());
+        assert!(test.connection.is_awaiting_head(S3));
+        // A 2xx switches a classic CONNECT, and its head neither ends the
+        // stream nor declares a length, even when the metadata does.
+        let mut sized = ok.clone();
+        sized.content_length = Some(5);
+        test.connection.switch(S3, &sized).unwrap();
+        // A 101 accepting an extended CONNECT's protocol goes as a 200
+        // (RFC 8441 §5).
+        let mut accepted = switching.clone();
+        accepted.protocol = Some(Protocol::new("websocket").unwrap());
+        test.connection.switch(S5, &accepted).unwrap();
+        let output = test.take_output();
+        assert_eq!(output.len(), 2);
+        for frame in &output {
+            assert_eq!(frame.kind, FrameType::HEADERS);
+            assert!(!frame.flags.contains(Flags::END_STREAM));
+            assert_eq!(
+                peer.decode(&frame.payload),
+                [(":status".into(), "200".into())]
+            );
+        }
+        assert!(!test.connection.is_awaiting_head(S3));
+        assert!(test.connection.is_switched_open(S3));
+        // The peer's END_STREAM leaves the stream open only for sending,
+        // and no longer receiving.
+        test.feed(&data(3, b"", true)).unwrap();
+        assert!(test.take_output().is_empty());
+        assert!(!test.connection.is_switched_open(S3));
+        assert!(test.connection.is_sending(S3));
+        // A switched stream is not switched again, and an unknown one is
+        // closed.
+        assert_eq!(test.connection.switch(S3, &ok), Err(SendError::Closed));
+        assert_eq!(
+            test.connection.switch(StreamId::new(7), &ok),
+            Err(SendError::Closed)
+        );
+        assert!(!test.connection.is_switched_open(S1));
+        format!("{:?}", test.events())
+    });
+}
+
+#[test]
+fn a_switched_stream_s_abandoned_input_returns_its_credit_and_awaits_its_end() {
+    let options = Options {
+        stream_window_size: 65_535,
+        connection_window_size: 65_535,
+        ..Options::default()
+    };
+    both(Role::Server, options, |test| {
+        server(test);
+        let mut peer = Peer::new();
+        let mut bytes = peer.headers(1, CONNECT, false);
+        bytes.extend(data(1, &[1; 10000], false));
+        test.feed(&bytes).unwrap();
+        test.events();
+        test.connection
+            .switch(S1, &ResponseMetadata::new(Status::OK))
+            .unwrap();
+        test.take_output();
+        test.connection.release(S1, 10000);
+        test.connection.abandon(S1);
+        // The discarded data returns the stream's credit as well as the
+        // connection's, once half of each window has been read.
+        let mut bytes = data(1, &[2; 16000], false);
+        bytes.extend(data(1, &[2; 16000], false));
+        test.feed(&bytes).unwrap();
+        assert!(test.events().is_empty());
+        let output = test.take_output();
+        let mut updates: Vec<_> = output
+            .iter()
+            .map(|frame| (frame.kind, frame.stream, frame.word()))
+            .collect();
+        updates.sort_by_key(|&(_, stream, _)| stream);
+        assert_eq!(
+            updates,
+            [
+                (FrameType::WINDOW_UPDATE, 0, 42000),
+                (FrameType::WINDOW_UPDATE, 1, 42000)
+            ]
+        );
+        // Ending the output does not reset the stream, which still awaits
+        // its peer's end.
+        test.connection
+            .send_data_exact(S1, 0, true, |_, _| true)
+            .unwrap();
+        let output = test.take_output();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].kind, FrameType::DATA);
+        assert!(output[0].flags.contains(Flags::END_STREAM));
+        assert!(test.connection.is_switched_open(S1));
+        assert!(!test.connection.is_idle());
+        // The peer's end closes it, without a reset.
+        test.feed(&data(1, b"bye", true)).unwrap();
+        assert!(test.take_output().is_empty());
+        assert!(!test.connection.is_switched_open(S1));
+        assert!(test.connection.is_idle());
+        format!("{:?}", test.events())
+    });
+}
+
 #[test]
 fn abandoned_input_is_discarded_and_reset_once_the_response_is_complete() {
     let options = Options {

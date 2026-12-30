@@ -25,6 +25,8 @@ use std::{
 
 use crate::support::{listener, scheduler};
 
+mod switched;
+
 /// Paths: `/` greets, `/echo` echoes the body once read, `/hints` sends two
 /// 103s first, `/fail` fails, `/wait` waits until it is dropped and `/slow` for
 /// `release`. `/stream` streams a body longer than any window, and `/broken`
@@ -32,7 +34,8 @@ use crate::support::{listener, scheduler};
 /// keeps its exchange's interim sender, which `/stale` then sends with.
 /// `/replace` replaces its whole context, `/swap` swaps it with one of its own
 /// and `/finish` finishes its interim responses; `/peer` sends a 103 and
-/// answers with the peer's address.
+/// answers with the peer's address. `/invalid` answers with a head HTTP/2
+/// cannot carry.
 #[derive(Clone)]
 struct Demo {
     cancelled: Arc<Mutex<Vec<String>>>,
@@ -82,6 +85,11 @@ impl<'h> Handler<'h, ServerContext> for Demo {
             _guard: Some(Dropped(self.cancelled.clone(), path.clone())),
         };
         let body = match path.as_str() {
+            "/invalid" => {
+                let mut response = Response::new(Status::OK, Generated::from(b"no".to_vec()));
+                response.fields.add("connection", "close").unwrap();
+                return Ok(response);
+            }
             "/stream" => return Ok(Response::new(Status::OK, generated(64 << 20, false))),
             "/broken" => return Ok(Response::new(Status::OK, generated(100, true))),
             "/echo" => {
@@ -279,11 +287,14 @@ fn http2(plaintext: Plaintext) -> Options {
 
 // Serve one connection with `handler`, while `peer` runs on its own thread
 // with the server's cancellation.
-fn serve<T: Send + 'static>(
-    handler: Demo,
+fn serve<H, T: Send + 'static>(
+    handler: H,
     options: Options,
     peer: impl FnOnce(TcpStream, Cancellation) -> T + Send + 'static,
-) -> (Result<u64, Error>, T) {
+) -> (Result<u64, Error>, T)
+where
+    H: for<'h> Handler<'h, ServerContext>,
+{
     let scheduler = scheduler();
     let result = block_on(async {
         let (listener, address) = listener(&scheduler).await;

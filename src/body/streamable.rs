@@ -25,9 +25,9 @@ use std::future::Future;
 /// streaming body with the connection's stream, but lent for the call, so
 /// work the body places cannot keep it. The request body's reads, and those
 /// of anything wrapping it, then fail, unless it was closed, when they end.
-/// Over HTTP/2 and HTTP/3 no input will be given, and the request body
-/// will be the input; their servers don't stream a body yet, and the HTTP/2
-/// server reads it.
+/// Over HTTP/2 no input is given, and the request body is the input: the
+/// stream's DATA, as the output is, once a 2xx answers a CONNECT, classic or
+/// extended (RFC 8441 §5). HTTP/3's server will do the same.
 pub trait Streamable: Send {
     /// Stream the switched exchange from `input` to `output`, both lent for
     /// the call. The body ends `output` with [`WritableBody::close_write`]
@@ -35,7 +35,8 @@ pub trait Streamable: Send {
     ///
     /// `input` is the connection's own over HTTP/1, with what it read past
     /// the head; `None` leaves the request body the switched input, as it
-    /// will over HTTP/2 and HTTP/3, whose streams share their connection.
+    /// does over HTTP/2, and will over HTTP/3, whose streams share their
+    /// connection.
     ///
     /// `parent` is the connection's: work the body places runs in its own
     /// future when the server was given the scheduler, and as a task of the

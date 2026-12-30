@@ -11,10 +11,13 @@ use crate::{
 };
 use base_buffer::StreamBuffer;
 use base_endpoint::stream::{ReadableStream, WritableStream};
-use base_http::{InterimRelay, Response, Scheme, Status, body::EmptyBody};
+use base_http::{
+    InterimRelay, Response, Scheme, Status,
+    body::{EmptyBody, End, ReadableBody, Streamable},
+};
 use base_http_protocol::ProtocolError;
-use base_http2::{Driver, Incoming, Role};
-use base_scheduler::{Cancellation, Clock, OperationError, TimeoutError};
+use base_http2::{Driver, ErrorCode, Incoming, Role, StreamOutput, frame::StreamId};
+use base_scheduler::{Cancellation, Clock, OperationError, Parent, TimeoutError};
 use std::{
     future::poll_fn,
     io,
@@ -113,8 +116,10 @@ impl<R: ReadableStream + Send, W: WritableStream> Http2Connection<R, W> {
 
     /// Serve the connection's streams until it ends, then retire both
     /// directions. A graceful stop drains the connection: its streams
-    /// complete, and no more are accepted.
-    pub(crate) async fn serve<'scope, H, C>(
+    /// complete, and no more are accepted. A switched stream's streamable is
+    /// given `parent`, the connection's, as over HTTP/1.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn serve<'scope, H, C, P>(
         mut self,
         handler: &H,
         peer: &Arc<Peer>,
@@ -122,11 +127,14 @@ impl<R: ReadableStream + Send, W: WritableStream> Http2Connection<R, W> {
         progress: &mut Progress,
         scheme: &Scheme,
         clock: &C,
+        parent: P,
     ) -> Result<(), Error>
     where
         R: 'scope,
         H: Handler<'scope, ServerContext>,
         C: Clock,
+        P: Parent<'scope> + 'scope,
+        P::Scheduler: Clock + Sync,
     {
         let Signals { stop, io } = signals;
         let driver = Driver::new(Role::Server, self.options.clone(), clock.now(), io);
@@ -164,7 +172,15 @@ impl<R: ReadableStream + Send, W: WritableStream> Http2Connection<R, W> {
                         read = Some(result);
                     }
                     exchanges.poll(context, |worker| {
-                        work(worker, &driver, handler, peer, scheme, &answered_count)
+                        let connection = Serving {
+                            driver: &driver,
+                            peer,
+                            scheme,
+                            answered_count: &answered_count,
+                            clock,
+                            close_time: *close_time,
+                        };
+                        work(worker, connection, handler, parent)
                     });
                     progress.requests += answered_count.load(Ordering::Relaxed) as u64;
                     answered_count.store(0, Ordering::Relaxed);
@@ -213,19 +229,36 @@ impl<R: ReadableStream + Send, W: WritableStream> Http2Connection<R, W> {
     }
 }
 
+/// What a connection's workers share.
+struct Serving<'c, C> {
+    driver: &'c Driver,
+    peer: &'c Arc<Peer>,
+    scheme: &'c Scheme,
+    // The responses sent whole.
+    answered_count: &'c AtomicUsize,
+    clock: &'c C,
+    close_time: Duration,
+}
+
 /// A worker: accept a stream and run its exchange, the handler then its
 /// response, until the connection accepts no more. The exchange runs within
 /// the worker's own state, so that what it accepts moves least. Its relay and
 /// its context outlive each exchange, as HTTP/1's do a connection's, and the
 /// context is renewed for each.
-async fn work<'scope, H: Handler<'scope, ServerContext>>(
-    worker: Worker,
-    driver: &Driver,
-    handler: &H,
-    peer: &Arc<Peer>,
-    scheme: &Scheme,
-    answered_count: &AtomicUsize,
-) {
+async fn work<'scope, H, C, P>(worker: Worker, connection: Serving<'_, C>, handler: &H, parent: P)
+where
+    H: Handler<'scope, ServerContext>,
+    C: Clock,
+    P: Parent<'scope> + 'scope,
+    P::Scheduler: Clock + Sync,
+{
+    let Serving {
+        driver,
+        peer,
+        scheme,
+        answered_count,
+        ..
+    } = connection;
     let relay = InterimRelay::default();
     let mut context = ServerContext::new(peer.clone(), relay.sender());
     while let Some(Incoming {
@@ -238,7 +271,7 @@ async fn work<'scope, H: Handler<'scope, ServerContext>>(
             .metadata
             .scheme
             .get_or_insert_with(|| scheme.clone());
-        let result = {
+        let mut result = {
             context.renew(peer, &relay);
             let mut called = pin!(handler.call(request, &mut context, &cancellation));
             let mut next = pin!(relay.next());
@@ -263,16 +296,42 @@ async fn work<'scope, H: Handler<'scope, ServerContext>>(
             relay.finish();
             result
         };
+        // The streamable is taken through a borrow of the result, where the
+        // response lies, rather than through a mutable binding of the
+        // response: borrowing such a binding was found to give it a slot of
+        // its own, and so a copy of the response, before the response is
+        // sent.
+        let streamable = match &mut result {
+            Ok(Ok(response)) => response.body.take_streamable(),
+            _ => None,
+        };
         let answered = match result {
-            Ok(Ok(response)) => driver
-                .send_response(stream, response, &cancellation)
-                .await
-                .is_ok(),
+            Ok(Ok(response)) => match streamable {
+                Some(streamable) => {
+                    switch(
+                        &connection,
+                        stream,
+                        response,
+                        streamable,
+                        parent,
+                        &cancellation,
+                    )
+                    .await
+                }
+                None => {
+                    let sent = driver.send_response(stream, response, &cancellation).await;
+                    // A head the driver refused, before any of it was sent,
+                    // is answered as a handler's failure is.
+                    if sent.is_err() && driver.is_unanswered(stream) {
+                        fail(driver, stream, &cancellation).await;
+                    }
+                    sent.is_ok()
+                }
+            },
             // No final head has been sent, so the peer can still learn of the
             // failure; the connection's other streams go on.
             Ok(Err(_)) => {
-                let response = Response::new(Status::INTERNAL_SERVER_ERROR, EmptyBody);
-                let _ = driver.send_response(stream, response, &cancellation).await;
+                fail(driver, stream, &cancellation).await;
                 false
             }
             Err(_) => false,
@@ -286,4 +345,68 @@ async fn work<'scope, H: Handler<'scope, ServerContext>>(
             );
         }
     }
+}
+
+// Answer a stream with a 500, which a stream already answered or reset
+// refuses.
+async fn fail(driver: &Driver, stream: StreamId, cancellation: &Cancellation) {
+    let response = Response::new(Status::INTERNAL_SERVER_ERROR, EmptyBody);
+    let _ = driver.send_response(stream, response, cancellation).await;
+}
+
+/// Run a switched exchange: the response's head, a 2xx to a CONNECT, then
+/// its streamable, given the request body as its input and the stream's
+/// output, polled in the worker, which is the stream's own future, until it
+/// finishes. Returns whether it finished. A streamable on a response that
+/// does not switch, such as a 2xx to another method or a 101 to a GET, or
+/// one whose head the driver refuses, is answered with a 500 instead, as
+/// `design/duplex.md` requires. One that fails resets the stream with
+/// `INTERNAL_ERROR`. Once the streamable has finished and the output has
+/// ended, the peer's END_STREAM is awaited within the close time, so that
+/// the switched connection closes in order (RFC 8441 §5); a peer that does
+/// not end it by then is reset with `CANCEL` when the stream finishes.
+async fn switch<'scope, B, S, C, P>(
+    connection: &Serving<'_, C>,
+    stream: StreamId,
+    response: Response<B>,
+    streamable: S,
+    parent: P,
+    cancellation: &Cancellation,
+) -> bool
+where
+    B: ReadableBody,
+    S: Streamable,
+    C: Clock,
+    P: Parent<'scope> + 'scope,
+    P::Scheduler: Clock + Sync,
+{
+    let driver = connection.driver;
+    if driver.send_head(stream, &response.metadata).is_err() {
+        drop(streamable);
+        drop(response);
+        fail(driver, stream, cancellation).await;
+        return false;
+    }
+    let output = StreamOutput::new(driver, stream);
+    let streamed = streamable
+        .stream(None::<EmptyBody>, output, parent, cancellation)
+        .await;
+    drop(response);
+    if streamed.is_err() {
+        // An exchange is cancelled only once its stream is reset or closed,
+        // or its connection has ended, so a cancelled session's reset sends
+        // nothing.
+        driver.reset_stream(stream, ErrorCode::INTERNAL_ERROR);
+        return false;
+    }
+    // The server ends an output the streamable did not; one already ended
+    // or reset has nothing to end.
+    let _ = driver.send_end(stream, End::default());
+    within_close_time(
+        connection.clock,
+        connection.close_time,
+        poll_fn(|context| driver.poll_remote_end(stream, context)),
+    )
+    .await;
+    true
 }

@@ -1942,6 +1942,7 @@ fn frame_count(driver: &Driver, kind: FrameType, stream: StreamId) -> usize {
 }
 
 mod edges;
+mod switch;
 
 /// A client's driver against an origin made of the sans-I/O server.
 mod client {
