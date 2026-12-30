@@ -68,14 +68,15 @@ const OUTPUT_SIZE_LIMIT: usize = 64 << 10;
 /// rather than copied. It does not follow a raised `frame_size_limit`:
 /// base-buffer shares a piece of a slot only when it is at least about half
 /// of it, so slots of more than 32 KiB would copy the 16 KiB payloads most
-/// peers send, and a larger frame is read into storage from the heap
-/// instead.
+/// peers send, and a larger frame is read into a slot of the input's
+/// second pool, or storage from the heap, instead.
 const INPUT_SLOT_SIZE: usize = 20 << 10;
 
 /// The largest frame payload, in `SETTINGS_MAX_FRAME_SIZE`'s measure, that
 /// is read to its end and the next header in room reserved as its header
-/// arrives: a frame larger than a slot then takes one heap block rather than
-/// one that grows as the frame comes, whose payload may be copied. It is
+/// arrives: a frame larger than a slot then takes a slot of the input's
+/// second pool, or one heap block, rather than storage that grows as the
+/// frame comes, whose payload may be copied. It is
 /// reserved so only while the input's storage is no larger than twice its
 /// payload. From a slot or a block others hold, its payload is then about
 /// half of the block or more and shared from it, and what a header commits
@@ -98,6 +99,20 @@ const UNREAD_SIZE_LIMIT: usize = 16 * frame::INITIAL_FRAME_SIZE_LIMIT as usize;
 /// being read; and one the pool keeps free, so that payloads are shared
 /// rather than copied.
 const INPUT_SLOT_COUNT: usize = UNREAD_SIZE_LIMIT / frame::INITIAL_FRAME_SIZE_LIMIT as usize + 2;
+
+/// The size of each slot of the input's second pool, which it takes its
+/// storage from while it reads a frame larger than a slot whose payload is
+/// at least half of one of these, while the pool has two slots free, so
+/// that the payload is shared with the application: room for a frame of
+/// the largest payload read in reserved room, its header, and the next
+/// frame's header, read with it. A frame whose payload is smaller is read
+/// into a heap block of at most 64 KiB, whose pieces are shared too.
+const LARGE_SLOT_SIZE: usize = RESERVED_FRAME_SIZE_LIMIT + 2 * frame::HEADER_SIZE;
+
+/// The slots in the input's second pool, a slab of about 384 KiB, counted as
+/// the first pool's are: one for each such frame the unread limit admits,
+/// one for the frame being read, and one the pool keeps free.
+const LARGE_SLOT_COUNT: usize = UNREAD_SIZE_LIMIT / RESERVED_FRAME_SIZE_LIMIT + 2;
 
 /// A read of at least this many bytes gives the input its pool, and puts off
 /// its return to the heap.
@@ -245,15 +260,22 @@ struct Probe {
     deferral_count: usize,
     release_count: usize,
     hold_count: usize,
+    // The first pools dropped, and the second.
     drop_count: usize,
+    large_drop_count: usize,
     read_count: usize,
     yield_count: usize,
     largest_storage_size: usize,
     // Reads after which the input, reading into its pool, held more of a
     // frame than its header, which moves on when its slot fills.
     partial_count: usize,
-    // The largest storage the input held while its pool had a slot out.
+    // The largest storage the input held while a pool had a slot out.
     largest_pooled_storage_size: usize,
+    // The second pools built, for frames larger than a slot.
+    large_pool_count: usize,
+    // Reads into the second pool after which it had no slot free, so that
+    // the payloads read would be copied when taken.
+    exhausted_read_count: usize,
     // The size of the input's storage after its last return to the heap.
     released_storage_size: usize,
 }
@@ -417,17 +439,21 @@ impl Driver {
     /// copied otherwise.
     /// While the input reads into its pool, a frame of at least half a slot,
     /// and with a payload of at most 64 KiB, is read to its end and the next
-    /// frame's header, with that room reserved first, so that a slot, or a
-    /// heap block for a frame larger than a slot, ends where a frame does
-    /// and only the header moves on to the next. Otherwise, while the frame
-    /// the input holds the start of fits a slot, a read fills at most the
-    /// room left in a slot after it, so that the frame and the read share
-    /// one. While more than 256 KiB of DATA wait unread, the reader lets the
+    /// frame's header, with that room reserved first, so that its storage
+    /// ends where the frame does and only the header moves on to the next:
+    /// a slot; for a frame larger than a slot whose payload is at least half
+    /// of 64 KiB and two headers, a slot of that size from a second pool
+    /// while it has two slots free, of six such slots, built when the first
+    /// such frame comes; and for one smaller, a heap block. Otherwise, while
+    /// the frame the input holds the start of fits a slot, a read fills at
+    /// most the room left in a slot after it, so that the frame and the read
+    /// share one. While more than 256 KiB of DATA wait unread, the reader lets the
     /// application run after each read before it reads again, so that the
     /// payloads its handlers read release their slots.
     /// Once no read of 8 KiB or more has come for 250 ms, the input returns
-    /// to the heap; the pool is kept, and used again by the next such read,
-    /// until the application holds none of its slots, when it is dropped.
+    /// to the heap; each pool is kept, and used again by the next read into
+    /// it, until the application holds none of its slots, when it is
+    /// dropped.
     pub async fn read<R: ReadableStream, C: Clock>(
         &self,
         reader: &mut R,
@@ -470,6 +496,10 @@ impl Driver {
         let mut read_at = clock.now();
         // Whether room is reserved for a frame read to its end.
         let mut reserved = false;
+        // The second pool, while the input reads into it or the application
+        // holds any of its slots, and whether the input reads into it.
+        let mut large = None;
+        let mut in_large = false;
         loop {
             let step = {
                 // The data begins with the frame's header, once `receive`
@@ -480,29 +510,53 @@ impl Driver {
                 // and its next frame does not start there: the start would
                 // move to a fresh slot, copied, while the payload holds this
                 // one. A frame larger than a slot, up to the reservation
-                // limit, is read so into one heap block, while the input's
-                // storage is a slot or a block no larger than twice its
-                // payload: base-buffer moves held heap storage to storage as
-                // large, so that from a larger block the payload would be
-                // copied and the block committed ahead of its bytes. Otherwise
-                // a partial frame that fits a slot and the read
-                // after it share one, rather than moving to larger storage,
-                // whose pieces are copied; a frame larger than a slot, or a
-                // preface, is read without the limit. The limit is kept above
-                // 0, which would read as the end of input, should that ever
-                // not hold.
+                // limit, is read so into one slot of the second pool if its
+                // payload is at least half of one, as below, and into one
+                // heap block if it is smaller, while the input's storage is a
+                // slot or a block no larger than twice its payload:
+                // base-buffer moves held heap storage to storage as large, so
+                // that from a larger block the payload would be copied and
+                // the block committed ahead of its bytes. Otherwise a partial frame that fits a
+                // slot and the read after it share one, rather than moving to
+                // larger storage, whose pieces are copied; a frame larger than
+                // a slot, or a preface, is read without the limit. The limit
+                // is kept above 0, which would read as the end of input,
+                // should that ever not hold.
                 let frame_size = match input.data() {
                     [high, middle, low, ..] => {
                         frame::HEADER_SIZE + u32::from_be_bytes([0, *high, *middle, *low]) as usize
                     }
                     _ => 0,
                 };
-                let limit = if pooled
+                let reserving = pooled
                     && frame_size * 2 >= INPUT_SLOT_SIZE
                     && frame_size <= frame::HEADER_SIZE + RESERVED_FRAME_SIZE_LIMIT
                     && (frame_size + frame::HEADER_SIZE <= INPUT_SLOT_SIZE
-                        || input.capacity() <= 2 * (frame_size - frame::HEADER_SIZE))
-                {
+                        || input.capacity() <= 2 * (frame_size - frame::HEADER_SIZE));
+                // While the second pool has fewer than two slots free, as
+                // while the application keeps payloads in the others, the
+                // input takes no new slot of it, since a payload read into
+                // the last free one would be copied when taken: a frame is
+                // read into the storage the input has if nothing else holds
+                // it and it fits the frame, and into a heap block otherwise,
+                // as before the pool.
+                let large_frame = reserving
+                    && frame_size + frame::HEADER_SIZE > INPUT_SLOT_SIZE
+                    && (frame_size - frame::HEADER_SIZE) * 2 >= LARGE_SLOT_SIZE
+                    && large
+                        .as_ref()
+                        .is_none_or(|large: &SlotPool| large.available_count() >= 2);
+                if large_frame != in_large {
+                    in_large = large_frame;
+                    if in_large {
+                        #[cfg(test)]
+                        self.note(|probe| probe.large_pool_count += usize::from(large.is_none()));
+                        Self::take_pool(input, &mut large, LARGE_SLOT_COUNT, LARGE_SLOT_SIZE);
+                    } else {
+                        Self::take_pool(input, &mut pool, INPUT_SLOT_COUNT, INPUT_SLOT_SIZE);
+                    }
+                }
+                let limit = if reserving {
                     let room = (frame_size + frame::HEADER_SIZE)
                         .saturating_sub(input.len())
                         .max(1);
@@ -590,6 +644,10 @@ impl Driver {
                             } else {
                                 Self::return_to_heap(input);
                                 pooled = false;
+                                // The next turn must not give the input, now on the
+                                // heap, the first pool, which would build one after
+                                // it was dropped, unseen.
+                                in_large = false;
                                 #[cfg(test)]
                                 self.note(|probe| {
                                     probe.release_count += 1;
@@ -598,19 +656,32 @@ impl Driver {
                             }
                         }
                         // A pool whose slots the application holds is kept,
-                        // so that the next bulk read uses it rather than
-                        // building another beside it, and dropped once it
-                        // holds none.
-                        if !pooled && let Some(kept) = &pool {
-                            if kept.available_count() < kept.buffer_count() {
+                        // so that the next read into it uses it rather than
+                        // building another beside it, and each is dropped
+                        // once it holds none of its own, so that a payload
+                        // kept in one does not pin the other's slab.
+                        if !pooled {
+                            let held = |pool: &Option<SlotPool>| {
+                                pool.as_ref().is_some_and(|pool| {
+                                    pool.available_count() < pool.buffer_count()
+                                })
+                            };
+                            let (pool_held, large_held) = (held(&pool), held(&large));
+                            if pool.is_some() && !pool_held {
+                                pool = None;
+                                #[cfg(test)]
+                                self.note(|probe| probe.drop_count += 1);
+                            }
+                            if large.is_some() && !large_held {
+                                large = None;
+                                #[cfg(test)]
+                                self.note(|probe| probe.large_drop_count += 1);
+                            }
+                            if pool_held || large_held {
                                 release = Some(now + hold_period);
                                 hold_period = (hold_period * 2).min(INPUT_HOLD_PERIOD_LIMIT);
                                 #[cfg(test)]
                                 self.note(|probe| probe.hold_count += 1);
-                            } else {
-                                pool = None;
-                                #[cfg(test)]
-                                self.note(|probe| probe.drop_count += 1);
                             }
                         }
                     }
@@ -641,13 +712,20 @@ impl Driver {
                     self.note(|probe| {
                         probe.partial_count +=
                             usize::from(pooled && input.len() > frame::HEADER_SIZE);
-                        if pool
-                            .as_ref()
-                            .is_some_and(|pool| pool.available_count() < pool.buffer_count())
+                        if [&pool, &large]
+                            .into_iter()
+                            .flatten()
+                            .any(|pool| pool.available_count() < pool.buffer_count())
                         {
                             probe.largest_pooled_storage_size =
                                 probe.largest_pooled_storage_size.max(input.capacity());
                         }
+                        probe.exhausted_read_count += usize::from(
+                            in_large
+                                && large
+                                    .as_ref()
+                                    .is_some_and(|large| large.available_count() == 0),
+                        );
                     });
                     // Only bulk reads put off the input's return to the
                     // heap: smaller ones, such as PING or a small message,
@@ -660,7 +738,7 @@ impl Driver {
                         if !pooled {
                             #[cfg(test)]
                             let built = pool.is_none();
-                            Self::take_pool(input, &mut pool);
+                            Self::take_pool(input, &mut pool, INPUT_SLOT_COUNT, INPUT_SLOT_SIZE);
                             pooled = true;
                             // A look at a kept pool may be seconds away.
                             release = Some(now + INPUT_IDLE_PERIOD);
@@ -703,17 +781,22 @@ impl Driver {
         *lock(&self.shared.probe)
     }
 
-    // Read the input into its pool from now on: the one kept, or a new one.
-    // This and `return_to_heap` run once for each idle period at most, and
-    // are kept out of line, so that the buffers they drop do not change how
-    // the drops on every request's path are inlined.
+    // Read the input into `pool` from now on: the one kept, or a new one of
+    // `slot_count` slots of `slot_size`. This and `return_to_heap` run once
+    // for each idle period, or for each switch between the pools, at most,
+    // and are kept out of line, so that the buffers they drop do not change
+    // how the drops on every request's path are inlined.
     #[cold]
     #[inline(never)]
-    fn take_pool(input: &mut StreamBuffer, pool: &mut Option<SlotPool>) {
+    fn take_pool(
+        input: &mut StreamBuffer,
+        pool: &mut Option<SlotPool>,
+        slot_count: usize,
+        slot_size: usize,
+    ) {
         let pool = pool
             .get_or_insert_with(|| {
-                SlotPool::new(INPUT_SLOT_COUNT, INPUT_SLOT_SIZE)
-                    .expect("an input pool's options are valid")
+                SlotPool::new(slot_count, slot_size).expect("an input pool's options are valid")
             })
             .clone();
         *input = std::mem::take(input).with_provider(pool);
