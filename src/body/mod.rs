@@ -281,17 +281,25 @@ pub trait ReadableBody: Send {
     }
 
     /// If this body streams itself, take it, so that the server streams it
-    /// with the connection's output once the switching head is written,
+    /// with the exchange's output once the switching head is written,
     /// instead of reading it; see [`Streamable`].
     ///
-    /// The server asks only when it writes a switching head, and only over
-    /// HTTP/1 so far: the HTTP/2 server never asks, and sends every response
-    /// body by reading it, a switched one included. A body that streams
-    /// itself and is placed on any other response is read as any body is,
-    /// so it should fail its reads. The default is `None`, resolved
-    /// for each body type at compile time, so a body that does not stream
-    /// itself costs nothing. A body behind a [`BoxedBody`] is not asked, since
-    /// its streamable's type is hidden with it.
+    /// Over HTTP/1 the server asks of a response that would switch, a 101 or
+    /// a 2xx to CONNECT, and streams the body once it has written the head.
+    /// It answers one whose head it refuses, such as a 101 naming a protocol
+    /// the request did not offer, with a 500. A body that streams itself
+    /// placed on any other response is read as any body is, so it should
+    /// fail its reads. Over HTTP/2 the server asks of every response a
+    /// handler returns. It streams the body over the stream's DATA once it
+    /// has sent a switching head: a 2xx to a classic CONNECT, or a 2xx or a
+    /// 101 accepting an extended CONNECT's protocol, the 101 going as a 200.
+    /// It answers any other response whose body streams itself, such as a
+    /// 2xx to another method or a 101 to a GET, or one whose head it
+    /// refuses, such as one declaring a length, with a 500 instead. The
+    /// default is `None`, resolved for each body type at compile time, so a
+    /// body that does not stream itself costs nothing. A body behind a
+    /// [`BoxedBody`] is not asked, since its streamable's type is
+    /// hidden with it.
     fn take_streamable(&mut self) -> Option<impl Streamable + use<Self>> {
         None::<NotStreamable>
     }
