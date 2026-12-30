@@ -151,9 +151,13 @@ impl InterimRelay {
         // A send marks `touched` before checking the exchange, and finishing
         // advances the exchange before checking `touched`, both sequentially
         // consistent: either the send sees the new exchange and is refused, or
-        // this sees the mark and clears what the send handed over.
+        // this sees the mark and clears what the send handed over. Most
+        // exchanges send no interim response, so the mark is read before it
+        // is cleared, which leaves them one read-modify-write, the advance.
         self.shared.exchange.fetch_add(1, Ordering::SeqCst);
-        if !self.shared.touched.swap(false, Ordering::SeqCst) {
+        if !self.shared.touched.load(Ordering::SeqCst)
+            || !self.shared.touched.swap(false, Ordering::SeqCst)
+        {
             return;
         }
         let sender = {
@@ -327,6 +331,35 @@ mod tests {
             relay.complete(Ok::<_, io::Error>(()));
         }));
         sent.unwrap();
+    }
+
+    // A send on another thread racing the end of its exchange is refused:
+    // either it sees the exchange has ended, or the end sees its mark and
+    // clears what it handed over, waking it. Neither leaves it waiting.
+    #[test]
+    fn a_send_racing_the_end_of_its_exchange_is_refused() {
+        for _ in 0..2_000 {
+            let relay = InterimRelay::new();
+            let mut sender = relay.sender();
+            let (results, result) = std::sync::mpsc::channel();
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let sending = std::thread::spawn({
+                let start = start.clone();
+                move || {
+                    let never = Cancellation::never();
+                    start.wait();
+                    let sent = block_on(sender.on_interim_response(hint(), &never));
+                    results.send(sent).unwrap();
+                }
+            });
+            start.wait();
+            relay.finish();
+            let sent = result
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the send is not left waiting");
+            assert!(matches!(sent, Err(InterimRelayError::Finished)), "{sent:?}");
+            sending.join().unwrap();
+        }
     }
 
     #[test]
