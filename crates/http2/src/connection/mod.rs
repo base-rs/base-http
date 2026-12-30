@@ -100,7 +100,8 @@ pub enum SendError {
     /// No stream can be opened now: at the peer's limit, after GOAWAY, or
     /// with identifiers exhausted.
     Unavailable,
-    /// The message breaks RFC 9113's rules.
+    /// The message breaks RFC 9113's rules, or uses an extension the peer
+    /// has not enabled.
     Invalid(&'static str),
     /// The data contradicts the declared size; the stream was reset.
     DeclaredSize,
@@ -334,6 +335,12 @@ impl Connection {
     /// The peer's settings, initial until its first SETTINGS.
     pub fn remote_settings(&self) -> &Settings {
         &self.remote
+    }
+
+    /// Whether the peer's first SETTINGS has arrived, so that
+    /// [`remote_settings`](Self::remote_settings) are its own.
+    pub fn has_remote_settings(&self) -> bool {
+        self.preface == Preface::Done
     }
 
     /// The connection error that closed the connection, if one has.
@@ -1343,7 +1350,16 @@ impl Connection {
     }
 
     /// Open a stream with a request, a client's. `content_length` is the
-    /// length declared for its body, as `declared_length` resolves it.
+    /// length declared for its body, as `declared_length` resolves it. A
+    /// request sent as extended CONNECT, a CONNECT carrying a protocol or a
+    /// GET carrying one with an extended CONNECT mapping, fails before any
+    /// of it is sent unless the peer has advertised
+    /// `SETTINGS_ENABLE_CONNECT_PROTOCOL`, which a client may count on only
+    /// once its first SETTINGS has arrived ([RFC 8441 §3], and RFC 9113 §5.5:
+    /// an extension that changes existing semantics is negotiated before it
+    /// is used).
+    ///
+    /// [RFC 8441 §3]: https://www.rfc-editor.org/rfc/rfc8441.html#section-3
     pub fn open(
         &mut self,
         head: &RequestMetadata,
@@ -1357,6 +1373,11 @@ impl Connection {
             return Err(SendError::Unavailable);
         }
         let form = encode::request_form(head).map_err(SendError::Invalid)?;
+        if form == encode::RequestForm::ExtendedConnect && !self.remote.enable_connect_protocol {
+            return Err(SendError::Invalid(
+                "extended CONNECT to a peer that has not enabled it",
+            ));
+        }
         self.block_buffer.clear();
         self.sections
             .request(

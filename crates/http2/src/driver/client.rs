@@ -58,7 +58,11 @@ impl Driver {
     /// and `end` ends the stream with the head, for a request without a
     /// body. The stream's cancellation is cancelled when it is reset or the
     /// connection ends. Fails with [`SendError::Unavailable`] once no more
-    /// streams can be opened, as after GOAWAY.
+    /// streams can be opened, as after GOAWAY. A request sent as extended
+    /// CONNECT waits for the peer's first SETTINGS, even while streams may
+    /// open before it, and fails unsent, with [`SendError::Invalid`], unless the
+    /// peer enabled extended CONNECT, as
+    /// [`Connection::open`](crate::Connection::open) says.
     pub async fn open(
         &self,
         head: &RequestMetadata,
@@ -78,7 +82,14 @@ impl Driver {
             if state.connection.concurrency_limit().is_none() {
                 return Poll::Ready(Err(Error::Send(SendError::Unavailable)));
             }
-            if !state.connection.has_room() {
+            // Every read wakes the capacity's wakers, so the peer's first
+            // SETTINGS does.
+            if !state.connection.has_room()
+                || (head.protocol.is_some()
+                    && !state.connection.has_remote_settings()
+                    && crate::encode::request_form(head)
+                        == Ok(crate::encode::RequestForm::ExtendedConnect))
+            {
                 register(&mut state.capacity, context);
                 return Poll::Pending;
             }
