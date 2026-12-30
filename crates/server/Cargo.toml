@@ -49,3 +49,7 @@ required-features = ["http2"]
 [[example]]
 name = "http2_bench"
 required-features = ["http2"]
+
+[[example]]
+name = "h2spec"
+required-features = ["http2"]
