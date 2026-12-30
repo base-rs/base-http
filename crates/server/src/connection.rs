@@ -21,6 +21,13 @@ use std::{pin::pin, sync::Arc, time::Duration};
 /// `Protocol::HTTP1::Server` is: it reads each request, calls the handler with
 /// it and writes the response, until the connection ends. There is one variant
 /// for each engine compiled in, on which the server dispatches.
+#[cfg_attr(
+    feature = "http2",
+    expect(
+        clippy::large_enum_variant,
+        reason = "one value a connection, alive for the connection's life: boxing the larger variant would allocate once a connection to save about 200 bytes"
+    )
+)]
 pub(crate) enum ServerConnection<R, W> {
     Http1(Http1Connection<R, W>),
     #[cfg(feature = "http2")]
