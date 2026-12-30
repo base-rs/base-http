@@ -182,7 +182,7 @@ impl Driver {
     ///
     /// A send woken for its turn at the output's room is to be polled, or
     /// dropped: until it is, the connection's other senders waiting for
-    /// room wait for it.
+    /// room may wait for it, until the writer next takes the output.
     pub async fn send(
         &self,
         id: StreamId,

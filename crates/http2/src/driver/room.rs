@@ -16,11 +16,14 @@
 //! would take the first's waker.
 //!
 //! A sender woken for its turn is to be polled, or dropped: until it is, the
-//! room it was woken for is held for it, and while the writer has nothing
-//! else to take, the senders behind it wait. base-http's server and client
-//! always poll or drop their senders; the public sends that wait here,
-//! `Driver::send`, `Driver::send_response` and a `StreamOutput`'s writes and
-//! flush, say so.
+//! room it was woken for is held for it, until the writer next takes the
+//! output, and while those woken and unpolled hold all the room left and the
+//! writer has nothing else to take, the senders behind them wait. The
+//! server's responses are polled by base-http, but an application drives a
+//! switched stream's `StreamOutput` and a client's upload through
+//! `WritableBody`, whose documentation, and that of the public sends that
+//! wait here, `Driver::send`, `Driver::send_response` and `StreamOutput`,
+//! says so.
 
 use super::{Driver, OUTPUT_SIZE_LIMIT, State, send::output_is_full};
 use crate::frame::StreamId;

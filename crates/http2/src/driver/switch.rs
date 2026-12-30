@@ -96,7 +96,7 @@ impl Driver {
 /// as HTTP/1's switched output does once a write has ended it. A write or
 /// flush woken for its turn at the output's room is to be polled, or
 /// dropped: until it is, the connection's other senders waiting for room
-/// wait for it.
+/// may wait for it, until the writer next takes the output.
 #[derive(Debug)]
 pub struct StreamOutput<'d> {
     driver: &'d Driver,
