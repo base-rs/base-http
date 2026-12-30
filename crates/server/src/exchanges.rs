@@ -14,17 +14,29 @@
 //! registering it again costs no clone. When that waker is woken, idle
 //! workers, or a new one, are polled until one is left waiting. A worker's
 //! own waker is woken only by its exchange.
+//!
+//! The workers woken are a bit each, in words of 64 bits that the connection
+//! and the wakers of the workers in each share. A wake sets its worker's bit,
+//! and wakes the connection only if no bit of its word was set, since the
+//! wake that set the first has woken it already; the connection takes a word
+//! whole, clearing it, and polls the workers whose bits were set, in order.
+//! A word, once made, never moves, so a wake takes no lock.
 
 use futures_util::task::AtomicWaker;
 use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
 };
+
+// The bits of 64 workers, set when each is woken.
+type Word = Arc<AtomicU64>;
+
+const WORD_SIZE: usize = u64::BITS as usize;
 
 struct Slot<F> {
     // Boxed and pinned once, so a worker never moves.
@@ -34,21 +46,21 @@ struct Slot<F> {
 }
 
 struct SlotWake {
-    index: usize,
-    // Whether the slot is queued to be polled, so that a wake queues it once.
-    queued: AtomicBool,
+    // The word holding the slot's bit, and the bit, set while the slot is
+    // queued to be polled, so that a wake queues it once.
+    word: Word,
+    bit: u64,
     // Whether the worker waits to accept. It is written only within the
     // worker's poll and read only after it, on the connection's thread.
     idle: AtomicBool,
     woken: Arc<Woken>,
 }
 
-// What wakes the connection: the slots woken, whether idle workers should
-// accept, and its waker; and whether accepting has ended, which only the
-// connection's thread reads and writes.
+// What wakes the connection: whether idle workers should accept, and its
+// waker; and whether accepting has ended, which only the connection's thread
+// reads and writes. The slots woken are in their words.
 #[derive(Default)]
 struct Woken {
-    slots: Mutex<Vec<usize>>,
     accept: AtomicBool,
     ended: AtomicBool,
     waker: AtomicWaker,
@@ -60,12 +72,9 @@ impl Wake for SlotWake {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        if !self.queued.swap(true, Ordering::AcqRel) {
-            self.woken
-                .slots
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(self.index);
+        // A word with a bit set has woken the connection since it last took
+        // the word.
+        if self.word.fetch_or(self.bit, Ordering::AcqRel) == 0 {
             self.woken.waker.wake();
         }
     }
@@ -125,9 +134,8 @@ pub(crate) struct Exchanges<F> {
     idle: Vec<usize>,
     woken: Arc<Woken>,
     accept: Waker,
-    // The slots woken, taken from `woken` by swapping, so that both vectors
-    // keep their capacity.
-    polling: Vec<usize>,
+    // The slots' words, one for each 64 slots.
+    words: Vec<Word>,
     // The workers running an exchange.
     busy_count: usize,
 }
@@ -142,7 +150,7 @@ impl<F: Future<Output = ()>> Exchanges<F> {
             idle: Vec::new(),
             accept: Waker::from(Arc::new(AcceptWake(woken.clone()))),
             woken,
-            polling: Vec::new(),
+            words: Vec::new(),
             busy_count: 0,
         }
     }
@@ -163,38 +171,39 @@ impl<F: Future<Output = ()>> Exchanges<F> {
         {
             self.accept(&mut make);
         }
-        let mut polling = std::mem::take(&mut self.polling);
-        std::mem::swap(
-            &mut *self
-                .woken
-                .slots
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-            &mut polling,
-        );
-        for index in polling.drain(..) {
-            let slot = &self.slots[index];
-            // Read-modify-write, so that what the exchange reads in its poll
-            // is ordered after this, and a wake it misses queues it again.
-            slot.wake.queued.swap(false, Ordering::AcqRel);
-            // An idle worker waits only to accept, so a wake from its last
-            // exchange, or one after the worker ended, polls nothing.
-            if slot.wake.idle.load(Ordering::Relaxed) {
+        for position in 0..self.words.len() {
+            // A word whose bits this does not see yet has woken, or will
+            // wake, the connection after the registration above.
+            let word = &self.words[position];
+            if word.load(Ordering::Relaxed) == 0 {
                 continue;
             }
-            match self.poll_slot(index) {
-                Polled::Busy => {}
-                Polled::Idle => {
-                    self.busy_count -= 1;
-                    self.idle.push(index);
+            // Read-modify-write, so that what the exchanges read in their
+            // polls is ordered after this, and a wake one misses queues it
+            // again; a wake of a slot not yet polled in this call does too,
+            // so that it is polled once more in the next.
+            let mut bits = word.swap(0, Ordering::AcqRel);
+            while bits != 0 {
+                let index = position * WORD_SIZE + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                // An idle worker waits only to accept, so a wake from its last
+                // exchange, or one after the worker ended, polls nothing.
+                if self.slots[index].wake.idle.load(Ordering::Relaxed) {
+                    continue;
                 }
-                Polled::Ended => {
-                    self.busy_count -= 1;
-                    self.end();
+                match self.poll_slot(index) {
+                    Polled::Busy => {}
+                    Polled::Idle => {
+                        self.busy_count -= 1;
+                        self.idle.push(index);
+                    }
+                    Polled::Ended => {
+                        self.busy_count -= 1;
+                        self.end();
+                    }
                 }
             }
         }
-        self.polling = polling;
     }
 
     // Poll idle workers, or new ones, until one waits to accept or
@@ -227,9 +236,12 @@ impl<F: Future<Output = ()>> Exchanges<F> {
 
     fn add_worker(&mut self, make: &mut impl FnMut(Worker) -> F) -> usize {
         let index = self.slots.len();
+        if index.is_multiple_of(WORD_SIZE) {
+            self.words.push(Word::default());
+        }
         let wake = Arc::new(SlotWake {
-            index,
-            queued: AtomicBool::new(false),
+            word: self.words[index / WORD_SIZE].clone(),
+            bit: 1 << (index % WORD_SIZE),
             idle: AtomicBool::new(true),
             woken: self.woken.clone(),
         });
@@ -266,7 +278,11 @@ impl<F: Future<Output = ()>> Exchanges<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::VecDeque, future::poll_fn, sync::atomic::AtomicUsize};
+    use std::{
+        collections::VecDeque,
+        future::poll_fn,
+        sync::{Mutex, atomic::AtomicUsize},
+    };
 
     #[derive(Default)]
     struct Count(AtomicUsize);
@@ -404,10 +420,11 @@ mod tests {
         exchanges.poll(&mut context, make);
         assert_eq!(exchanges.busy_count, 2);
         assert_eq!(exchanges.slots.len(), 3);
+        // Those woken are polled in their slots' order, not their wakes'.
         gates[2].open();
         gates[0].open();
         exchanges.poll(&mut context, make);
-        assert_eq!(*source.done.lock().unwrap(), [1, 2, 0]);
+        assert_eq!(*source.done.lock().unwrap(), [1, 0, 2]);
         assert!(exchanges.is_empty());
 
         // Idle workers wait with one waker, registered again without a clone.
@@ -650,5 +667,74 @@ mod tests {
         assert_eq!(*source.done.lock().unwrap(), [4]);
         assert!(exchanges.is_empty());
         assert_eq!((exchanges.slots.len(), exchanges.idle.len()), (1, 1));
+    }
+
+    // Workers past a word's 64 are woken and polled as the first are, each
+    // wake setting its worker's bit in its word until the connection takes
+    // the word.
+    #[test]
+    fn workers_in_any_word_are_woken_and_a_word_wakes_once() {
+        let (count, waker) = counting_waker();
+        let mut context = Context::from_waker(&waker);
+        let source = Source::default();
+        let mut exchanges = Exchanges::new();
+        let make = |worker| work(worker, &source);
+        let gates: Vec<Arc<Gate>> = (0..70).map(Gate::new).collect();
+        for gate in &gates {
+            source.send(gate.clone());
+        }
+        exchanges.poll(&mut context, make);
+        assert_eq!(exchanges.busy_count, 70);
+        assert_eq!(exchanges.words.len(), 2);
+        let before = count.0.load(Ordering::SeqCst);
+        gates[3].open();
+        gates[1].open();
+        gates[69].open();
+        assert_eq!(count.0.load(Ordering::SeqCst), before + 1);
+        assert_eq!(exchanges.words[0].load(Ordering::SeqCst), 0b1010);
+        assert_eq!(exchanges.words[1].load(Ordering::SeqCst), 1 << 5);
+        exchanges.poll(&mut context, make);
+        assert_eq!(*source.done.lock().unwrap(), [1, 3, 69]);
+        assert_eq!(exchanges.busy_count, 67);
+        assert!(
+            exchanges
+                .words
+                .iter()
+                .all(|word| word.load(Ordering::SeqCst) == 0)
+        );
+    }
+
+    // Wakes from another thread racing the connection's polls are none of
+    // them lost: polled only when woken, every exchange finishes.
+    #[test]
+    fn wakes_from_another_thread_racing_polls_are_not_lost() {
+        let (count, waker) = counting_waker();
+        let mut context = Context::from_waker(&waker);
+        let source = Source::default();
+        let mut exchanges = Exchanges::new();
+        let make = |worker| work(worker, &source);
+        let gates: Vec<Arc<Gate>> = (0..64).map(Gate::new).collect();
+        for gate in &gates {
+            source.send(gate.clone());
+        }
+        exchanges.poll(&mut context, make);
+        assert_eq!(exchanges.busy_count, 64);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for gate in &gates {
+                    gate.open();
+                }
+            });
+            while !exchanges.is_empty() {
+                let seen = count.0.load(Ordering::SeqCst);
+                exchanges.poll(&mut context, make);
+                while !exchanges.is_empty() && count.0.load(Ordering::SeqCst) == seen {
+                    assert!(std::time::Instant::now() < deadline, "a wake was lost");
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        assert_eq!(source.done.lock().unwrap().len(), 64);
     }
 }
