@@ -2314,6 +2314,139 @@ fn data_moves_from_a_list_in_frames_after_their_headers() {
 }
 
 #[test]
+fn own_data_a_frame_would_cut_is_shared_whole_rather_than_copied() {
+    let mut test = Test::new(Role::Client, Options::default(), false);
+    client(&mut test);
+    let mut head = get();
+    head.method = Method::POST;
+    let stream = test.connection.open(&head, Some(40_000), false).unwrap();
+    test.take_output();
+    let mut data = BufferList::new();
+    data.extend(&[b'q'; 40_000]);
+    let address = data.front().unwrap().as_ptr();
+    assert_eq!(
+        test.connection.send_data_from(stream, &mut data, false),
+        Ok(16_384)
+    );
+    assert_eq!(
+        test.connection.send_data_from(stream, &mut data, false),
+        Ok(16_384)
+    );
+    // Each frame's payload, after its header, is a range of the list's own
+    // storage, not a copy of it.
+    let payloads: Vec<*const u8> = test
+        .connection
+        .output()
+        .segments()
+        .skip(1)
+        .step_by(2)
+        .map(<[u8]>::as_ptr)
+        .collect();
+    assert_eq!(payloads, [address, address.wrapping_add(16_384)]);
+    assert_eq!(
+        test.connection.send_data_from(stream, &mut data, true),
+        Ok(7232)
+    );
+    assert!(data.is_empty());
+    let output = test.take_output();
+    assert_eq!(
+        output
+            .iter()
+            .map(|frame| (frame.kind, frame.flags, frame.payload.len()))
+            .collect::<Vec<_>>(),
+        [
+            (FrameType::DATA, Flags::NONE, 16_384),
+            (FrameType::DATA, Flags::NONE, 16_384),
+            (FrameType::DATA, Flags::END_STREAM, 7232)
+        ]
+    );
+    assert!(
+        output
+            .iter()
+            .all(|frame| frame.payload.iter().all(|&byte| byte == b'q'))
+    );
+}
+
+#[test]
+fn own_data_in_storage_that_may_not_be_shared_is_copied() {
+    let mut test = Test::new(Role::Client, Options::default(), false);
+    client(&mut test);
+    let mut head = get();
+    head.method = Method::POST;
+    let stream = test.connection.open(&head, None, false).unwrap();
+    test.take_output();
+    // Own data written into another buffer's lent room, whose pieces are
+    // never shared: the frame copies what it takes.
+    let mut lender = StreamBuffer::new();
+    lender.reserve(32_768);
+    let mut data = BufferList::new();
+    lender.lend_to(data.own_mut());
+    data.extend(&[b'r'; 20_000]);
+    let address = data.front().unwrap().as_ptr();
+    assert_eq!(
+        test.connection.send_data_from(stream, &mut data, false),
+        Ok(16_384)
+    );
+    assert_eq!(test.connection.output().segments().len(), 1);
+    assert_eq!(data.len(), 3616);
+    assert_eq!(data.front().unwrap().as_ptr(), address.wrapping_add(16_384));
+    let output = test.take_output();
+    assert_eq!(output.len(), 1);
+    assert!(output[0].payload.iter().all(|&byte| byte == b'r'));
+}
+
+#[test]
+fn own_data_before_shared_data_stays_where_it_is_when_a_frame_cuts_it() {
+    let mut test = Test::new(Role::Client, Options::default(), false);
+    let mut bytes = settings(&[(SettingId::INITIAL_WINDOW_SIZE, 2)]);
+    bytes.extend(ack());
+    test.feed(&bytes).unwrap();
+    test.take_output();
+    let mut head = get();
+    head.method = Method::POST;
+    let stream = test.connection.open(&head, None, false).unwrap();
+    test.take_output();
+    let mut data = BufferList::new();
+    data.extend(b"head");
+    data.give(SharedBuffer::from(vec![b's'; 20_000]));
+    let address = data.front().unwrap().as_ptr();
+    assert_eq!(
+        test.connection.send_data_from(stream, &mut data, false),
+        Ok(2)
+    );
+    // The rest of the own data is still in the list's own storage, not
+    // moved into a segment of its own.
+    assert_eq!(data.front(), Some(&b"ad"[..]));
+    assert_eq!(data.front().unwrap().as_ptr(), address.wrapping_add(2));
+    assert_eq!(test.take_output()[0].payload, b"he");
+}
+
+#[test]
+fn a_list_holding_shared_data_is_framed_as_it_is() {
+    let mut test = Test::new(Role::Client, Options::default(), false);
+    client(&mut test);
+    let mut head = get();
+    head.method = Method::POST;
+    let stream = test.connection.open(&head, None, false).unwrap();
+    test.take_output();
+    let payload = SharedBuffer::from(vec![b's'; 20_000]);
+    let mut data = BufferList::new();
+    data.extend(b"head");
+    data.give(payload.clone());
+    assert_eq!(
+        test.connection.send_data_from(stream, &mut data, false),
+        Ok(16_384)
+    );
+    // The own bytes are copied after the frame's header; the shared ones
+    // follow as a handle on the payload.
+    let output = test.connection.output();
+    assert_eq!(output.segments().nth(1).unwrap().as_ptr(), payload.as_ptr());
+    assert_eq!(data.len(), 3620);
+    let output = test.take_output();
+    assert_eq!(&output[0].payload[..4], b"head");
+}
+
+#[test]
 fn sent_data_must_match_its_declared_size() {
     let mut test = Test::new(Role::Client, Options::default(), false);
     client(&mut test);

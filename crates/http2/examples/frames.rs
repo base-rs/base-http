@@ -5,7 +5,7 @@
 //! for counting with `perf stat -e instructions:u`, after the DATA write
 //! path's evaluation of 2026-12-27, whose harness this follows.
 //!
-//! `cargo run --release --example frames -- <mode> <body> <frame size> <frames per write> <frame count>`
+//! `cargo run --release --example frames -- <mode> <body> <read size> <frames per write> <frame count>`
 //!
 //! - mode: `exact`, path 1: the body's size first, the header written, then
 //!   the body read in place (`send_data_exact`); or `from`, path 2: the body
@@ -16,12 +16,16 @@
 //!   through `own_mut`, as a read lending the list's room does; or `spare`,
 //!   which reads into the list's own room with `spare_up_to` and `filled`,
 //!   as HTTP/1 bodies and relays do.
+//! - read size: the bytes each body read gives; at most 16,384, a frame,
+//!   with `exact`, and sent over as many frames as it takes with `from`.
 //! - Each write fills up to 64 I/O slices and advances past everything, as
 //!   the driver's does.
 //!
 //! A frame count of 0 measures the setup alone, to subtract. With
-//! `VERIFY=1` every frame is received by a peer and its bytes checked. The
-//! allocations a frame makes are printed to standard error.
+//! `VERIFY=1` every frame is received by a peer, each byte checked against
+//! the body's reads at its position in them, and the size received against
+//! the size sent. The allocations a frame makes are printed to standard
+//! error.
 
 use base_buffer::{BufferList, SharedBuffer, StreamBuffer};
 use base_http::{Method, RequestMetadata};
@@ -95,9 +99,16 @@ impl Body {
                 list.own_mut().extend(black_box(b"tail"));
             }
             Kind::Spare => {
-                let spare = &mut list.spare_up_to(self.size)[..self.size];
-                spare.copy_from_slice(black_box(&self.source[..]));
-                list.filled(self.size);
+                // The room offered may be shorter than the read, up to the
+                // list's read size: filled in as many steps as it takes.
+                let mut done = 0;
+                while done < self.size {
+                    let spare = list.spare_up_to(self.size - done);
+                    let n = spare.len().min(self.size - done);
+                    spare[..n].copy_from_slice(black_box(&self.source[done..done + n]));
+                    list.filled(n);
+                    done += n;
+                }
             }
         }
     }
@@ -119,7 +130,7 @@ fn frame(
     id: StreamId,
     body: &mut Body,
     staged: &mut BufferList,
-) {
+) -> usize {
     if exact {
         let sent = client
             .send_data_exact(id, body.size, false, |list, size| {
@@ -128,11 +139,12 @@ fn frame(
             })
             .unwrap();
         assert_eq!(sent, body.size);
+        sent
     } else {
         if staged.is_empty() {
             body.read(staged, usize::MAX);
         }
-        client.send_data_from(id, staged, false).unwrap();
+        client.send_data_from(id, staged, false).unwrap()
     }
 }
 
@@ -152,6 +164,11 @@ fn main() {
     let size: usize = arguments[3].parse().unwrap();
     let batch: usize = arguments[4].parse().unwrap();
     let count: usize = arguments[5].parse().unwrap();
+    // A read in place fills one frame.
+    assert!(
+        !exact || size <= 16_384,
+        "an exact read longer than a frame"
+    );
 
     let now = Instant::now();
     let mut client = Connection::new(Role::Client, Options::default(), now);
@@ -174,25 +191,40 @@ fn main() {
         exchange(&mut server, &mut client, now);
     }
 
+    // Bytes that differ by position, so that verifying finds data out of
+    // order as well as wrong.
+    let pattern = |size: usize, step: usize| -> Vec<u8> {
+        (0..size).map(|index| (index * step % 251) as u8).collect()
+    };
     let chunk_size = if kind == Kind::Lend { size - 4 } else { size };
     let mut body = Body {
         kind,
-        chunk: SharedBuffer::from(vec![7u8; chunk_size]),
+        chunk: SharedBuffer::from(pattern(chunk_size, 7)),
         size,
-        source: vec![9u8; size],
+        source: pattern(size, 9),
     };
     let mut staged = BufferList::new();
     // Warm up the lists' storage and queues.
+    let mut warmed = 0;
     for _ in 0..4 {
         for _ in 0..batch {
-            frame(exact, &mut client, id, &mut body, &mut staged);
+            warmed += frame(exact, &mut client, id, &mut body, &mut staged);
         }
         write(client.output());
     }
     if std::env::var("VERIFY").as_deref() == Ok("1") {
+        // The body's reads, one after another, as a stream: a read longer
+        // than a frame arrives in several, and a frame may end inside one.
+        let read = match kind {
+            Kind::Append => body.chunk.to_vec(),
+            Kind::Lend => [&body.chunk[..], b"tail"].concat(),
+            Kind::Spare => body.source.clone(),
+        };
+        let mut position = warmed;
+        let mut sent = 0;
         let mut received = 0;
         for _ in 0..count {
-            frame(exact, &mut client, id, &mut body, &mut staged);
+            sent += frame(exact, &mut client, id, &mut body, &mut staged);
             let bytes: Vec<u8> = client.output().segments().flatten().copied().collect();
             write(client.output());
             let mut input = StreamBuffer::new();
@@ -200,17 +232,15 @@ fn main() {
             server.receive(&mut input, now).unwrap();
             while let Some(event) = server.poll_event() {
                 if let Event::Data { data, .. } = event {
-                    let expected = match kind {
-                        Kind::Append => vec![7; size],
-                        Kind::Lend => [vec![7; size - 4], b"tail".to_vec()].concat(),
-                        Kind::Spare => vec![9; size],
-                    };
-                    assert_eq!(&data[..], &expected[..]);
+                    for &byte in data.iter() {
+                        assert_eq!(byte, read[position % size], "byte {position}");
+                        position += 1;
+                    }
                     received += data.len();
                 }
             }
         }
-        assert_eq!(received, count * size);
+        assert_eq!(received, sent);
         eprintln!("verified {received} bytes");
         return;
     }
