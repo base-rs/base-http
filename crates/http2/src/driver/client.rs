@@ -179,6 +179,10 @@ impl Driver {
     /// more, `Send(Closed)`, leaves it to receive, as when a server that
     /// answered resets it with `NO_ERROR`, asking the client to stop sending
     /// the request without error (RFC 9113 §8.1).
+    ///
+    /// A send woken for its turn at the output's room is to be polled, or
+    /// dropped: until it is, the connection's other senders waiting for
+    /// room wait for it.
     pub async fn send(
         &self,
         id: StreamId,

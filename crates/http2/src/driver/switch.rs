@@ -93,7 +93,10 @@ impl Driver {
 /// frames are in the connection's output when it returns, and the
 /// connection's writer is woken to write them. `flush` waits until that
 /// output has room; once the output has ended in order it returns at once,
-/// as HTTP/1's switched output does once a write has ended it.
+/// as HTTP/1's switched output does once a write has ended it. A write or
+/// flush woken for its turn at the output's room is to be polled, or
+/// dropped: until it is, the connection's other senders waiting for room
+/// wait for it.
 #[derive(Debug)]
 pub struct StreamOutput<'d> {
     driver: &'d Driver,

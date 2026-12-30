@@ -14,6 +14,13 @@
 //! A stream has one sender waiting for room at a time, as it has one for
 //! credit: its place and its waker are the stream's, and a second sender
 //! would take the first's waker.
+//!
+//! A sender woken for its turn is to be polled, or dropped: until it is, the
+//! room it was woken for is held for it, and while the writer has nothing
+//! else to take, the senders behind it wait. base-http's server and client
+//! always poll or drop their senders; the public sends that wait here,
+//! `Driver::send`, `Driver::send_response` and a `StreamOutput`'s writes and
+//! flush, say so.
 
 use super::{Driver, OUTPUT_SIZE_LIMIT, State, send::output_is_full};
 use crate::frame::StreamId;
@@ -51,9 +58,11 @@ pub(super) struct Queue {
     // The room the senders woken in this round, and not yet polled, are
     // expected to take.
     reserved: usize,
-    // The writer's turns, so that a turn's reservations end with it: a turn
-    // whose sender was forgotten, rather than dropped, holds its share only
-    // until the writer next takes the output.
+    // The writer's turns, so that a turn's reservations end with it: a woken
+    // sender that is neither polled nor dropped holds its share until the
+    // writer next takes the output, which on a connection with nothing else
+    // to send is never, so the senders behind it wait for it (the module's
+    // contract).
     round: usize,
     // The woken senders that found the output full again since the last
     // wake, back at the front of the queue in the order they came back.
@@ -77,6 +86,13 @@ impl Queue {
 }
 
 impl State {
+    /// Whether the output has room that no sender waits for, which any
+    /// sender may take at once.
+    #[inline(always)]
+    pub(super) fn has_free_room(&mut self) -> bool {
+        self.room.entered_count == 0 && !output_is_full(self)
+    }
+
     /// Wait for room in the output for `id`, which may send its data, or
     /// only flush, once the output is below its limit: ready once it is and
     /// it is `id`'s turn. `id` must have an entry.

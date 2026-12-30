@@ -199,6 +199,23 @@ fn a_send_waiting_for_its_bodys_data_is_cancelled() {
     );
 }
 
+// A send whose cancellation is cancelled before its body's first frame
+// sends none of it, and resets its stream.
+#[test]
+fn a_send_cancelled_before_its_first_frame_sends_none() {
+    let clock = TestClock::new();
+    let driver = server(Options::default(), &clock);
+    let mut peer = Peer::new(Options::default());
+    let (id, _) = accepted(&driver, &mut peer, &clock);
+    let cancellation = Cancellation::new();
+    cancellation.cancel();
+    let response = Response::new(Status::OK, BufferedBody::new([vec![b'x'; 100]]));
+    let result = block_on(driver.send_response(id, response, &cancellation));
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert_eq!(frame_count(&driver, FrameType::DATA, id), 0);
+    assert_eq!(frame_count(&driver, FrameType::RST_STREAM, id), 1);
+}
+
 // A send waiting for credit is woken by its stream's reset, and learns of
 // it.
 #[test]

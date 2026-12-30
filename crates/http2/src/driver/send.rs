@@ -27,6 +27,10 @@ impl Driver {
     /// trailers. Once the head is sent, a body that fails, or a send that is
     /// cancelled, resets the stream; only a body that ends ends the stream.
     /// A response refused before its head leaves the stream to `finish`.
+    ///
+    /// A send woken for its turn at the output's room is to be polled, or
+    /// dropped: until it is, the connection's other senders waiting for
+    /// room wait for it.
     pub async fn send_response<B: ReadableBody>(
         &self,
         id: StreamId,
@@ -125,7 +129,10 @@ impl Driver {
                 };
                 continue;
             }
-            let limit = self.writable(id, cancellation).await?;
+            let limit = match self.writable_now(id, cancellation) {
+                Some(limit) => limit,
+                None => self.writable(id, cancellation).await?,
+            };
             if limit == 0 {
                 // The declared size is sent: only the end may follow, which
                 // a read of one byte finds without a read at 0 spinning.
@@ -267,6 +274,27 @@ impl Driver {
         }
         state.wake_writer();
         Ok(result?)
+    }
+
+    // How much `id` may send at once, when it is not cancelled, has credit,
+    // and finds room in the output that no other sender waits for, as most
+    // frames do: `writable`'s ready case, without its wait. `None` changes
+    // nothing, and leaves every other case to `writable`.
+    #[inline(always)]
+    fn writable_now(&self, id: StreamId, cancellation: &Cancellation) -> Option<usize> {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        let mut state = self.lock();
+        if !state.has_free_room() || state.check(id).is_err() {
+            return None;
+        }
+        let capacity = state.connection.send_capacity(id);
+        if capacity == 0 {
+            return None;
+        }
+        let frame_size = state.connection.remote_settings().frame_size_limit as usize;
+        Some(capacity.min(frame_size))
     }
 
     // Wait until `id` may send data, returning how much: some credit and

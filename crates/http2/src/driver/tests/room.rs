@@ -10,6 +10,7 @@
 use super::super::send::output_is_full;
 use super::*;
 use crate::frame::{Setting, SettingId};
+use base_http::body::WritableBody;
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
@@ -53,12 +54,20 @@ struct Fixture<'a> {
     // A stream answered without a declared size, whose data fills the
     // output as another stream's would.
     filler: StreamId,
+    // A CONNECT switched with a 2xx, when asked for, and its request.
+    switched: Option<StreamId>,
+    _requests: Vec<Request<IncomingBody>>,
 }
 
 impl<'a> Fixture<'a> {
     // `count` requests, each answered with `BODY_SIZE` bytes, none yet
     // polled.
     fn new(driver: &'a Driver, clock: &'a TestClock, count: usize) -> Self {
+        Self::with(driver, clock, count, false)
+    }
+
+    // As `new`, and a switched stream too when `switch`.
+    fn with(driver: &'a Driver, clock: &'a TestClock, count: usize, switch: bool) -> Self {
         let mut peer = Peer::new(Options {
             stream_window_size: 1 << 24,
             connection_window_size: 1 << 30,
@@ -68,6 +77,11 @@ impl<'a> Fixture<'a> {
             peer.open("/", None, true);
         }
         let filler = peer.open("/filler", None, true);
+        let switched = switch.then(|| {
+            let mut head = RequestMetadata::new(Method::CONNECT);
+            head.authority = Some(Authority::from("example.com:443"));
+            peer.connection.open(&head, None, false).unwrap()
+        });
         let (reader, writer) = pipes(&peer);
         let reading: Boxed<'a, _> = Box::pin(async move {
             let (mut reader, mut input) = (reader, StreamBuffer::new());
@@ -86,6 +100,8 @@ impl<'a> Fixture<'a> {
             writing,
             sending: Vec::new(),
             filler,
+            switched,
+            _requests: Vec::new(),
         };
         fixture.read();
         let mut idle = Context::from_waker(Waker::noop());
@@ -102,6 +118,13 @@ impl<'a> Fixture<'a> {
                     .connection
                     .respond(stream, &head, None, false)
                     .unwrap();
+                continue;
+            }
+            if Some(stream) == switched {
+                driver
+                    .send_head(stream, &ResponseMetadata::new(Status::OK))
+                    .unwrap();
+                fixture._requests.push(request);
                 continue;
             }
             let body = BufferedBody::new([vec![b'x'; BODY_SIZE]]);
@@ -628,4 +651,50 @@ fn the_end_of_the_connection_wakes_every_waiting_sender() {
     for index in 0..8 {
         assert!(fixture.result(index).is_err());
     }
+}
+
+// A switched stream's flush waits for room alone, needing no credit: one
+// dropped while it waits leaves the queue, and one waiting with no credit
+// at all is woken for its turn, and finds room.
+#[test]
+fn a_flush_waits_its_turn_for_room_without_credit() {
+    let clock = TestClock::new();
+    let driver = server(Options::default(), &clock);
+    let mut fixture = Fixture::with(&driver, &clock, 0, true);
+    let id = fixture.switched.unwrap();
+    let never = Cancellation::never();
+    let mut output = StreamOutput::new(&driver, id);
+    fixture.fill();
+    {
+        let mut flush = pin!(output.flush(&never));
+        let mut idle = Context::from_waker(Waker::noop());
+        assert!(flush.as_mut().poll(&mut idle).is_pending());
+        assert_eq!(fixture.queue(), vec![id]);
+    }
+    assert!(fixture.queue().is_empty());
+    // No stream has credit.
+    let mut bytes = Setting::frame_header(1).to_vec();
+    bytes.extend(
+        Setting {
+            id: SettingId::INITIAL_WINDOW_SIZE,
+            value: 0,
+        }
+        .encode(),
+    );
+    fixture.peer.to_server.push(&bytes);
+    fixture.read();
+    assert_eq!(driver.lock().connection.send_capacity(id), 0);
+    let count = Arc::new(WakeCount::default());
+    let waker = Waker::from(count.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut flush = pin!(output.flush(&never));
+    assert!(flush.as_mut().poll(&mut context).is_pending());
+    assert_eq!(fixture.queue(), vec![id]);
+    fixture.write();
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        flush.as_mut().poll(&mut context),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(driver.lock().room.len(), 0);
 }
