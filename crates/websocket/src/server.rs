@@ -140,7 +140,7 @@ impl<B> Upgrade<B> {
     /// the body given to [`accept`] unread, whether the request's body, one
     /// wrapping it, or any other, and reads past it, as hyper's
     /// `upgrade::on` does. A server that gives the session no input, as
-    /// HTTP/2 and HTTP/3 will, has it read that body instead.
+    /// HTTP/2's does and HTTP/3's will, has it read that body instead.
     pub fn respond<A: Application>(self, application: A) -> Response<Session<B, A>>
     where
         B: ReadableBody,
@@ -403,16 +403,14 @@ where
 ///
 /// A request whose protocol is not `websocket` is [ordinary](Accepted::Ordinary).
 /// Over HTTP/2 and HTTP/3, an extended CONNECT ([RFC 8441 §5], [RFC 9220])
-/// is declined with 501 Not Implemented, since base-http-server runs a
-/// session over HTTP/1 only, so far. Its HTTP/2 server sends a response
-/// body by reading it and never takes a [`Session`]'s streamable, and a
-/// session can only be streamed, so its first read fails: answered with
-/// 200, the stream would be reset with `INTERNAL_ERROR` after the head.
-/// Chromium and Firefox open
-/// WebSockets over an HTTP/2 connection whose server advertises
-/// `SETTINGS_ENABLE_CONNECT_PROTOCOL`, so a server serving WebSockets should
-/// not turn it on, through base-http2's `Options::connect_protocol`, which is
-/// off by default, until it streams them.
+/// is declined with 501 Not Implemented, since this crate accepts only
+/// HTTP/1.1's handshake so far: an extended CONNECT carries no
+/// `Sec-WebSocket-Key`, and is answered without `Sec-WebSocket-Accept`.
+/// Chromium and Firefox open WebSockets over an HTTP/2 connection whose
+/// server advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL`, so a server serving
+/// WebSockets should not turn it on, through base-http2's
+/// `Options::connect_protocol`, which is off by default, until this crate
+/// accepts the extended CONNECT handshake.
 ///
 /// Otherwise the request must be a `GET` over HTTP/1.1, with
 /// `Sec-WebSocket-Version: 13` and a `Sec-WebSocket-Key` of base64 of 16

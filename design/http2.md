@@ -458,3 +458,15 @@ Tests written from this document share its authors' reading of RFC 9113; indepen
 ### Validation
 
 Record the peer versions and h2spec results with the release, and inspect the fixture suites for HTTP/2 coverage. Run h2spec against base-http-server's `h2spec` example, which reads each request's body to its end before answering, so that no case passes or fails by whether an early answer comes before the frames it sends next. Interoperability peers remain development dependencies only, as [packages and dependencies](#packages-and-dependencies) requires.
+
+For 0.9.0, the first release with HTTP/2, these were run on 2026-12-31 at `754e30a6`, over loopback, and none failed:
+
+| Peer | Version | Result |
+| --- | --- | --- |
+| h2spec | 2.0.0 | Against the `h2spec` example, 145 cases, all passed and none skipped. |
+| `h2` crate | 0.4.21 | The six tests of `crates/http2/interop` pass: an `h2` client against a base-http server, in plaintext and with h2 chosen by ALPN over TLS; a base-http client against an `h2` server, multiplexing echoes with trailers, sending and receiving bodies larger than the windows, following the server's limit on concurrent streams, and choosing h2 by ALPN over TLS. |
+| curl | 8.24.0, with nghttp2 1.72.0 | Against base-http-server's `http2` example, which detects the preface: a GET with prior knowledge, and a 1 MiB POST echoed byte for byte. `--http1.1` on the same port is served HTTP/1.1, and `--http2`'s h2c upgrade, which [RFC 9113 §3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.1) deprecates, is answered over HTTP/1.1. |
+| nghttp and h2load | nghttp2 1.71.0 | Against the same example: a GET, 100 concurrent GETs and a 1 MiB POST, all answered 200; and h2load's 100,000 requests on 4 connections of 32 streams each, all answered with a 2xx. |
+| nghttpd | nghttp2 1.71.0 | A base-http client makes 100 GETs of a 1 KiB file, 32 at a time, and 4 of a 16 MiB file on one stream, each read to its end without error; the client checked neither status nor length. |
+
+TLS was run against the `h2` crate only, since the server example serves plain TCP.
