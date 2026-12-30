@@ -430,4 +430,4 @@ Tests written from this document share its authors' reading of RFC 9113; indepen
 
 ### Validation
 
-Record the peer versions and h2spec results with the release, and inspect the fixture suites for HTTP/2 coverage. Interoperability peers remain development dependencies only, as [packages and dependencies](#packages-and-dependencies) requires.
+Record the peer versions and h2spec results with the release, and inspect the fixture suites for HTTP/2 coverage. Run h2spec against base-http-server's `h2spec` example, which reads each request's body to its end before answering, so that no case passes or fails by whether an early answer comes before the frames it sends next. Interoperability peers remain development dependencies only, as [packages and dependencies](#packages-and-dependencies) requires.
