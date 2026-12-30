@@ -58,3 +58,9 @@ The suite's own tests run every case against a reference server and client in `t
 ## License
 
 The suite is MIT, as `license.md` says, but for the cases ported from Autobahn|Testsuite, which are Apache-2.0, as `license-autobahn.md` says: the crate is `MIT AND Apache-2.0`. `.contributors.toml` records those files as coming from the origin `autobahn`, so `cargo bake license:update` gives their Rust sources the Apache License's header and writes the license, their copyright and their list at the top of `license-autobahn.md`, keeping the notes below it. The forms of the extension model's permessage-deflate offers and responses, and the arguments of Autobahn's requests of an offer, come from Autobahn|Python, which is MIT, as `license-autobahn.md` says, and `license.md` lists its holder.
+
+## See Also
+
+- [`base-conformance`](https://docs.rs/base-conformance), the scaffolding the suite is built on: cases, verdicts, transcripts and the test macros.
+- [`base-http-websocket`](https://docs.rs/base-http-websocket), Base's WebSocket implementation, whose tests run this suite.
+- [Autobahn|Testsuite](https://github.com/crossbario/autobahn-testsuite), whose cases the suite ports.

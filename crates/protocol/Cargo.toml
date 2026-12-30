@@ -10,6 +10,10 @@ readme = "readme.md"
 keywords = ["http", "alpn", "protocol", "negotiation"]
 categories = ["web-programming", "network-programming"]
 
+# docs.rs documents every feature, so that HTTP/2's items appear in the docs.
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 base-http1 = { version = "0.8.0", path = "../http1" }
 base-http2 = { version = "0.8.0", path = "../http2", optional = true }

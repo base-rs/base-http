@@ -56,7 +56,7 @@ fn handle<B: ReadableBody>(
 # let _ = (handle::<EmptyBody>, Status::OK);
 ```
 
-[`examples/echo.rs`](examples/echo.rs) is a whole server, with a handler whose body is the session or an empty body.
+[`examples/echo.rs`](https://github.com/base-rs/base-http/blob/main/crates/websocket/examples/echo.rs) is a whole server, with a handler whose body is the session or an empty body.
 
 ## Opening a WebSocket
 
@@ -150,6 +150,13 @@ Text is checked as UTF-8 as each piece arrives, unmasked and checked in one pass
 
 The encoder writes frame headers as `FrameHeader` values of at most 14 bytes, which are `base-http` body data, so sending a frame allocates nothing; `Encoder::message` writes the header of any `Message` or `OwnedMessage`. It continues fragmented messages and checks the rules a sender must keep. `ClosePayload` holds a close frame's code and reason inline. `session::write_message` writes either into a body buffer: an owned message's payload of more than 1 KiB, kept with `into_owned` or made with `OwnedMessage::binary` or `text`, is given without a copy after its header, which the buffer keeps in front of it as its own data, so that one message sent to many connections costs each a header written and a count, and neither a copy nor an allocation; anything else is copied after the header, costing what encoding and copying it directly does.
 
-A fuzz target in `fuzz` compares the decoder with a model of the rules and with tungstenite on arbitrary input, split into arbitrary chunks, read into the input, copied or adopted, and read either way, with text checked or not; run `cargo fuzz run decode corpus/decode seeds/decode -- -dict=decode.dict` there with a nightly toolchain, so that it starts from the seed inputs and the dictionary of the rules' edges. A second target, `hostile`, reads through the session layer from bodies that misbehave as the fuzzer chooses, changing, advancing, clearing or swapping the buffer they are lent, giving rather than reading, or leaking a read, and turns text checking on and off between reads, panicking when text the decoder offers is not UTF-8 or a message kept with `into_owned` changes; run it with `ASAN_OPTIONS=detect_leaks=0 cargo fuzz run hostile corpus/hostile seeds/hostile -- -detect_leaks=0`, since a leaked read leaks by design. Tests check that steady-state decoding and encoding allocate nothing per frame, and [`benchmarks/websocket`](../../benchmarks/websocket/readme.md) measures the codec.
+A fuzz target in `fuzz` compares the decoder with a model of the rules and with tungstenite on arbitrary input, split into arbitrary chunks, read into the input, copied or adopted, and read either way, with text checked or not; run `cargo fuzz run decode corpus/decode seeds/decode -- -dict=decode.dict` there with a nightly toolchain, so that it starts from the seed inputs and the dictionary of the rules' edges. A second target, `hostile`, reads through the session layer from bodies that misbehave as the fuzzer chooses, changing, advancing, clearing or swapping the buffer they are lent, giving rather than reading, or leaking a read, and turns text checking on and off between reads, panicking when text the decoder offers is not UTF-8 or a message kept with `into_owned` changes; run it with `ASAN_OPTIONS=detect_leaks=0 cargo fuzz run hostile corpus/hostile seeds/hostile -- -detect_leaks=0`, since a leaked read leaks by design. Tests check that steady-state decoding and encoding allocate nothing per frame, and [`benchmarks/websocket`](https://github.com/base-rs/base-http/blob/main/benchmarks/websocket/readme.md) measures the codec.
 
 Neither performs I/O nor uses a scheduler, so a session over Base HTTP bodies, a blocking thread or any other I/O model can drive them. Rust 1.92 is the declared minimum. The library denies `unsafe` code, allowing it in one function, which offers text the decoder checked as it arrived, or that was given as text, as `&str` without checking it again.
+
+## See Also
+
+- [`base-http-websocket-conformance`](https://docs.rs/base-http-websocket-conformance) is the WebSocket conformance suite this crate's tests run against its server and client.
+- [`base-http`](https://docs.rs/base-http) defines the bodies a session reads and writes.
+- [`base-http-server`](https://docs.rs/base-http-server) serves the switching response whose body is the session.
+- [`base-http-client`](https://docs.rs/base-http-client)'s `Client` makes the handshake's request for `client::connect`, behind the `client` feature.
