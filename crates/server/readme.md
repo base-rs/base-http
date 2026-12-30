@@ -43,3 +43,110 @@ Run `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warning
 Requests and responses expose `.metadata` (`RequestMetadata` / `ResponseMetadata`) and raw ordered `.fields`. HTTP/1 has already extracted framing and connection controls before the handler runs. Body trailers arrive with the end of a read, in the `End` the read returns; an application can forward them with the body's data or explicitly accumulate them in `HttpHeaders`.
 
 `Endpoint::with_tls` encrypts every connection the endpoint accepts with its acceptor, which carries the server's identity. TLS handshakes share the bounded connection supervisor, allowing acceptance to continue while a peer stalls. `Options::protocols` supplies ALPN offers; `base-http-protocol` selects the HTTP engine before codec construction. `serve_tls_connection` serves an already accepted connection: any implementation of base-endpoint's `TlsDuplex`, such as the `tls::Connection` that `tls::Acceptor` returns. HTTP/1 framing remains independent of encryption. Absent ALPN is allowed by default; `require_alpn` makes selection strict.
+
+## CPU-heavy handlers
+
+A connection's driver polls all its handlers itself, so one connection's handlers, including its concurrent HTTP/2 streams, share one core at a time. A handler with heavy CPU work, such as hashing, compression or rendering, can run that work as a task of its own and await it. The work then runs on any of the scheduler's workers while the connection keeps reading, writing and polling its other handlers. Spawning needs the scheduler's `Spawn` capability, and the spawned future and its output must be `Send + 'static`, so the work owns what it uses, moved or copied from the request:
+
+```rust
+use base_http::{
+    Request, Response, Status,
+    body::{BufferedBody, ReadableBody},
+};
+use base_http_server::{Handler, ServerContext};
+use base_scheduler::{Cancellation, Spawn};
+use std::convert::Infallible;
+
+// Stands for work that keeps a core busy.
+fn render(path: &str) -> String {
+    format!("rendered {path}")
+}
+
+struct Pages<'s, S>(&'s S);
+impl<'h, S: Spawn + Sync> Handler<'h, ServerContext> for Pages<'_, S> {
+    type Error = Infallible;
+    type Body<B: ReadableBody + 'h> = BufferedBody;
+
+    async fn call<B: ReadableBody + 'h>(
+        &self,
+        request: Request<B>,
+        _: &mut ServerContext,
+        _: &Cancellation,
+    ) -> Result<Response<BufferedBody>, Infallible> {
+        let path = request.metadata.path.map(|path| path.as_str().to_owned());
+        let page = match self.0.spawn(async move { render(path.as_deref().unwrap_or("/")) }) {
+            Ok(task) => task.await.ok(),
+            Err(_) => None,
+        };
+        Ok(match page {
+            Some(page) => Response::new(Status::OK, page.into()),
+            None => Response::new(Status::INTERNAL_SERVER_ERROR, BufferedBody::default()),
+        })
+    }
+}
+```
+
+Awaiting the handle returns the work's output, or a `TaskError` if the work panicked or was destroyed. Dropping the handle, as cancelling the exchange does, requests the work's destruction, which happens once any poll in progress returns; work that does all its computing in one poll therefore runs to its end.
+
+In the scoped mode, the work can borrow instead of owning. Run the server within the scheduler's scoped spawn, `scheduler.scope`, give the handler the scope, and spawn with `Scope::spawn`, which takes futures and outputs that are `Send` and outlive the scope, so they may borrow anything created before it, as `std::thread::scope`'s threads may. They still cannot borrow the request, the handler's locals or the handler itself, so copy its `&'env` fields out before spawning, as `templates` is here. The handler holds the scope, so it is created inside it, and the server polls its connections within the scope's root, on the thread that entered the scope, with `run(scope.scheduler(), …)`. In the spawned mode this is not possible, since the handler must outlive the scope:
+
+```rust
+use base_http::{
+    Request, Response, Status,
+    body::{BufferedBody, ReadableBody},
+};
+use base_http_server::{Endpoint, Handler, Options, Server, ServerContext};
+use base_scheduler::{Cancellation, Scope, SpawnScoped, TaskError};
+use base_scheduler_native::NativeScheduler;
+use std::{collections::HashMap, convert::Infallible};
+
+struct Pages<'scope, 'env, S: SpawnScoped> {
+    scope: &'scope Scope<'scope, 'env, S>,
+    // Borrowed by the spawned work, with no `Arc`.
+    templates: &'env HashMap<String, String>,
+}
+impl<'h, S: SpawnScoped + Sync> Handler<'h, ServerContext> for Pages<'_, '_, S> {
+    type Error = Infallible;
+    type Body<B: ReadableBody + 'h> = BufferedBody;
+
+    async fn call<B: ReadableBody + 'h>(
+        &self,
+        request: Request<B>,
+        _: &mut ServerContext,
+        _: &Cancellation,
+    ) -> Result<Response<BufferedBody>, Infallible> {
+        let path = request.metadata.path.map(|path| path.as_str().to_owned());
+        let templates = self.templates;
+        let page = match self.scope.spawn(async move {
+            let path = path.as_deref().unwrap_or("/");
+            templates.get(path).map(|template| template.repeat(2))
+        }) {
+            Ok(task) => task.await,
+            Err(_) => Err(TaskError::Cancelled),
+        };
+        Ok(match page {
+            Ok(Some(page)) => Response::new(Status::OK, page.into()),
+            Ok(None) => Response::new(Status::NOT_FOUND, BufferedBody::default()),
+            Err(_) => Response::new(Status::INTERNAL_SERVER_ERROR, BufferedBody::default()),
+        })
+    }
+}
+
+fn serve(
+    scheduler: &NativeScheduler,
+    templates: &HashMap<String, String>,
+    cancellation: &Cancellation,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let options = Options::default();
+    scheduler.scope(async |scope| {
+        let endpoint = Endpoint::bind(scope.scheduler(), ([127, 0, 0, 1], 8080).into()).await?;
+        let pages = Pages { scope, templates };
+        Server::new(&pages, endpoint, &options)
+            .run(scope.scheduler(), cancellation)
+            .await?;
+        Ok(())
+    })
+}
+```
+
+Measured with the first pattern, on a 4-core Xeon over loopback, on one HTTP/2 connection with 128 streams, each request hashing for about 52 µs: work in the handler stayed near 17,000 requests a second on 1 worker and on 4, while the same work spawned reached 33,000 on 2 workers and 52,000 on 4 (3 physical cores). The [HTTP/2 design](../../design/http2.md#protocol-core-and-connection-driver) records why base-http does not spawn a task per stream itself.
