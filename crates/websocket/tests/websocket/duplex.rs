@@ -788,6 +788,64 @@ fn a_closing_run_whose_peer_stops_reading_times_out() {
     assert!(server.is_closed());
 }
 
+// A closing run's drain of its queued output whose timer cannot be armed
+// ends as one that timed out does, but reports the clock's failure.
+#[test]
+fn a_closing_run_whose_drain_has_no_timer_reports_the_clock() {
+    let clock = crate::support::timer_limited();
+    let never = Cancellation::never();
+    let _held = crate::support::hold_every_timer(&clock, &never);
+    let (mut server, _peer, _output) = raw_server(&clock, options(), 1);
+    let ended = block_on(server.duplex(
+        async |_, sender| {
+            sender.write(&Message::Text("x".into()), &never).await?;
+            // Queued, the close cannot be written: the run returns at once.
+            assert!(
+                poll_once(sender.close(CloseCode::NORMAL, "", &never))
+                    .await
+                    .is_none()
+            );
+            Ok(())
+        },
+        &never,
+    ));
+    assert!(
+        matches!(&ended, Err(Error::Clock(error)) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "{ended:?}"
+    );
+    assert!(server.is_closed());
+}
+
+// A client's wait for the server's end whose timer cannot be armed ends as
+// one that timed out does, but reports the clock's failure.
+#[test]
+fn a_client_run_whose_wait_for_the_end_has_no_timer_reports_the_clock() {
+    let clock = crate::support::timer_limited();
+    let never = Cancellation::never();
+    let _held = crate::support::hold_every_timer(&clock, &never);
+    let (mut client, mut peer, mut output) = raw_client(&clock, options(), LIMIT);
+    let (ended, _peer) = block_on(zip(
+        client.duplex(
+            async |reader, sender| {
+                sender.close(CloseCode::NORMAL, "", &never).await?;
+                assert!(matches!(reader.read(&never).await?, Message::Close(_)));
+                Ok(())
+            },
+            &never,
+        ),
+        async {
+            let _ = take(&mut output, 8).await;
+            give(&mut peer, &[0x88, 0]).await;
+            // Kept until the run is done, so the input never ends.
+            peer
+        },
+    ));
+    assert!(
+        matches!(&ended, Err(Error::Clock(error)) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "{ended:?}"
+    );
+}
+
 #[test]
 fn a_client_run_waits_for_the_server_to_end_within_the_close_timeout() {
     let clock = NativeScheduler::new().unwrap();

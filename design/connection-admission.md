@@ -14,7 +14,7 @@ Connections beyond what the server accepts wait in the kernel's listen backlog, 
 
 ### Resource exhaustion
 
-Accept failures for lack of descriptors, buffers or memory (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, and Windows `WSAEMFILE` and `WSAENOBUFS`) neither end serving nor spin: acceptance waits 100 ms on the scheduler's clock, honouring cancellation, and tries again, while existing connections keep progressing, as [implementation](implementation.md) describes. The listener stays open, so pending peers stay in the backlog.
+Accept failures for lack of descriptors, buffers or memory (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, and Windows `WSAEMFILE` and `WSAENOBUFS`) do not end serving, nor, while the scheduler's clock has a timer free, spin: acceptance waits 100 ms on that clock, honouring cancellation, and tries again, while existing connections keep progressing, as [implementation](implementation.md) describes. While the clock has no timer free for that wait, acceptance retries after yielding instead, and so spins until a timer frees or the failure ends, rather than ending serving. The listener stays open, so pending peers stay in the backlog.
 
 ### Visible stalls
 

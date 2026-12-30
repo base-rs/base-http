@@ -103,10 +103,24 @@ impl WritableStream for Pipe {
     }
 }
 
-// A clock that moves only when the test advances it.
+// A clock that moves only when the test advances it, and that counts its
+// timers, or refuses them, as a full queue does.
 struct TestClock {
     now: Mutex<Instant>,
     wakers: Mutex<Vec<Waker>>,
+    refusing: AtomicBool,
+    refusal_count: AtomicUsize,
+    // The timers made and not yet dropped, each holding its place.
+    timer_count: Arc<AtomicUsize>,
+}
+
+// A timer's place in its clock's queue, held until the timer is dropped.
+struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl TestClock {
@@ -114,7 +128,19 @@ impl TestClock {
         Self {
             now: Mutex::new(Instant::now()),
             wakers: Mutex::default(),
+            refusing: AtomicBool::new(false),
+            refusal_count: AtomicUsize::new(0),
+            timer_count: Arc::default(),
         }
+    }
+
+    // Refuse every timer from now on.
+    fn refuse(&self) {
+        self.refusing.store(true, Ordering::Relaxed);
+    }
+
+    fn timer_count(&self) -> usize {
+        self.timer_count.load(Ordering::Relaxed)
     }
 
     fn advance(&self, duration: Duration) {
@@ -133,7 +159,22 @@ impl Clock for TestClock {
         deadline: Instant,
         _: &Cancellation,
     ) -> impl Future<Output = base_scheduler::OperationResult<()>> + Send {
+        let place = if self.refusing.load(Ordering::Relaxed) {
+            let refused = self.refusal_count.fetch_add(1, Ordering::Relaxed) + 1;
+            assert!(refused < 100, "a refused timer is armed again and again");
+            None
+        } else {
+            self.timer_count.fetch_add(1, Ordering::Relaxed);
+            Some(Place(self.timer_count.clone()))
+        };
         poll_fn(move |context| {
+            if place.is_none() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "worker timer queue is full",
+                )
+                .into()));
+            }
             if self.now() >= deadline {
                 Poll::Ready(Ok(()))
             } else {
@@ -1314,6 +1355,84 @@ fn the_reader_s_timer_does_not_keep_the_connection_s_state() {
     clock.advance(Duration::from_secs(10));
 }
 
+// A timer the clock cannot arm, as when its queue is full, is not a
+// deadline met: the connection fails with INTERNAL_ERROR at once, rather
+// than the reader arming it again and again.
+#[test]
+fn a_deadline_without_a_timer_fails_the_connection() {
+    let clock = TestClock::new();
+    clock.refuse();
+    let driver = server(Options::default(), &clock);
+    let mut peer = Peer::new(Options::default());
+    let pipes = pipes(&peer);
+    let served = serve(&driver, pipes, &clock, |_| async {});
+    let scenario = peer.until(|peer| {
+        peer.events.iter().any(|event| {
+            matches!(
+                event,
+                Event::GoAway {
+                    code: ErrorCode::INTERNAL_ERROR,
+                    ..
+                }
+            )
+        })
+    });
+    let (served, ()) = block_on(zip(served, scenario));
+    match served.read {
+        Some(Err(Error::Clock(error))) => {
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(served.write.is_ok());
+    assert_eq!(clock.refusal_count.load(Ordering::Relaxed), 1);
+    match driver.error() {
+        Some(Error::Protocol(error)) => assert_eq!(error.code(), ErrorCode::INTERNAL_ERROR),
+        other => panic!("{other:?}"),
+    }
+}
+
+// The reader holds a timer of its clock's only while a deadline is due:
+// none once the handshake is done, and none once the input's return to the
+// heap has rung, rather than keeping the last timer it armed.
+#[test]
+fn the_reader_holds_a_timer_only_while_a_deadline_is_due() {
+    let clock = TestClock::new();
+    let driver = server(Options::default(), &clock);
+    let mut peer = Peer::new(Options::default());
+    let pipes = pipes(&peer);
+    let served = serve(&driver, pipes, &clock, |incoming| {
+        let driver = driver.clone();
+        async move { echo(&driver, incoming).await }
+    });
+    let body = vec![7; 32_768];
+    let scenario = async {
+        let id = peer.open("/echo", Some(body.len() as u64), false);
+        peer.until(|peer| peer.connection.send_capacity(id) >= body.len())
+            .await;
+        delivered(&peer).await;
+        assert!(driver.lock().connection.deadline().is_none());
+        assert_eq!(clock.timer_count(), 0);
+        // A bulk read arms the input's return to the heap, which, once the
+        // handler holds none of its pool's slots, drops the pool too.
+        peer.send(id, &body, true);
+        peer.until(|peer| peer.ended(id)).await;
+        assert_eq!(peer.received[&id], body);
+        delivered(&peer).await;
+        assert_eq!(clock.timer_count(), 1);
+        clock.advance(Duration::from_millis(300));
+        delivered(&peer).await;
+        let probe = driver.probe();
+        assert_eq!((probe.release_count, probe.drop_count), (1, 1), "{probe:?}");
+        assert_eq!(clock.timer_count(), 0);
+        peer.to_server.close();
+    };
+    let (served, ()) = block_on(zip(served, scenario));
+    assert!(matches!(served.read, Some(Ok(()))));
+    assert!(served.write.is_ok());
+    assert!(driver.error().is_none());
+}
+
 #[test]
 fn the_reader_lets_the_application_run_while_too_much_data_waits_unread() {
     let clock = TestClock::new();
@@ -1784,6 +1903,15 @@ fn errors_describe_themselves() {
         assert_eq!(error.to_string(), text);
         assert!(std::error::Error::source(&error).is_none());
     }
+    let clock = Error::Clock(Arc::new(io::Error::other("full")));
+    assert_eq!(
+        clock.to_string(),
+        "HTTP/2 connection's timer could not be armed"
+    );
+    assert_eq!(
+        std::error::Error::source(&clock).unwrap().to_string(),
+        "full"
+    );
     let body = Error::Body(BodyError::Abandoned);
     assert_eq!(body.to_string(), "HTTP/2 outgoing body failed");
     assert!(std::error::Error::source(&body).is_some());

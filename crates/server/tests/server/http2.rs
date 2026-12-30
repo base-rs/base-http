@@ -666,6 +666,43 @@ fn detection_waits_at_most_the_preface_timeout() {
     }
 }
 
+// Detection that cannot arm its timer, as when the scheduler's timers are
+// all held, ends the connection with the clock's error: the peer was not
+// late.
+#[test]
+fn detection_without_a_timer_reports_the_clock() {
+    let scheduler = timer_limited();
+    let never = Cancellation::never();
+    let options = http2(Plaintext::Detect);
+    let (served, response) = block_on(async {
+        let (listener, address) = listener(&scheduler).await;
+        let peer = std::thread::spawn(move || {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut response = Vec::new();
+            // The connection may end with a reset.
+            let _ = socket.read_to_end(&mut response);
+            response
+        });
+        let (socket, _) = scheduler.socket_accept(&listener, &never).await.unwrap();
+        scheduler.socket_close(listener).await.unwrap();
+        let held = hold_every_timer(&scheduler, &never);
+        let served =
+            base_http_server::serve_connection(&scheduler, socket, &Demo::new(), &options, &never)
+                .await;
+        drop(held);
+        (served, peer.join().unwrap())
+    });
+    block_on(scheduler.shutdown());
+    match served {
+        Err(Error::Io(error)) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+        other => panic!("{other:?}"),
+    }
+    assert!(response.is_empty());
+}
+
 #[test]
 fn an_engine_that_is_not_enabled_is_refused() {
     let mut options = http2(Plaintext::Http2);
@@ -986,4 +1023,162 @@ fn a_connection_ends_only_once_its_lingering_exchanges_return() {
     });
     // Its response could not be sent.
     assert_eq!(served.unwrap(), 0);
+}
+
+// Answers with the CPU time, in nanoseconds, of the thread that runs it.
+#[cfg(unix)]
+struct ThreadTime;
+
+#[cfg(unix)]
+impl<'h> Handler<'h, ServerContext> for ThreadTime {
+    type Error = io::Error;
+    type Body<B: ReadableBody + 'h> = base_http::body::BufferedBody;
+    async fn call<B: ReadableBody + 'h>(
+        &self,
+        _: Request<B>,
+        _: &mut ServerContext,
+        _: &Cancellation,
+    ) -> Result<Response<base_http::body::BufferedBody>, io::Error> {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) },
+            0
+        );
+        let nanoseconds = time.tv_sec as u128 * 1_000_000_000 + time.tv_nsec as u128;
+        Ok(Response::new(
+            Status::OK,
+            nanoseconds.to_string().into_bytes().into(),
+        ))
+    }
+}
+
+// A scheduler of one worker, whose timers `hold_every_timer` can fill.
+fn timer_limited() -> base_scheduler_native::NativeScheduler {
+    base_scheduler_native::NativeScheduler::with_options(base_scheduler_native::NativeOptions {
+        worker_count: 1,
+        timer_capacity: 1,
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+// Timers holding every place in `clock`'s queue, so that the next one
+// fails with `WouldBlock`, as a full queue makes it, while they are kept.
+fn hold_every_timer<'c>(
+    clock: &'c base_scheduler_native::NativeScheduler,
+    never: &'c Cancellation,
+) -> Vec<std::pin::Pin<Box<dyn Future<Output = base_scheduler::OperationResult<()>> + 'c>>> {
+    use base_scheduler::{Clock, OperationError};
+    use std::task::{Context, Poll, Waker};
+    let deadline = clock.now() + Duration::from_secs(3600);
+    let mut held = Vec::new();
+    loop {
+        let mut timer: std::pin::Pin<Box<dyn Future<Output = _>>> =
+            Box::pin(clock.sleep_until(deadline, never));
+        match timer.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Pending => held.push(timer),
+            Poll::Ready(Err(OperationError::Io(error))) => {
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                return held;
+            }
+            Poll::Ready(other) => panic!("{other:?}"),
+        }
+        assert!(held.len() < 1 << 16, "the queue has no limit");
+    }
+}
+
+// With the scheduler's timers all held, as by connections waiting for their
+// prefaces, a connection that cannot arm one for its preface's deadline is
+// failed with INTERNAL_ERROR, while the server goes on serving and
+// accepting. A refused connection that spun within one poll, as one taking
+// its refused timer as expiry did, would stall the server and never close,
+// so the refused peer's wait for its close would time out; one that spun
+// yielding would fail the bound on the CPU time of the thread running the
+// connections, the test's, which `run` interleaves them on. The connections' timers, and
+// the test's, are registered from threads that are not workers, so all go
+// to the one worker's queue.
+#[cfg(unix)]
+#[test]
+fn a_connection_without_a_timer_fails_without_stopping_the_server() {
+    let scheduler = timer_limited();
+    let options = http2(Plaintext::Http2);
+    let never = Cancellation::never();
+    let statistics = std::thread::scope(|scope| {
+        let (listener, address) = block_on(listener(&scheduler));
+        let stop = Cancellation::new();
+        let peer_stop = stop.clone();
+        let (scheduler, never) = (&scheduler, &never);
+        let peer = scope.spawn(move || {
+            // A peer that fails stops the server at once.
+            struct Forced(Cancellation);
+            impl Drop for Forced {
+                fn drop(&mut self) {
+                    if std::thread::panicking() {
+                        self.0.cancel();
+                    }
+                }
+            }
+            let _forced = Forced(peer_stop.clone());
+            let connect = || {
+                let socket = TcpStream::connect(address).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                socket
+            };
+            let thread_time = |peer: &mut Peer| {
+                let id = peer.open("/", None);
+                let (status, body) = peer.response(id);
+                assert_eq!(status, Status::OK);
+                String::from_utf8(body).unwrap().parse::<u128>().unwrap()
+            };
+            // An established connection holds no timer once the server has
+            // its SETTINGS acknowledged, which a PING after it shows.
+            let mut established = Peer::new(connect());
+            let before = thread_time(&mut established);
+            established.connection.ping(*b"settled!");
+            established.flush();
+            established.until(|peer| {
+                peer.events
+                    .iter()
+                    .any(|event| matches!(event, Event::Pong { data } if data == b"settled!"))
+            });
+            let held = hold_every_timer(scheduler, never);
+            let mut refused = Peer::new(connect());
+            refused.closed();
+            assert!(refused.events.iter().any(|event| matches!(
+                event,
+                Event::GoAway {
+                    code: ErrorCode::INTERNAL_ERROR,
+                    ..
+                }
+            )));
+            std::thread::sleep(Duration::from_millis(300));
+            let after = thread_time(&mut established);
+            let spent = Duration::from_nanos((after - before) as u64);
+            assert!(spent < Duration::from_millis(100), "{spent:?}");
+            // Once timers are free again, so are new connections.
+            drop(held);
+            let mut next = Peer::new(connect());
+            thread_time(&mut next);
+            peer_stop.cancel_by(None);
+        });
+        let statistics = block_on(
+            base_http_server::Server::new(
+                &ThreadTime,
+                base_http_server::Endpoint::new(listener),
+                &options,
+            )
+            .run(scheduler, &stop),
+        )
+        .unwrap();
+        peer.join().unwrap();
+        statistics
+    });
+    block_on(scheduler.shutdown());
+    assert_eq!(statistics.requests, 3);
+    assert_eq!(statistics.connections, 3);
 }

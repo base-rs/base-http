@@ -26,7 +26,7 @@ use std::{
 
 use base_buffer::OwnedBuffer;
 use base_http::body::{BodyError, BufferList, End, ReadableBody, WritableBody};
-use base_scheduler::{Cancellation, Clock};
+use base_scheduler::{Cancellation, Clock, TimeoutError};
 use event_listener::EventListener;
 
 use crate::{
@@ -147,7 +147,8 @@ impl<I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'_, I, O, C>
                 }
             })
             .await;
-            let mut finished = true;
+            // Why the drain did not finish, if it did not.
+            let mut unfinished = None;
             if written.is_none() {
                 // What the application queued leaves before the run ends,
                 // within the close timeout once the session is closing.
@@ -166,15 +167,16 @@ impl<I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'_, I, O, C>
                     // Boxed, as the close is: the run drains once.
                     match cold(clock.timeout(timeout, draining)).await {
                         Ok(result) => written = Some(result),
-                        Err(_) => {
+                        Err(timeout) => {
                             writer.set(None);
-                            finished = false;
+                            unfinished = Some(timeout);
                         }
                     }
                 } else {
                     written = Some(draining.await);
                 }
             }
+            let finished = unfinished.is_none();
             let state = shared.lock();
             // A client whose handshake, started by its sender, finished.
             let waits = finished
@@ -187,14 +189,19 @@ impl<I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'_, I, O, C>
             (
                 application.expect("the application returned"),
                 written,
-                (finished, waits, lingers),
+                (unfinished, waits, lingers),
             )
         };
-        let (finished, waits, lingers) = finished;
-        if !finished {
+        let (unfinished, waits, lingers) = finished;
+        if let Some(timeout) = unfinished {
             self.closing = Closing::Done;
             self.end_output_abruptly();
-            return Err(Error::CloseTimeout);
+            // A timer that could not be armed ends the drain as the timeout
+            // does, but is reported as the clock's failure.
+            return Err(match timeout {
+                TimeoutError::Elapsed => Error::CloseTimeout,
+                TimeoutError::Clock(error) => Error::Clock(error.into()),
+            });
         }
         if let Some(Err(error)) = written {
             return Err(error);
@@ -207,7 +214,10 @@ impl<I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'_, I, O, C>
             match cold(clock.timeout(timeout, self.wait_for_end(cancellation))).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => return Err(error),
-                Err(_) => return Err(Error::CloseTimeout),
+                Err(TimeoutError::Elapsed) => return Err(Error::CloseTimeout),
+                // A timer that could not be armed ends the wait as the
+                // timeout does, but is reported as the clock's failure.
+                Err(TimeoutError::Clock(error)) => return Err(Error::Clock(error.into())),
             }
         }
         application

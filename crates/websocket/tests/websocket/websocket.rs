@@ -417,6 +417,22 @@ fn a_server_close_does_not_wait_for_the_end() {
     });
 }
 
+// A closing handshake whose timer cannot be armed ends as one that timed out
+// does, but reports the clock's failure.
+#[test]
+fn closing_without_a_timer_reports_the_clock() {
+    let clock = crate::support::timer_limited();
+    let never = Cancellation::never();
+    let _held = crate::support::hold_every_timer(&clock, &never);
+    let (mut server, _peer, _output) = raw_server(&clock, options());
+    let error = block_on(server.close(CloseCode::NORMAL, "", &never)).unwrap_err();
+    assert!(
+        matches!(&error, Error::Clock(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "{error:?}"
+    );
+    assert!(server.is_closed());
+}
+
 #[test]
 fn closing_times_out_without_the_peer() {
     let clock = NativeScheduler::new().unwrap();
