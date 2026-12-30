@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! HTTP/2 ([RFC 9113](https://www.rfc-editor.org/rfc/rfc9113.html)) for Base. The [`frame`] module reads and writes frames, and a [`Connection`] keeps one connection's state, flow control and header compression; neither performs I/O.
+//! The [`frame`] module reads and writes HTTP/2 frames, and a [`Connection`] keeps one connection's state, flow control and header compression; neither performs I/O.
 #![doc = include_str!("../readme.md")]
 #![forbid(unsafe_code)]
 

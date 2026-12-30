@@ -1,8 +1,9 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Application handlers and supervised HTTP/1 connections over Base scheduler
-//! capabilities. All connection futures are owned and joined by the server.
+//! Application handlers and supervised HTTP/1 and, with the `http2` feature,
+//! HTTP/2 connections over Base scheduler capabilities. All connection
+//! futures are owned and joined by the server.
 #![doc = include_str!("../readme.md")]
 #![forbid(unsafe_code)]
 

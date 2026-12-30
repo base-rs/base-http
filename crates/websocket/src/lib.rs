@@ -1,7 +1,6 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! WebSocket ([RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html)) over Base HTTP bodies. The [`wire`] module is the protocol without I/O: a frame decoder and encoder that any I/O model can drive. The [`session`] module reads Base HTTP bodies into the decoder.
 #![doc = include_str!("../readme.md")]
 // One function makes a `&str` of text the decoder checked as it arrived,
 // without checking it twice; nothing else in the library is unsafe, and the

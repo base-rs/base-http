@@ -10,6 +10,10 @@ readme = "readme.md"
 keywords = ["http", "server", "web", "tls"]
 categories = ["web-programming::http-server", "network-programming"]
 
+# docs.rs documents every feature, so that HTTP/2's items appear in the docs.
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 base-http-protocol = { version = "0.8.0", path = "../protocol" }
 base-endpoint = "0.9.0"

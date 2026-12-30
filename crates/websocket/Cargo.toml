@@ -14,6 +14,10 @@ categories = ["web-programming::websocket", "network-programming"]
 # take by path.
 include = ["src/**", "/Cargo.toml", "/readme.md", "/license.md"]
 
+# docs.rs documents every feature, so that the `client` module appears in the docs.
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 # The decoder's input is a base-buffer `StreamBuffer`, and a message kept
 # beyond the next read is its `SharedBuffer`.

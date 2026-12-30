@@ -28,7 +28,7 @@ assert_eq!(metadata.method, Method::POST);
 # Ok::<(), base_http::FieldError>(())
 ```
 
-The [pooled client/server example](crates/client/examples/client_server.rs) sends POST requests through one endpoint pool to a local echo server. Run it with `cargo run --locked --manifest-path crates/client/Cargo.toml --example client_server`, adding `-- --https` for TLS. The [low-level example](crates/server/examples/client_server.rs) demonstrates direct ownership of the HTTP/1 lanes.
+The [pooled client/server example](https://github.com/base-rs/base-http/blob/main/crates/client/examples/client_server.rs) sends POST requests through one endpoint pool to a local echo server. Run it with `cargo run --locked --manifest-path crates/client/Cargo.toml --example client_server`, adding `-- --https` for TLS. The [low-level example](https://github.com/base-rs/base-http/blob/main/crates/server/examples/client_server.rs) demonstrates direct ownership of the HTTP/1 lanes.
 
 ## Releasing
 
@@ -96,7 +96,9 @@ See [releases.md](releases.md) for the full release history.
 ## See Also
 
 - [`base-http1`](https://docs.rs/base-http1) implements native HTTP/1 framing, [`base-http2`](https://docs.rs/base-http2) implements native HTTP/2 framing, connection state and flow control, [`base-http-protocol`](https://docs.rs/base-http-protocol) selects the protocol for a connection, [`base-http-client`](https://docs.rs/base-http-client) provides pooled client calls, [`base-http-server`](https://docs.rs/base-http-server) serves applications, [`base-http-content`](https://docs.rs/base-http-content) reads request content into declared forms and [`base-http-hpack`](https://docs.rs/base-http-hpack) implements HPACK field compression for HTTP/2, checked by the HPACK conformance suite, [`base-http-hpack-conformance`](https://docs.rs/base-http-hpack-conformance).
-- The [design documents](design/) record package boundaries, the roadmap and implementation evidence, and the [performance notes](performance.md) collect benchmark results and reproduction commands.
+- [`base-http-websocket`](https://docs.rs/base-http-websocket) implements WebSocket over Base HTTP bodies: a server accepts one in its handler and a client opens one, over a sans-IO frame codec.
+- [`base-http-websocket-conformance`](https://docs.rs/base-http-websocket-conformance) runs Autobahn|Testsuite's cases and cases of RFC 6455's opening handshake, judged by a reference model of its own; base-http-websocket's tests run it against its server and client.
+- The [design documents](https://github.com/base-rs/base-http/tree/main/design) record package boundaries, the roadmap and implementation evidence, and the [performance notes](https://github.com/base-rs/base-http/blob/main/performance.md) collect benchmark results and reproduction commands.
 - [`base-scheduler`](https://docs.rs/base-scheduler) defines the runtime-independent scheduler and socket capabilities these crates use.
 - [`base-pool`](https://docs.rs/base-pool) provides the connection pool behind the client.
 - [`base-endpoint`](https://docs.rs/base-endpoint) binds and connects endpoints through scheduler capabilities, including TLS.

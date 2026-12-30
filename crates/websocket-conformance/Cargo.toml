@@ -31,6 +31,11 @@ forbidden = [
 	"hyper",
 ]
 
+# docs.rs documents the runner, whose modules are public; `tls` adds nothing
+# public, and would build aws-lc-rs's C library.
+[package.metadata.docs.rs]
+features = ["runner"]
+
 [dependencies]
 base-conformance = { version = "0.1", features = ["network"] }
 # The peer's compressor for permessage-deflate's default window; the model decompresses with its own decoder.

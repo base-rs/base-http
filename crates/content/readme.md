@@ -59,4 +59,4 @@ When the content is refused, or reading or storing fails, the upload still arriv
 
 Uploads can go anywhere that implements `UploadStore`. `FileStore` creates each file exclusively, failing if anything, including a symbolic link, is at the path, with permissions 0600 on Unix unless `with_permissions` chooses others, and removes the file when the upload is aborted, which `read_content` does whenever writing it fails. Its destination function is given the declared field's path, never the submitted filename or media type. File operations run on the scheduler's blocking threads. A declaration without uploads can be read with `NoUploads`.
 
-See the [design requirements](../../design/content.md) for the behaviour this crate guarantees.
+See the [design requirements](https://github.com/base-rs/base-http/blob/main/design/content.md) for the behaviour this crate guarantees.

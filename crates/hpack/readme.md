@@ -32,8 +32,10 @@ The encoder follows changes to the peer's table size limit with `Encoder::set_ta
 
 ## Behaviour and conformance
 
-The [HTTP/2 requirements](../../design/http2.md) set this crate's boundary and bounds, and the [HPACK design note](../../design/hpack.md) records its interface, the `protocol-hpack` behaviour it does not reproduce, measurements and open questions. The tests run the RFC 7541 examples, `protocol-hpack`'s own tests and a selection of the [hpack-test-case](https://github.com/http2jp/hpack-test-case) corpus, whose provenance and licenses `tests/fixtures/readme.md` records, and compare against the independent `fluke-hpack` codec.
+The [HTTP/2 requirements](https://github.com/base-rs/base-http/blob/main/design/http2.md) set this crate's boundary and bounds, and the [HPACK design note](https://github.com/base-rs/base-http/blob/main/design/hpack.md) records its interface, the `protocol-hpack` behaviour it does not reproduce, measurements and open questions. The tests run the RFC 7541 examples, `protocol-hpack`'s own tests and a selection of the [hpack-test-case](https://github.com/http2jp/hpack-test-case) corpus, whose provenance and licenses `tests/fixtures/readme.md` records, and compare against the independent `fluke-hpack` codec.
 
 ## See Also
 
 - [`base-http`](https://docs.rs/base-http) defines the HTTP semantics that HTTP/2 maps these fields to.
+- [`base-http2`](https://docs.rs/base-http2) compresses HTTP/2's field sections with this crate.
+- [`base-http-hpack-conformance`](https://docs.rs/base-http-hpack-conformance) is the HPACK conformance suite this crate's tests run.
