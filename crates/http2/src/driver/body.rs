@@ -212,7 +212,7 @@ impl Inbox {
 ///
 /// Its data may share the storage the connection read it into, a slot of
 /// the connection's input pool, which a piece keeps allocated, with the
-/// rest of the pool's 576 KiB, for as long as it is held, after the
+/// rest of the pool's 360 KiB, for as long as it is held, after the
 /// connection ends too. Copy data kept beyond the exchange, such as a body
 /// cached, rather than keep the pieces read.
 #[derive(Debug)]
