@@ -336,6 +336,10 @@ mod tests {
     // A send on another thread racing the end of its exchange is refused:
     // either it sees the exchange has ended, or the end sees its mark and
     // clears what it handed over, waking it. Neither leaves it waiting.
+    // Natively the two sides rarely interleave, so this catches an end that
+    // misses a send already handed over (as the test above does, on one
+    // thread); under Miri, whose weak memory explores the interleavings, it
+    // also catches an ordering too weak for the handshake.
     #[test]
     fn a_send_racing_the_end_of_its_exchange_is_refused() {
         for _ in 0..2_000 {
