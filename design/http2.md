@@ -398,8 +398,8 @@ Every limit has the default below unless an application configures another. The 
 | Limit | Default | Reason |
 | --- | --- | --- |
 | `SETTINGS_MAX_CONCURRENT_STREAMS` advertised, and the client's local cap on streams per connection | 100 | RFC 9113 §6.5.2 recommends no fewer than 100. With handlers polled by the connection's driver, more streams add concurrency, not cores. |
-| Initial stream receive window | 1 MiB | Avoids window-limited uploads on high bandwidth-delay paths; Hyper's and Go's server defaults. Their clients advertise larger windows: Hyper 2 MiB, Go 4 MiB. |
-| Connection receive window | 1 MiB | Bounds unread data per connection to 1 MiB; Hyper's and Go's server defaults. Their clients advertise 5 MiB and 1 GiB. One stream left unread can hold the whole window, stalling other streams' uploads until it is read or discarded. |
+| Initial stream receive window | 8 MiB | Avoids window-limited uploads on high bandwidth-delay paths. Async::HTTP's default, and about Linux's default ceiling on a TCP receive buffer (`tcp_rmem`, at most 6 MiB), above which TCP limits first on hosts that are not tuned. Hyper's and Go's servers advertise 1 MiB, this table's value until 2026-12-30; their clients 2 MiB and 4 MiB. |
+| Connection receive window | 8 MiB | Bounds unread data per connection to 8 MiB, 32 GiB at the server's default limit of 4,096 connections, which connections reach only while their applications read more slowly than their peers send; while applications keep up, memory is unchanged, since the server holds only what the application has not read. A client shares the default, and so holds up to 8 MiB of unread response data a connection. Async::HTTP's default; Hyper's and Go's servers use 1 MiB, this table's value until 2026-12-30, and their clients 5 MiB and 1 GiB. One stream left unread can hold the whole window, stalling other streams' uploads until it is read or discarded. |
 | `SETTINGS_MAX_FRAME_SIZE` advertised | 16 KiB | Protocol default, matching a TLS record; larger frames delay other streams' frames. Hyper's default; Go advertises 1 MiB. |
 | `SETTINGS_HEADER_TABLE_SIZE` advertised, and the encoder's cap on the peer's value | 4 KiB | Protocol default. Capping the encoder bounds memory per connection however large a table the peer offers. |
 | `SETTINGS_MAX_HEADER_LIST_SIZE` advertised and enforced | 32 KiB | Matches HTTP/1's `head_size_limit`. The two are measured differently: HTTP/2 charges each field 32 bytes beyond its name and value, and HTTP/1 counts wire bytes, so a head near the limit can be accepted over one version and refused over the other. |
@@ -422,6 +422,8 @@ Reference values were checked on 2026-11-20 at [Hyper `21da6a5`](https://github.
 ### Rationale
 
 The table was decided on 2026-11-20 as drafted: 100 streams, 1 MiB windows, 16 KiB frames, a 32 KiB header list, 64 KiB header blocks, nghttp2-derived abuse budgets and 10 second timeouts. Finite, documented defaults make the abuse limits effective without configuration, and tie memory per connection to a stated bound. Aligning header limits with HTTP/1 keeps behavior close across versions.
+
+On 2026-12-30 the user decided that both receive windows default to 8 MiB in 0.9.0, frames staying at 16 KiB. Measured on loopback, 4 MiB windows were faster than 1 MiB, and 8 MiB no slower than 4 MiB. An adaptive window, grown from PING-based estimates of bandwidth and delay as Hyper and Go do, would let long, fat paths exceed 8 MiB without raising every connection's worst case; it is left for later, measured then under emulated latency.
 
 ### Scope
 

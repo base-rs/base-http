@@ -76,8 +76,8 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            stream_window_size: 1 << 20,
-            connection_window_size: 1 << 20,
+            stream_window_size: 8 << 20,
+            connection_window_size: 8 << 20,
             frame_size_limit: 1 << 14,
             header_table_size: 4096,
             header_list_size_limit: 32 << 10,

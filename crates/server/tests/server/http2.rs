@@ -357,14 +357,21 @@ impl Peer {
         peer
     }
 
+    // A peer with `options` rather than the defaults.
+    fn with_options(socket: TcpStream, options: base_http2::Options) -> Self {
+        let mut peer = Self::unsent_with_options(socket, options);
+        peer.flush();
+        peer
+    }
+
     fn unsent(socket: TcpStream) -> Self {
+        Self::unsent_with_options(socket, base_http2::Options::default())
+    }
+
+    fn unsent_with_options(socket: TcpStream, options: base_http2::Options) -> Self {
         Self {
             socket,
-            connection: Connection::new(
-                Role::Client,
-                base_http2::Options::default(),
-                Instant::now(),
-            ),
+            connection: Connection::new(Role::Client, options, Instant::now()),
             input: StreamBuffer::new(),
             events: Vec::new(),
             received: HashMap::new(),
@@ -897,11 +904,13 @@ fn a_reset_while_a_body_is_sent_drops_only_its_body() {
         peer.flush();
         assert_eq!(peer.get("/"), (Status::OK, b"hello".to_vec()));
         // No more of it is sent once the reset is read: what follows the
-        // next response is bounded by what was in flight.
+        // next response is bounded by what was in flight, within the peer's
+        // stream window.
+        let window = base_http2::Options::default().stream_window_size as usize;
         let before = peer.received.get(&streaming).map_or(0, Vec::len);
         assert_eq!(peer.get("/"), (Status::OK, b"hello".to_vec()));
         let after = peer.received.get(&streaming).map_or(0, Vec::len);
-        assert!(after - before <= 1 << 20, "{before} then {after}");
+        assert!(after - before <= window, "{before} then {after}");
         peer.socket.shutdown(Shutdown::Write).unwrap();
         peer.closed();
     });

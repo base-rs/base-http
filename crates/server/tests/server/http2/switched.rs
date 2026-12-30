@@ -9,6 +9,25 @@ use super::*;
 use crate::streamable::{Mode, SIZE, Switch};
 use base_http::{Protocol, body::BufferList};
 
+// Windows of 1 MiB on both ends, smaller than what the tests that use them
+// send, so that their peers wait for credit.
+const WINDOW_SIZE: u32 = 1 << 20;
+
+fn windows() -> base_http2::Options {
+    base_http2::Options {
+        stream_window_size: WINDOW_SIZE,
+        connection_window_size: WINDOW_SIZE,
+        ..base_http2::Options::default()
+    }
+}
+
+fn http2_windows() -> Options {
+    Options {
+        http2: windows(),
+        ..http2(Plaintext::Http2)
+    }
+}
+
 impl Peer {
     // Open a CONNECT, an extended one for `protocol`.
     fn connect(&mut self, protocol: Option<&str>) -> StreamId {
@@ -89,51 +108,43 @@ fn a_connect_s_streaming_body_echoes_its_stream_and_both_ends_close_in_order() {
 
 #[test]
 fn a_streaming_body_writes_and_reads_more_than_a_window_at_once() {
-    let (served, ()) = serve(
-        Switch(Mode::Duplex),
-        http2(Plaintext::Http2),
-        |socket, _| {
-            let mut peer = Peer::new(socket);
-            let id = peer.connect(None);
-            peer.send(id, &vec![b'r'; SIZE], true);
-            peer.until(|peer| peer.ended(id));
-            assert_eq!(peer.received[&id].len(), SIZE);
-            assert_eq!(peer.reset(id), None);
-            peer.socket.shutdown(Shutdown::Write).unwrap();
-            peer.closed();
-        },
-    );
+    let (served, ()) = serve(Switch(Mode::Duplex), http2_windows(), |socket, _| {
+        let mut peer = Peer::with_options(socket, windows());
+        let id = peer.connect(None);
+        peer.send(id, &vec![b'r'; SIZE], true);
+        peer.until(|peer| peer.ended(id));
+        assert_eq!(peer.received[&id].len(), SIZE);
+        assert_eq!(peer.reset(id), None);
+        peer.socket.shutdown(Shutdown::Write).unwrap();
+        peer.closed();
+    });
     assert_eq!(served.unwrap(), 1);
 }
 
 #[test]
 fn a_stream_its_session_ended_awaits_its_peer_s_end_and_returns_its_credit() {
-    let (served, ()) = serve(
-        Switch(Mode::Return),
-        http2(Plaintext::Http2),
-        |socket, _| {
-            let mut peer = Peer::new(socket);
-            let id = peer.connect(None);
-            // The session returned without ending its output, which the server
-            // ends.
-            peer.until(|peer| peer.ended(id));
-            assert_eq!(peer.received[&id], b"early");
-            // Its input was dropped, yet the stream still receives, its data
-            // discarded and its credit returned, more than a window of it, for a
-            // peer that ends a little later.
-            peer.send(id, &vec![b'r'; 3 << 20], false);
-            std::thread::sleep(Duration::from_millis(50));
-            peer.send(id, &[], true);
-            // A later stream is answered after it, and neither is reset.
-            let later = peer.connect(None);
-            peer.until(|peer| peer.ended(later));
-            peer.send(later, &[], true);
-            assert_eq!(peer.reset(id), None);
-            peer.socket.shutdown(Shutdown::Write).unwrap();
-            peer.closed();
-            assert_eq!(peer.reset(later), None);
-        },
-    );
+    let (served, ()) = serve(Switch(Mode::Return), http2_windows(), |socket, _| {
+        let mut peer = Peer::with_options(socket, windows());
+        let id = peer.connect(None);
+        // The session returned without ending its output, which the server
+        // ends.
+        peer.until(|peer| peer.ended(id));
+        assert_eq!(peer.received[&id], b"early");
+        // Its input was dropped, yet the stream still receives, its data
+        // discarded and its credit returned, more than a window of it, for a
+        // peer that ends a little later.
+        peer.send(id, &vec![b'r'; 3 << 20], false);
+        std::thread::sleep(Duration::from_millis(50));
+        peer.send(id, &[], true);
+        // A later stream is answered after it, and neither is reset.
+        let later = peer.connect(None);
+        peer.until(|peer| peer.ended(later));
+        peer.send(later, &[], true);
+        assert_eq!(peer.reset(id), None);
+        peer.socket.shutdown(Shutdown::Write).unwrap();
+        peer.closed();
+        assert_eq!(peer.reset(later), None);
+    });
     assert_eq!(served.unwrap(), 2);
 }
 

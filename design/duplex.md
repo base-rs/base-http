@@ -123,7 +123,7 @@ The user chose this shape on 2026-11-24 over sending the switching head through 
 - A streamable placing child work, run in place by a server given the scheduler and as scope tasks by one given a scope, joined before the exchange retires.
 - Server shutdown cancelling a streaming exchange and retiring its connection; a failed or panicking streamable counted as a failed connection.
 - A streamable body on a non-switching response failing the exchange; an ordinary body on a switching response read as now.
-- Over HTTP/2: an echo over a classic and an extended CONNECT, and 8 MiB written and read at once, more than a window, each closed in order without a reset; the peer's END_STREAM arriving with its last data, later, or never, when the stream is reset with `CANCEL` at the close time, with its credit returned meanwhile; a failing streamable resetting only its stream; a streamable placing child work; a streamable on a non-switching response, and a head HTTP/2 cannot carry, answered with a 500.
+- Over HTTP/2: an echo over a classic and an extended CONNECT, and 8 MiB written and read at once, more than the test's 1 MiB windows, each closed in order without a reset; the peer's END_STREAM arriving with its last data, later, or never, when the stream is reset with `CANCEL` at the close time, with its credit returned meanwhile; a failing streamable resetting only its stream; a streamable placing child work; a streamable on a non-switching response, and a head HTTP/2 cannot carry, answered with a 500.
 - Inspect an ordinary response's path for any change in generated code or allocations.
 
 ## Protocol-specific progress owners
