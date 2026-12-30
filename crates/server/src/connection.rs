@@ -138,7 +138,7 @@ impl<R: ReadableStream + Send, W: WritableStream> ServerConnection<R, W> {
             #[cfg(feature = "http2")]
             Self::Http2(connection) => {
                 connection
-                    .serve(handler, peer, signals, progress, scheme, clock)
+                    .serve(handler, peer, signals, progress, scheme, clock, parent)
                     .await
             }
         }

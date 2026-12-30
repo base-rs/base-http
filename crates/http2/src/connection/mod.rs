@@ -686,7 +686,7 @@ impl Connection {
         if stream.local == Local::Closed {
             if stream.remote == Remote::Closed {
                 self.remove(id);
-            } else if stream.discarding {
+            } else if stream.discarding && !stream.switched {
                 self.cancel(id, ErrorCode::NO_ERROR);
             }
         }
@@ -854,6 +854,7 @@ impl Connection {
         let declared = match event {
             Event::Request { head, .. } => {
                 stream.request_head = head.method == Method::HEAD;
+                stream.request_connect = head.method == Method::CONNECT;
                 stream.protocol = head.protocol.clone();
                 Ok(head.content_length)
             }
@@ -1034,8 +1035,14 @@ impl Connection {
         }
         if stream.discarding {
             // Abandoned input: the data is discarded, returning connection
-            // credit only, so the stream's sender stalls.
-            self.release_connection(flow_size as usize);
+            // credit only, so the stream's sender stalls; a switched
+            // stream's credit returns too, so that its peer can still send
+            // its end.
+            if stream.switched {
+                self.release(id, flow_size as usize);
+            } else {
+                self.release_connection(flow_size as usize);
+            }
             if data_size == 0 && !end_stream {
                 return self.glitch(now);
             }
@@ -1068,7 +1075,7 @@ impl Connection {
         let target = self.stream_receive_window();
         if let Some(stream) = self.streams.get_mut(&id)
             && stream.remote == Remote::Body
-            && !stream.discarding
+            && (!stream.discarding || stream.switched)
         {
             stream.unreleased += size as u64;
             if stream.unreleased >= (target / 2) as u64 {
@@ -1454,6 +1461,53 @@ impl Connection {
         Ok(())
     }
 
+    /// Switch a server's stream with its final response, a 2xx to a CONNECT,
+    /// classic or extended, whose head does not end the stream and declares
+    /// no content (RFC 9110 §9.3.6): its DATA then carries the switched
+    /// exchange's bytes both ways (RFC 9113 §8.5, RFC 8441 §5). Once it
+    /// switched, abandoned input still has its data discarded, but returns
+    /// the stream's credit as well as the connection's, and completing the
+    /// response does not reset the stream, so that the peer can end it in
+    /// order. A head that does not switch is refused, as
+    /// [`respond`](Self::respond) refuses one, before any of it is sent.
+    pub fn switch(&mut self, id: StreamId, head: &ResponseMetadata) -> Result<(), SendError> {
+        let stream = self.streams.get(&id).ok_or(SendError::Closed)?;
+        if !stream.request_connect {
+            return Err(SendError::Invalid("switch on a request other than CONNECT"));
+        }
+        let status =
+            encode::response_status(head, stream.protocol.as_ref()).map_err(SendError::Invalid)?;
+        if !status.is_success() {
+            return Err(SendError::Invalid("switch with a status other than 2xx"));
+        }
+        if head.fields.contains("content-length") {
+            return Err(SendError::Invalid("content-length on a switch"));
+        }
+        self.respond(id, head, None, false)?;
+        self.streams.get_mut(&id).expect("responded").switched = true;
+        Ok(())
+    }
+
+    /// Whether a server's `stream` has yet to send its final response's
+    /// head.
+    pub fn is_awaiting_head(&self, id: StreamId) -> bool {
+        self.closed.is_none()
+            && self
+                .streams
+                .get(&id)
+                .is_some_and(|stream| stream.local == Local::Head)
+    }
+
+    /// Whether `stream` switched and its peer has not ended it, so that it
+    /// still receives.
+    pub fn is_switched_open(&self, id: StreamId) -> bool {
+        self.closed.is_none()
+            && self
+                .streams
+                .get(&id)
+                .is_some_and(|stream| stream.switched && stream.remote != Remote::Closed)
+    }
+
     /// Send trailers, ending the stream.
     pub fn trailers(&mut self, id: StreamId, fields: &Fields) -> Result<(), SendError> {
         let stream = self.streams.get(&id).ok_or(SendError::Closed)?;
@@ -1502,6 +1556,18 @@ impl Connection {
             kind = FrameType::CONTINUATION;
             flags = Flags::NONE;
         }
+    }
+
+    /// Whether finishing `stream`'s exchange must reset it: it can still
+    /// send, its head or its body, or it switched and its peer has not
+    /// ended it. It looks the stream up once, as every exchange's finish
+    /// asks it.
+    pub(crate) fn is_unfinished(&self, id: StreamId) -> bool {
+        self.closed.is_none()
+            && self.streams.get(&id).is_some_and(|stream| {
+                stream.local != Local::Closed
+                    || (stream.switched && stream.remote != Remote::Closed)
+            })
     }
 
     /// Whether `stream` can still send: its head, or its body.

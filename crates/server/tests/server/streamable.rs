@@ -26,7 +26,8 @@ use super::support::*;
 /// What the streamable does with the switched exchange.
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
-    /// Echo the input to the output until the input ends, then end the output.
+    /// Echo the input to the output until the input ends, then end the output
+    /// and flush it, as a WebSocket session's close does.
     Echo,
     /// Write `SIZE` bytes while reading `SIZE` bytes, both at once.
     Duplex,
@@ -40,7 +41,7 @@ pub(super) enum Mode {
     Panic,
 }
 
-const SIZE: usize = 8 * 1024 * 1024;
+pub(super) const SIZE: usize = 8 * 1024 * 1024;
 
 /// A body that streams itself over the input the server hands it, holding
 /// the request body, whose reads then fail, and `_hold` too.
@@ -82,7 +83,7 @@ impl<B: ReadableBody> Streamable for Streaming<B> {
     fn stream<'a, 'p, I, O, P>(
         self,
         input: Option<I>,
-        mut output: O,
+        output: O,
         parent: P,
         cancellation: &'a Cancellation,
     ) -> impl Future<Output = Result<(), BodyError>> + Send + 'a
@@ -95,102 +96,131 @@ impl<B: ReadableBody> Streamable for Streaming<B> {
         'p: 'a,
     {
         async move {
-            // HTTP/1 hands over the connection's input, after which the
-            // request body's reads fail, even when the handler read it to its
-            // end, since it would otherwise read on as the raw input.
-            let mut input = input.expect("an HTTP/1 server hands over its input");
-            let mut body = self.input;
-            let mut buffer = BufferList::new();
-            assert!(
-                body.read(&mut buffer, usize::MAX, cancellation)
-                    .await
-                    .is_err()
-            );
-            match self.mode {
-                Mode::Echo => loop {
-                    let read = input
-                        .read(&mut buffer, usize::MAX, cancellation)
-                        .await
-                        .map_err(BodyError::new)?;
-                    output
-                        .write(&mut buffer, None, cancellation)
-                        .await
-                        .map_err(BodyError::new)?;
-                    output.flush(cancellation).await.map_err(BodyError::new)?;
-                    if read.is_end() {
-                        output
-                            .write(&mut buffer, Some(Default::default()), cancellation)
+            let body = self.input;
+            match input {
+                // HTTP/1 hands over the connection's input, after which the
+                // request body's reads fail, even when the handler read it to
+                // its end, since it would otherwise read on as the raw input.
+                Some(input) => {
+                    let mut body = body;
+                    let mut buffer = BufferList::new();
+                    assert!(
+                        body.read(&mut buffer, usize::MAX, cancellation)
                             .await
-                            .map_err(BodyError::new)?;
-                        // Later writes are refused.
-                        assert!(output.write_all(b"late", cancellation).await.is_err());
-                        return Ok(());
-                    }
-                },
-                Mode::Duplex => {
-                    let writing = async {
-                        let mut sent = 0;
-                        while sent < SIZE {
-                            let mut chunk = BufferList::from(vec![b'w'; 64 * 1024]);
-                            output
-                                .write(&mut chunk, None, cancellation)
-                                .await
-                                .map_err(BodyError::new)?;
-                            sent += 64 * 1024;
-                        }
-                        output.close_write(None);
-                        Ok::<_, BodyError>(())
-                    };
-                    let reading = async {
-                        let mut received = 0;
-                        loop {
-                            let read = input
-                                .read(&mut buffer, usize::MAX, cancellation)
-                                .await
-                                .map_err(BodyError::new)?;
-                            received += read.size;
-                            buffer.clear();
-                            if read.is_end() {
-                                assert_eq!(received, SIZE);
-                                return Ok::<_, BodyError>(());
-                            }
-                        }
-                    };
-                    let (written, read) = zip(writing, reading).await;
-                    written.and(read)
+                            .is_err()
+                    );
+                    session(self.mode, input, output, parent, cancellation).await
                 }
-                Mode::Return | Mode::Fail => {
-                    output
-                        .write_all(b"early", cancellation)
-                        .await
-                        .map_err(BodyError::new)?;
-                    match self.mode {
-                        Mode::Fail => Err(BodyError::new(io::Error::other("session failed"))),
-                        _ => Ok(()),
-                    }
-                }
-                Mode::Placed => {
-                    parent
-                        .scheduler()
-                        .sleep(Duration::from_millis(1), cancellation)
-                        .await
-                        .map_err(BodyError::new)?;
-                    let placed = parent.place(async { 7 }).map_err(BodyError::new)?;
-                    assert_eq!(placed.await.ok(), Some(7));
-                    output.abort();
-                    // Aborting again changes nothing.
-                    output.abort();
-                    Ok(())
-                }
-                Mode::Panic => panic!("the streaming body panics, as its test intends"),
+                // HTTP/2 hands over none: the request body reads the stream.
+                None => session(self.mode, body, output, parent, cancellation).await,
             }
         }
     }
 }
 
+// Run a session of `mode` over `input` and `output`.
+async fn session<'p, I, O, P>(
+    mode: Mode,
+    mut input: I,
+    mut output: O,
+    parent: P,
+    cancellation: &Cancellation,
+) -> Result<(), BodyError>
+where
+    I: ReadableBody,
+    O: WritableBody,
+    P: Parent<'p> + 'p,
+    P::Scheduler: Clock + Sync,
+{
+    let mut buffer = BufferList::new();
+    match mode {
+        Mode::Echo => loop {
+            let read = input
+                .read(&mut buffer, usize::MAX, cancellation)
+                .await
+                .map_err(BodyError::new)?;
+            output
+                .write(&mut buffer, None, cancellation)
+                .await
+                .map_err(BodyError::new)?;
+            output.flush(cancellation).await.map_err(BodyError::new)?;
+            if read.is_end() {
+                output
+                    .write(&mut buffer, Some(Default::default()), cancellation)
+                    .await
+                    .map_err(BodyError::new)?;
+                // A flush after the end succeeds, though the peer's end may
+                // already have closed the stream.
+                output.flush(cancellation).await.map_err(BodyError::new)?;
+                // Later writes are refused.
+                assert!(output.write_all(b"late", cancellation).await.is_err());
+                return Ok(());
+            }
+        },
+        Mode::Duplex => {
+            let writing = async {
+                let mut sent = 0;
+                while sent < SIZE {
+                    let mut chunk = BufferList::from(vec![b'w'; 64 * 1024]);
+                    output
+                        .write(&mut chunk, None, cancellation)
+                        .await
+                        .map_err(BodyError::new)?;
+                    sent += 64 * 1024;
+                }
+                output.close_write(None);
+                Ok::<_, BodyError>(())
+            };
+            let reading = async {
+                let mut received = 0;
+                loop {
+                    let read = input
+                        .read(&mut buffer, usize::MAX, cancellation)
+                        .await
+                        .map_err(BodyError::new)?;
+                    received += read.size;
+                    buffer.clear();
+                    if read.is_end() {
+                        assert_eq!(received, SIZE);
+                        return Ok::<_, BodyError>(());
+                    }
+                }
+            };
+            let (written, read) = zip(writing, reading).await;
+            written.and(read)
+        }
+        Mode::Return | Mode::Fail => {
+            output
+                .write_all(b"early", cancellation)
+                .await
+                .map_err(BodyError::new)?;
+            match mode {
+                Mode::Fail => Err(BodyError::new(io::Error::other("session failed"))),
+                _ => Ok(()),
+            }
+        }
+        Mode::Placed => {
+            parent
+                .scheduler()
+                .sleep(Duration::from_millis(1), cancellation)
+                .await
+                .map_err(BodyError::new)?;
+            let placed = parent.place(async { 7 }).map_err(BodyError::new)?;
+            assert_eq!(placed.await.ok(), Some(7));
+            output.abort();
+            // Aborting again changes nothing.
+            output.abort();
+            Ok(())
+        }
+        Mode::Panic => panic!("the streaming body panics, as its test intends"),
+    }
+}
+
 /// Accepts every request with a switching response whose body streams
-/// itself, or, for `/ordinary`, with that body on a 200.
-struct Switch(Mode);
+/// itself: a 200 to a classic CONNECT and a 101 otherwise, which over HTTP/2
+/// accepts an extended CONNECT's protocol, and goes as a 200 (RFC 8441 §5);
+/// or, for `/ordinary`, with that body on a 200.
+pub(super) struct Switch(pub(super) Mode);
 
 impl<'h> Handler<'h, ServerContext> for Switch {
     type Error = io::Error;
@@ -206,7 +236,7 @@ impl<'h> Handler<'h, ServerContext> for Switch {
         let connect = request.is_connect();
         let protocol = request.protocol.clone();
         let mut response = Response::new(
-            if ordinary || connect {
+            if ordinary || (connect && protocol.is_none()) {
                 Status::OK
             } else {
                 Status::SWITCHING_PROTOCOLS

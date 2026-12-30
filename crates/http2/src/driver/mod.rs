@@ -22,11 +22,13 @@
 mod body;
 mod client;
 mod send;
+mod switch;
 #[cfg(test)]
 mod tests;
 
 pub use body::IncomingBody;
 pub use client::Answer;
+pub use switch::StreamOutput;
 
 use crate::{
     Connection, ConnectionError, ErrorCode, Event, Options, Role, SendError,
@@ -292,6 +294,10 @@ struct State {
     // A client's openers and admission, waiting for what it may open to
     // change.
     capacity: Vec<Waker>,
+    // A server's switched streams, waiting for their peers to end them,
+    // which no event reports once their input is abandoned: woken by every
+    // read and by the connection's end.
+    ends: Vec<Waker>,
     ended: Option<Ended>,
 }
 
@@ -384,6 +390,7 @@ impl Driver {
                     writer_waker: None,
                     room: Vec::new(),
                     capacity: Vec::new(),
+                    ends: Vec::new(),
                     ended: None,
                 }),
                 signal: Arc::default(),
@@ -735,6 +742,7 @@ impl Driver {
         self.dispatch(state);
         // Settings, closed streams and GOAWAY change what a client may open.
         wake_all(&mut state.capacity);
+        wake_all(&mut state.ends);
         state.wake_writer();
         if let Err(error) = result {
             self.end(state, Ended::Failed(error));
@@ -862,6 +870,7 @@ impl Driver {
         wake(&mut state.accept_waker);
         wake(&mut state.reader_waker);
         wake_all(&mut state.capacity);
+        wake_all(&mut state.ends);
         wake_all(&mut state.room);
         state.wake_writer();
     }
@@ -975,14 +984,16 @@ impl Driver {
     }
 
     /// End a stream's exchange: one whose message is unfinished is reset
-    /// with `CANCEL`. A stream the driver has no entry for, forgotten or
-    /// with its request not yet arrived whole, is left alone.
+    /// with `CANCEL`, and so is a switched stream its peer has not ended,
+    /// which RFC 8441 §5 maps to a reset of the switched connection. A
+    /// stream the driver has no entry for, forgotten or with its request not
+    /// yet arrived whole, is left alone.
     pub fn finish(&self, id: StreamId) {
         let mut state = self.lock();
         if state.streams.get(&id).is_none() {
             return;
         }
-        if state.connection.is_sending(id) {
+        if state.connection.is_unfinished(id) {
             self.reset(&mut state, id, ErrorCode::CANCEL);
         }
         let entry = state
@@ -1128,9 +1139,12 @@ fn register(wakers: &mut Vec<Waker>, context: &Context<'_>) {
     }
 }
 
-// Wake every waiter for a change.
+// Wake every waiter for a change. Many calls, as each read's settling,
+// find none, so those return without the drain's work.
 fn wake_all(wakers: &mut Vec<Waker>) {
-    wakers.drain(..).for_each(Waker::wake);
+    if !wakers.is_empty() {
+        wakers.drain(..).for_each(Waker::wake);
+    }
 }
 
 fn set_waker(slot: &mut Option<Waker>, context: &Context<'_>) {

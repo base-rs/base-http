@@ -49,8 +49,17 @@ pub(super) struct Stream {
     /// The protocol a server's request asked for, which its response must
     /// echo to accept.
     pub(super) protocol: Option<Protocol>,
+    /// Whether a server's request is a CONNECT, classic or extended, which a
+    /// 2xx can switch.
+    pub(super) request_connect: bool,
+    /// Whether a server's response switched the stream, which then carries
+    /// the switched exchange's bytes both ways (RFC 9113 §8.5, RFC 8441
+    /// §5): its END_STREAM is an orderly close, which completing the
+    /// response does not follow with a reset.
+    pub(super) switched: bool,
     /// Whether the application abandoned the stream's input, whose data is
-    /// then discarded, returning connection credit only.
+    /// then discarded, returning connection credit only, and the stream's
+    /// too once it switched.
     pub(super) discarding: bool,
 }
 
@@ -77,6 +86,8 @@ impl Stream {
             sent: 0,
             request_head: false,
             protocol: None,
+            request_connect: false,
+            switched: false,
             discarding: false,
         }
     }

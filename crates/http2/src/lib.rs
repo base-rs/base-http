@@ -17,6 +17,6 @@ mod section;
 mod stream_map;
 
 pub use connection::{Connection, Event, Role, SendError};
-pub use driver::{Answer, Driver, Error, Incoming, IncomingBody};
+pub use driver::{Answer, Driver, Error, Incoming, IncomingBody, StreamOutput};
 pub use error::{ConnectionError, ErrorCode};
 pub use options::{Budget, Options};

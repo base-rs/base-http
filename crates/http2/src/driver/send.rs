@@ -62,6 +62,12 @@ impl Driver {
         self.failed(id, &mut body, result)
     }
 
+    /// Whether a server's stream has yet to send its final response's head,
+    /// as after a response refused before it, so that another can be sent.
+    pub fn is_unanswered(&self, id: StreamId) -> bool {
+        self.lock().connection.is_awaiting_head(id)
+    }
+
     // Reset the stream of a body that failed or was cancelled.
     fn failed<B: ReadableBody>(
         &self,
@@ -313,7 +319,7 @@ pub(super) fn poll_writable(
     Poll::Ready(Ok(capacity.min(frame_size)))
 }
 
-fn output_is_full(state: &mut State) -> bool {
+pub(super) fn output_is_full(state: &mut State) -> bool {
     state.connection.output().len() >= OUTPUT_SIZE_LIMIT
 }
 
