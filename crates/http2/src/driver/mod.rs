@@ -17,10 +17,12 @@
 //! the peer's flow-control windows bound what waits. Output is written in
 //! turns: the writer takes everything queued, and senders of data wait
 //! while a turn's worth is already queued, each sending one frame before
-//! letting others send theirs.
+//! letting others send theirs. Waiting senders queue in the order they came,
+//! and each turn wakes only as many as the room it made admits.
 
 mod body;
 mod client;
+mod room;
 mod send;
 mod switch;
 #[cfg(test)]
@@ -311,8 +313,8 @@ struct State {
     // The writer's waker, set when it finds nothing to write. What changes
     // under this state wakes it here; bodies wake it through the signal.
     writer_waker: Option<Waker>,
-    // Senders waiting for queued output to be taken.
-    room: Vec<Waker>,
+    // Senders waiting for queued output to be taken, in order.
+    room: room::Queue,
     // A client's openers and admission, waiting for what it may open to
     // change.
     capacity: Vec<Waker>,
@@ -329,6 +331,10 @@ struct Entry {
     heads: Heads,
     sender: Option<Waker>,
     receiver: Option<Waker>,
+    // The stream's place among the senders waiting for room, and the
+    // waker of its sender there, kept between its waits.
+    room: room::Room,
+    room_waker: Waker,
     reset: Option<(ErrorCode, bool)>,
     // Whether the stream's exchange still runs.
     sending: bool,
@@ -368,6 +374,8 @@ impl Entry {
             heads,
             sender: None,
             receiver: None,
+            room: room::Room::Clear,
+            room_waker: Waker::noop().clone(),
             reset: None,
             answered: false,
             sending: true,
@@ -410,7 +418,7 @@ impl Driver {
                     accept_waker: None,
                     reader_waker: None,
                     writer_waker: None,
-                    room: Vec::new(),
+                    room: room::Queue::default(),
                     capacity: Vec::new(),
                     ends: Vec::new(),
                     ended: None,
@@ -903,6 +911,7 @@ impl Driver {
                         entry.queue.fail(&Error::Reset { code, remote });
                         entry.cancellation.cancel();
                         entry.wake();
+                        state.interrupt_room(stream);
                         state.retire(stream);
                     }
                 }
@@ -954,7 +963,7 @@ impl Driver {
         wake(&mut state.reader_waker);
         wake_all(&mut state.capacity);
         wake_all(&mut state.ends);
-        wake_all(&mut state.room);
+        state.end_room();
         state.wake_writer();
     }
 
@@ -975,7 +984,7 @@ impl Driver {
                 let output = state.connection.output();
                 if !output.is_empty() {
                     std::mem::swap(output, &mut list);
-                    wake_all(&mut state.room);
+                    state.made_room();
                     return Poll::Ready(false);
                 }
                 if state.is_finished() {
@@ -1103,6 +1112,7 @@ impl Driver {
             });
             entry.cancellation.cancel();
             entry.wake();
+            state.interrupt_room(id);
         }
     }
 }
@@ -1135,6 +1145,7 @@ impl State {
                 entry.reset.get_or_insert((ErrorCode::CANCEL, false));
                 entry.cancellation.cancel();
                 entry.wake();
+                self.interrupt_room(id);
             }
             self.retire(id);
             wake_all(&mut self.capacity);
@@ -1148,6 +1159,8 @@ impl State {
             .get(&id)
             .is_some_and(|entry| !entry.sending && !entry.receiving && entry.queue.is_done())
         {
+            // A sender still waiting for room learns the stream is gone.
+            self.interrupt_room(id);
             self.streams.discard(&id);
             // The last stream's end may finish the connection.
             if self.is_finished() {

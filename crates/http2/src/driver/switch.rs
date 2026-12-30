@@ -6,7 +6,10 @@
 //! ways (RFC 9113 §8.5, RFC 8441 §5), the request body its input and a
 //! [`StreamOutput`] its output.
 
-use super::{Driver, Error, register, send::output_is_full};
+use super::{
+    Driver, Error, register,
+    room::{RoomWait, Wait},
+};
 use crate::{ErrorCode, SendError, frame::StreamId};
 use base_http::{
     ResponseMetadata,
@@ -64,17 +67,17 @@ impl Driver {
     // for the writer to write it.
     async fn output_room(&self, id: StreamId, cancellation: &Cancellation) -> Result<(), Error> {
         let mut cancelled = pin!(cancellation.cancelled());
+        let mut wait = RoomWait::new(self, id);
         poll_fn(|context| {
             if cancelled.as_mut().poll(context).is_ready() {
                 return Poll::Ready(Err(Error::Cancelled));
             }
             let mut state = self.lock();
-            state.check(id)?;
-            if output_is_full(&mut state) {
-                register(&mut state.room, context);
-                return Poll::Pending;
+            if let Err(error) = state.check(id) {
+                state.leave_room(id);
+                return wait.polled(Poll::Ready(Err(error)));
             }
-            Poll::Ready(Ok(()))
+            wait.polled(state.poll_room(id, Wait::Flush, context).map(Ok))
         })
         .await
     }

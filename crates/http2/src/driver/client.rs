@@ -5,7 +5,10 @@
 //! the caller's buffers, and receives its interim responses, then its final
 //! one.
 
-use super::{Driver, Entry, Error, Heads, IncomingBody, State, body::Inbox, register, set_waker};
+use super::{
+    Driver, Entry, Error, Heads, IncomingBody, State, body::Inbox, register, room::RoomWait,
+    set_waker,
+};
 use crate::{SendError, frame::StreamId};
 use base_buffer::BufferList;
 use base_http::{RequestMetadata, Response, ResponseMetadata, body::End};
@@ -204,6 +207,7 @@ impl Driver {
         // Data ends the stream with its last frame, when no trailers follow.
         let ending = end.as_ref().is_some_and(|end| end.trailers().is_none());
         let mut cancelled = pin!(cancellation.cancelled());
+        let mut wait = RoomWait::new(self, id);
         while !buffer.is_empty() {
             // Each frame is sent under the lock that found the stream may
             // send it, so a reset is either seen by the check or comes after
@@ -214,7 +218,7 @@ impl Driver {
                 }
                 let mut state = self.lock();
                 let state = &mut *state;
-                if ready!(super::send::poll_writable(state, id, context))? == 0 {
+                if ready!(wait.polled(super::send::poll_writable(state, id, context)))? == 0 {
                     // The declared size is sent, yet data remains.
                     return Poll::Ready(Err(Error::Send(SendError::DeclaredSize)));
                 }
