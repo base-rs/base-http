@@ -261,9 +261,12 @@ impl<R: ReadableStream + Send, W: WritableStream> Http1Connection<R, W> {
 /// Run `closing` for at most `close_time`, dropping it when the time passes.
 /// Zero polls it once, without a timer. A time the clock cannot represent
 /// means no bound but the I/O signal the close observes; `timeout` would
-/// instead fail at once and end the close. The returned future is whichever
-/// of the three applies, built from combinators rather than an `async` body,
-/// which would hold `closing` both as its argument and as what it awaits.
+/// instead fail at once and end the close. A timer the clock cannot arm, as
+/// when its queue is full, likewise ends the close at once, as the time
+/// passing does: a shortage of timers closes abruptly rather than without a
+/// bound. The returned future is whichever of the three applies, built from
+/// combinators rather than an `async` body, which would hold `closing` both
+/// as its argument and as what it awaits.
 pub(crate) fn within_close_time<C: Clock, F: Future + Send>(
     clock: &C,
     close_time: Duration,

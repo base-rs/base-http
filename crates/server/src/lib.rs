@@ -90,6 +90,20 @@ pub struct Options {
     /// first: accepting fails with `EMFILE`, and the server backs off as
     /// [`Server::run`] describes, leaving new connections in the backlog in
     /// the same way. Raise the process's limit to serve more connections.
+    ///
+    /// A connection may also hold a timer of the scheduler's while it has a
+    /// deadline, such as an HTTP/2 connection's preface and SETTINGS
+    /// timeouts, so the timer capacity of the worker it registers on should
+    /// cover the connections there: base-scheduler-native's is 1,024 timers a
+    /// worker by default, set by `NativeOptions::timer_capacity`, and
+    /// connections polled within [`Server::run`]'s future register on the
+    /// worker polling it when that is a worker, and round-robin across the
+    /// workers when it is another thread, as under `block_on`. A connection
+    /// that cannot arm a timer is closed rather than going on without its
+    /// deadline, once it is HTTP/2 with `INTERNAL_ERROR`, and while the
+    /// server waits for its first bytes with the clock's error; an accept
+    /// failure that backs off meanwhile retries without its wait, as
+    /// [`Server::run`] describes.
     pub connection_count_limit: usize,
     /// Disable Nagle's algorithm on each accepted connection, so small writes
     /// such as streamed frames are not held back waiting for acknowledgement.
@@ -512,6 +526,20 @@ mod os {
     pub const BACKOFF: &[i32] = &[];
 }
 
+// Let the scheduler run other work before this future goes on.
+async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|context| {
+        if std::mem::replace(&mut yielded, true) {
+            std::task::Poll::Ready(())
+        } else {
+            context.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
 /// What acceptance counts apart from [`Statistics`], which connection completions update while an accept is pending.
 #[derive(Default)]
 struct AcceptCounts {
@@ -520,8 +548,13 @@ struct AcceptCounts {
 }
 
 /// Accept one peer, surviving transient failures. Cancellation and scheduler
-/// closure arrive as errors from the accept or the backoff wait; a failed
-/// backoff wait also ends acceptance, since retrying without one could spin.
+/// closure arrive as errors from the accept or the backoff wait; a backoff
+/// wait that fails otherwise also ends acceptance, since retrying without one
+/// could spin. A backoff wait whose clock has no timer free (`WouldBlock`) is
+/// the exception: the accept is retried once the scheduler has run its other
+/// work, rather than the listener stopping, so that while no timer frees and
+/// the failure lasts, acceptance spins, yielding to connections, which free
+/// their timers as they end.
 ///
 /// Backing off for resource exhaustion begins a stall, which ends when this
 /// accept succeeds. The stall is tracked by this future alone, so the accept
@@ -563,7 +596,12 @@ async fn accept<S: SocketAccept + Clock>(
         counts.errors += 1;
         if backoff {
             retries = 0;
-            scheduler.sleep(ACCEPT_BACKOFF, cancellation).await?;
+            match scheduler.sleep(ACCEPT_BACKOFF, cancellation).await {
+                Err(OperationError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                    yield_now().await;
+                }
+                slept => slept?,
+            }
         }
     }
 }
@@ -937,14 +975,19 @@ impl<'h, H, Socket, Sec> Server<'h, H, Socket, Sec> {
     /// pending peer, such as `ECONNABORTED`, are retried immediately, and resource
     /// exhaustion, such as `EMFILE`, pauses acceptance briefly on the scheduler's
     /// clock while existing connections continue. Repeated per-peer failures also
-    /// pause after a few immediate retries, so a persistent one cannot spin. Both
-    /// are counted in [`Statistics::accept_errors`]. Resource exhaustion
+    /// pause after a few immediate retries, so a persistent one cannot spin. A
+    /// pause whose clock has no timer free, as when connections hold all of a
+    /// worker's, is skipped instead, the accept retried once other work has
+    /// run, so that acceptance then spins, yielding to the connections, until
+    /// a timer frees or the failure ends. Both kinds of failure are counted in
+    /// [`Statistics::accept_errors`]. Resource exhaustion
     /// outside a stall begins one, which lasts until an accept succeeds; each
     /// stall is counted once in
     /// [`Statistics::resource_exhaustion_stalls`] and, with the `tracing`
     /// feature, reported by a warning when it begins and a debug event when it
     /// ends, as the stall at [`Options::connection_count_limit`] is. Any other accept failure,
-    /// including scheduler closure or a failed backoff wait, is returned after the
+    /// including scheduler closure or a failed backoff wait other than one
+    /// whose clock has no timer free, is returned after the
     /// same shutdown sequence, in preference to a listener close failure, as is a
     /// failure to spawn a connection.
     ///

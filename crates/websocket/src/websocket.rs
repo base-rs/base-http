@@ -14,7 +14,7 @@ use std::{
 
 use base_buffer::{Heap, Layer, OwnedBuffer, Provider};
 use base_http::body::{BodyError, BufferList, End, Read, ReadableBody, WritableBody};
-use base_scheduler::{Cancellation, Clock};
+use base_scheduler::{Cancellation, Clock, TimeoutError};
 
 use crate::{
     session::{self, GIVEN_COPIED},
@@ -563,10 +563,15 @@ impl<'c, I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'c, I, O
         }));
         match closing.await {
             Ok(result) => result,
-            Err(_) => {
+            // A timer that could not be armed ends the handshake as the
+            // timeout does, but is reported as the clock's failure.
+            Err(timeout) => {
                 self.closing = Closing::Done;
                 self.end_output_abruptly();
-                Err(Error::CloseTimeout)
+                Err(match timeout {
+                    TimeoutError::Elapsed => Error::CloseTimeout,
+                    TimeoutError::Clock(error) => Error::Clock(error.into()),
+                })
             }
         }
     }
@@ -615,7 +620,9 @@ impl<'c, I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'c, I, O
         if !self.input_ended {
             let clock = self.clock;
             let timeout = self.options.close_timeout;
-            // Boxed, as the close is: a session lingers at most once.
+            // Boxed, as the close is: a session lingers at most once. A
+            // timer that could not be armed cuts the linger short, as the
+            // timeout does.
             let _ = cold(clock.timeout(timeout, self.discard(cancellation))).await;
         }
     }
@@ -693,6 +700,8 @@ impl<'c, I: ReadableBody, O: WritableBody, C: Clock + ?Sized> WebSocket<'c, I, O
             }
             self.end_output(cancellation).await
         }));
+        // A timer that could not be armed ends the output abruptly, as the
+        // timeout does.
         if matches!(failing.await, Ok(Ok(()))) {
             if lingers {
                 self.failure = Some(error);

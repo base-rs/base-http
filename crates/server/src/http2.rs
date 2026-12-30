@@ -14,7 +14,7 @@ use base_endpoint::stream::{ReadableStream, WritableStream};
 use base_http::{InterimRelay, Response, Scheme, Status, body::EmptyBody};
 use base_http_protocol::ProtocolError;
 use base_http2::{Driver, Incoming, Role};
-use base_scheduler::{Cancellation, Clock, OperationError};
+use base_scheduler::{Cancellation, Clock, OperationError, TimeoutError};
 use std::{
     future::poll_fn,
     io,
@@ -79,12 +79,16 @@ pub(crate) async fn detect<R: ReadableStream, C: Clock>(
     };
     match clock.timeout(options.http2.preface_timeout, reading).await {
         Ok(result) => result?,
-        Err(_) => {
+        Err(TimeoutError::Elapsed) => {
             return Err(Error::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "no request or HTTP/2 preface in time",
             )));
         }
+        // A timer that could not be armed, as when the scheduler's timer
+        // queue is full, ends the connection with the clock's error: the
+        // peer did not miss its deadline.
+        Err(TimeoutError::Clock(error)) => return Err(Error::Io(error.into())),
     }
     let inspected = &inspected[..size];
     if size == PREFACE.len() && inspected == PREFACE {

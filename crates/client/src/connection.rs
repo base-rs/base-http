@@ -727,10 +727,13 @@ impl<C: Clock> Closing<'_, C> {
 impl<C: Clock> Closing<'_, C> {
     /// Wait for `finishing` within the close time. Zero polls it once,
     /// without a timer. A time the clock cannot represent means no bound but
-    /// `io`; `timeout` would instead fail at once and end the close. The
-    /// returned future is whichever of the three applies, built from
-    /// combinators rather than an `async` body, which would hold `finishing`
-    /// both as its argument and as what it awaits.
+    /// `io`; `timeout` would instead fail at once and end the close. A timer
+    /// the clock cannot arm, as when its queue is full, likewise ends the
+    /// close at once, as the time passing does: a shortage of timers closes
+    /// abruptly rather than without a bound. The returned future is whichever
+    /// of the three applies, built from combinators rather than an `async`
+    /// body, which would hold `finishing` both as its argument and as what it
+    /// awaits.
     fn within<F: Future + Send>(&self, finishing: F) -> impl Future<Output = ()> + Send {
         if self.time.is_zero() {
             Either::Left(poll_immediate(finishing).map(drop))

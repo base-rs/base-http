@@ -20,7 +20,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -44,6 +44,9 @@ struct Scripted<'a> {
     sleeping: Arc<AtomicBool>,
     // Whether each finished backoff wait was cancelled.
     sleeps: Mutex<Vec<bool>>,
+    // How many more backoff waits to refuse at once, as a clock with no
+    // timer free does; they are not recorded in `sleeps`.
+    refused_sleep_count: AtomicUsize,
     // Report a failure after closing the listener.
     fail_listener_close: bool,
     // Set once the scheduler has closed the listener.
@@ -91,6 +94,13 @@ impl Clock for Scripted<'_> {
         deadline: Instant,
         cancellation: &Cancellation,
     ) -> OperationResult<()> {
+        // Backoff waits run one at a time, on the accepting task.
+        let refused = self.refused_sleep_count.load(Ordering::SeqCst);
+        if refused > 0 {
+            self.refused_sleep_count
+                .store(refused - 1, Ordering::SeqCst);
+            return Err(io::Error::new(ErrorKind::WouldBlock, "worker timer queue is full").into());
+        }
         self.sleeping.store(true, Ordering::SeqCst);
         let slept = self.inner.sleep_until(deadline, cancellation).await;
         let cancelled = matches!(slept, Err(OperationError::Cancelled(_)));
@@ -231,15 +241,16 @@ fn serve_scripted<T: Send + 'static>(
         close_time: Duration::ZERO,
         ..Options::default()
     };
-    serve_scripted_with(script, fail_listener_close, peer, &options, |endpoint| {
+    serve_scripted_with(script, fail_listener_close, 0, peer, &options, |endpoint| {
         endpoint
     })
 }
 
-// As `serve_scripted`, with the given options and the endpoint's security chosen by `secure`.
+// As `serve_scripted`, refusing the first `refused_sleep_count` backoff waits, with the given options and the endpoint's security chosen by `secure`.
 fn serve_scripted_with<T: Send + 'static, Sec: for<'a> SecurityFor<Scripted<'a>>>(
     script: impl IntoIterator<Item = Option<io::Error>>,
     fail_listener_close: bool,
+    refused_sleep_count: usize,
     peer: impl FnOnce(SocketAddr, Cancellation, Arc<AtomicBool>) -> T + Send + 'static,
     options: &Options,
     secure: impl FnOnce(Endpoint<NativeSocket>) -> Endpoint<NativeSocket, Sec>,
@@ -253,6 +264,7 @@ fn serve_scripted_with<T: Send + 'static, Sec: for<'a> SecurityFor<Scripted<'a>>
         listener: Mutex::default(),
         sleeping: sleeping.clone(),
         sleeps: Mutex::default(),
+        refused_sleep_count: AtomicUsize::new(refused_sleep_count),
         fail_listener_close,
         listener_closed: AtomicBool::new(false),
     };
@@ -346,6 +358,26 @@ fn connections_progress_during_an_accept_backoff() {
     // The connection completed before cancellation, so it closed first here.
     assert_eq!(served.closed, [Closed::Connection, Closed::Listener]);
     assert!(served.listener_closed);
+}
+
+// A backoff wait whose clock has no timer free, as when every connection
+// holds one, is not a reason to stop accepting: the accept is retried once
+// the scheduler has run its other work.
+#[test]
+fn a_backoff_without_a_timer_retries_rather_than_stopping_the_listener() {
+    let script = [Some(too_many_open_files()), Some(too_many_open_files())];
+    let options = Options {
+        close_time: Duration::ZERO,
+        ..Options::default()
+    };
+    let served = serve_scripted_with(script, false, 1, exchange, &options, |endpoint| endpoint);
+    let statistics = served.result.unwrap();
+    assert!(served.peer.ends_with(b"\r\n\r\nhello"));
+    assert_eq!((statistics.connections, statistics.requests), (1, 1));
+    assert_eq!(statistics.accept_errors, 2);
+    assert_eq!(statistics.resource_exhaustion_stalls, 1);
+    // The second exhaustion waited, its clock having a timer again.
+    assert_eq!(served.sleeps, [false]);
 }
 
 #[test]
@@ -537,7 +569,7 @@ fn serve_limited(
         connection_count_limit: limit,
         ..Options::default()
     };
-    let served = serve_scripted_with([], false, peer, &options, |endpoint| endpoint);
+    let served = serve_scripted_with([], false, 0, peer, &options, |endpoint| endpoint);
     (served.result.unwrap(), served.peer)
 }
 
@@ -678,7 +710,7 @@ fn an_acceptor_that_refuses_the_enabled_protocols_fails_the_server_and_closes_it
             cancellation.cancel();
         });
     };
-    let served = serve_scripted_with([], false, fallback, &options, |endpoint| {
+    let served = serve_scripted_with([], false, 0, fallback, &options, |endpoint| {
         endpoint.with_tls(acceptor)
     });
     let error = served.result.unwrap_err();

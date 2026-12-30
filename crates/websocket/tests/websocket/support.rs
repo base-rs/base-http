@@ -52,3 +52,40 @@ pub fn raw(first: u8, payload: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
 pub fn plain(first: u8, payload: &[u8]) -> Vec<u8> {
     raw(first, payload, None)
 }
+
+// A scheduler of one worker, whose timers `hold_every_timer` can fill.
+pub fn timer_limited() -> base_scheduler_native::NativeScheduler {
+    base_scheduler_native::NativeScheduler::with_options(base_scheduler_native::NativeOptions {
+        worker_count: 1,
+        timer_capacity: 1,
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+// Timers holding every place in `clock`'s queue, so that the next one
+// fails with `WouldBlock`, as a full queue makes it, while they are kept.
+pub fn hold_every_timer<'c>(
+    clock: &'c base_scheduler_native::NativeScheduler,
+    never: &'c base_scheduler::Cancellation,
+) -> Vec<
+    std::pin::Pin<Box<dyn std::future::Future<Output = base_scheduler::OperationResult<()>> + 'c>>,
+> {
+    use base_scheduler::{Clock, OperationError};
+    use std::task::{Context, Poll, Waker};
+    let deadline = clock.now() + std::time::Duration::from_secs(3600);
+    let mut held = Vec::new();
+    loop {
+        let mut timer: std::pin::Pin<Box<dyn std::future::Future<Output = _>>> =
+            Box::pin(clock.sleep_until(deadline, never));
+        match timer.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Pending => held.push(timer),
+            Poll::Ready(Err(OperationError::Io(error))) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                return held;
+            }
+            Poll::Ready(other) => panic!("{other:?}"),
+        }
+        assert!(held.len() < 1 << 16, "the queue has no limit");
+    }
+}

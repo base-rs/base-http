@@ -39,7 +39,7 @@ use base_http::{
     Request, ResponseMetadata,
     body::{BodyError, SharedBuffer},
 };
-use base_scheduler::{Cancellation, Clock, OperationError};
+use base_scheduler::{Cancellation, Clock, OperationError, OperationResult};
 use body::{Inbox, Notes, Signal, lock};
 use std::{
     collections::VecDeque,
@@ -133,6 +133,11 @@ pub enum Error {
     Body(BodyError),
     /// The transport failed.
     Io(Arc<io::Error>),
+    /// The clock could not arm a timer for one of the connection's
+    /// deadlines, as when the scheduler's timer queue is full or its clock
+    /// has closed, so this endpoint failed the connection with
+    /// `INTERNAL_ERROR`.
+    Clock(Arc<io::Error>),
     /// The connection ended first: the peer closed it, or it was stopped.
     Closed,
     Cancelled,
@@ -155,6 +160,7 @@ impl fmt::Display for Error {
             Self::Send(error) => error.fmt(formatter),
             Self::Body(_) => formatter.write_str("HTTP/2 outgoing body failed"),
             Self::Io(_) => formatter.write_str("HTTP/2 connection I/O failed"),
+            Self::Clock(_) => formatter.write_str("HTTP/2 connection's timer could not be armed"),
             Self::Closed => formatter.write_str("HTTP/2 connection closed"),
             Self::Cancelled => formatter.write_str("HTTP/2 operation cancelled"),
         }
@@ -165,7 +171,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Body(error) => Some(error),
-            Self::Io(error) => Some(&**error),
+            Self::Io(error) | Self::Clock(error) => Some(&**error),
             _ => None,
         }
     }
@@ -424,7 +430,7 @@ impl Driver {
     ) -> Result<(), Error> {
         enum Step {
             Ended,
-            Expired,
+            Expired(OperationResult<()>),
             Read(Result<usize, OperationError>),
         }
         if !input.is_empty() {
@@ -432,9 +438,12 @@ impl Driver {
         }
         let never = Cancellation::never();
         let mut armed = None;
-        let mut timer = pin!(clock.sleep_until(clock.now(), &never));
-        // The timer is polled with the alarm's waker, and only once it rang
-        // or was set, rather than on every wake, each poll reading the clock.
+        // The timer for the earliest deadline, while there is one and it has
+        // not rung: a timer holds its place in the clock's queue until it is
+        // dropped, so an idle connection holds none. It is polled with the
+        // alarm's waker, and only once it rang or was set, rather than on
+        // every wake, each poll reading the clock.
+        let mut timer = pin!(None);
         let alarm = Arc::new(Alarm {
             shared: Arc::downgrade(&self.shared),
             rang: AtomicBool::new(false),
@@ -521,20 +530,23 @@ impl Driver {
                     };
                     if deadline != armed {
                         armed = deadline;
-                        if let Some(deadline) = deadline {
-                            timer.set(clock.sleep_until(deadline, &never));
-                            alarm.rang.store(true, Ordering::Relaxed);
+                        match deadline {
+                            Some(deadline) => {
+                                timer.set(Some(clock.sleep_until(deadline, &never)));
+                                alarm.rang.store(true, Ordering::Relaxed);
+                            }
+                            None => timer.set(None),
                         }
                     }
                     if armed.is_some()
                         && alarm.rang.swap(false, Ordering::Acquire)
-                        && timer
-                            .as_mut()
-                            .poll(&mut Context::from_waker(&alarm_waker))
-                            .is_ready()
+                        && let Some(timer_future) = timer.as_mut().as_pin_mut()
+                        && let Poll::Ready(result) =
+                            timer_future.poll(&mut Context::from_waker(&alarm_waker))
                     {
                         armed = None;
-                        return Poll::Ready(Step::Expired);
+                        timer.set(None);
+                        return Poll::Ready(Step::Expired(result));
                     }
                     read.as_mut().poll(context).map(Step::Read)
                 })
@@ -542,7 +554,23 @@ impl Driver {
             };
             match step {
                 Step::Ended => return Ok(()),
-                Step::Expired => {
+                // A timer that could not be armed is not a deadline met:
+                // taken as one, the deadline would be armed again at once,
+                // and the reader would spin.
+                Step::Expired(Err(error)) => {
+                    let mut state = self.lock();
+                    // A connection a broken DATA frame already failed keeps
+                    // its error and its one GOAWAY.
+                    let failed = state.connection.error().unwrap_or_else(|| {
+                        state.connection.fail(ConnectionError::new(
+                            ErrorCode::INTERNAL_ERROR,
+                            "no timer for a deadline",
+                        ))
+                    });
+                    let _ = self.settle(&mut state, Err(failed));
+                    return Err(Error::Clock(Arc::new(error.into())));
+                }
+                Step::Expired(Ok(())) => {
                     let now = clock.now();
                     if release.is_some_and(|release| now >= release) {
                         release = None;

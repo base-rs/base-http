@@ -398,8 +398,9 @@ impl Connection {
         Ok(())
     }
 
-    // Send GOAWAY for `error`, and stop.
-    fn fail(&mut self, error: ConnectionError) -> ConnectionError {
+    // Send GOAWAY for `error`, and stop: for the peer's faults, and for the
+    // driver's own, such as a deadline it cannot arm a timer for.
+    pub(crate) fn fail(&mut self, error: ConnectionError) -> ConnectionError {
         debug_assert!(self.closed.is_none());
         self.closed = Some(error);
         self.block = None;
