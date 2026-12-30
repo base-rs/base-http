@@ -197,10 +197,16 @@ fn http1_writes_allocate_nothing_per_write() {
     assert_eq!(counted, [0; REQUESTS], "{SIZES:?} B");
 }
 
+// Windows of 1 MiB, smaller than loopback's socket buffers, so that the
+// client's writes wait for credit.
 #[cfg(feature = "http2")]
 #[test]
 fn http2_writes_allocate_nothing_per_write() {
-    http2_writes(base_http2::Options::default());
+    http2_writes(base_http2::Options {
+        stream_window_size: 1 << 20,
+        connection_window_size: 1 << 20,
+        ..base_http2::Options::default()
+    });
 }
 
 // Windows larger than loopback's socket buffers, so that the client's

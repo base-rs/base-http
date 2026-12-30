@@ -262,14 +262,14 @@ fn a_server_advertises_its_limits_and_acknowledges_the_clients() {
             advertised,
             [
                 expect(SettingId::CONCURRENT_STREAM_COUNT_LIMIT, 100),
-                expect(SettingId::INITIAL_WINDOW_SIZE, 1 << 20),
+                expect(SettingId::INITIAL_WINDOW_SIZE, 8 << 20),
                 expect(SettingId::HEADER_LIST_SIZE_LIMIT, 32 << 10),
                 expect(SettingId::NO_RFC7540_PRIORITIES, 1),
             ]
         );
         assert_eq!(
             (output[1].kind, output[1].word()),
-            (FrameType::WINDOW_UPDATE, (1 << 20) - 65_535)
+            (FrameType::WINDOW_UPDATE, (8 << 20) - 65_535)
         );
         assert!(test.connection.deadline().is_some());
         let mut bytes = PREFACE.to_vec();
@@ -539,7 +539,13 @@ fn request_data_and_its_credit() {
 
 #[test]
 fn stream_credit_returns_at_half_the_window() {
-    both(Role::Server, Options::default(), |test| {
+    // Windows of 1 MiB, of which half is 32 frames of 16 KiB.
+    let options = Options {
+        stream_window_size: 1 << 20,
+        connection_window_size: 1 << 20,
+        ..Options::default()
+    };
+    both(Role::Server, options, |test| {
         server(test);
         let mut peer = Peer::new();
         let head = post(None);
