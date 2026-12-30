@@ -2065,6 +2065,87 @@ mod client {
     }
 
     #[test]
+    fn an_extended_connect_waits_for_the_peer_s_settings() {
+        let mut connect = request(Method::CONNECT, "/chat");
+        connect.protocol = Some(base_http::Protocol::new("websocket").unwrap());
+        for enabled in [true, false] {
+            let clock = TestClock::new();
+            let driver = driver(&clock);
+            let options = Options {
+                connect_protocol: enabled,
+                ..Options::default()
+            };
+            let mut origin = Origin::new(options);
+            let pipes = origin.pipes();
+            let never = Cancellation::never();
+            // Before the origin's SETTINGS is read, an extended CONNECT
+            // waits, while an ordinary request opens, and so does one
+            // carrying a protocol without an extended CONNECT mapping, which
+            // is sent as an ordinary request; a protocol switch that cannot
+            // be sent fails at once.
+            let mut waiting = pin!(driver.open(&connect, None, false, &never));
+            let count = Arc::new(WakeCount::default());
+            let waker = Waker::from(count.clone());
+            let mut context = Context::from_waker(&waker);
+            assert!(waiting.as_mut().poll(&mut context).is_pending());
+            let opened = block_on(async {
+                let mut unmapped = request(Method::GET, "/");
+                unmapped.protocol = Some(base_http::Protocol::new("h2c").unwrap());
+                let mut unsendable = request(Method::POST, "/");
+                unsendable.protocol = connect.protocol.clone();
+                let open = driver.open(&unsendable, None, true, &never);
+                let result = poll_once(open).await.expect("failed without waiting");
+                assert!(matches!(result, Err(Error::Send(SendError::Invalid(_)))));
+                let mut opened = Vec::new();
+                for head in [request(Method::GET, "/"), unmapped] {
+                    let open = driver.open(&head, None, true, &never);
+                    let result = poll_once(open).await.expect("opened without waiting");
+                    opened.push(result.unwrap().0);
+                }
+                opened
+            });
+            let application = async {
+                // The waiting request is woken by the origin's SETTINGS.
+                let settled = || driver.lock().connection.has_remote_settings();
+                origin.until(|_| settled()).await;
+                assert!(count.0.load(Ordering::SeqCst) > 0);
+                let result = waiting.await;
+                for &id in &opened {
+                    origin.until(|origin| origin.ended(id)).await;
+                    // Its answer is not waited for.
+                    driver.discard(id);
+                    driver.finish(id);
+                }
+                match result {
+                    Ok((id, _)) => {
+                        assert!(enabled);
+                        origin.until(|origin| origin.requested(id)).await;
+                        driver.discard(id);
+                        driver.finish(id);
+                    }
+                    Err(error) => {
+                        assert!(!enabled);
+                        assert!(matches!(error, Error::Send(SendError::Invalid(_))));
+                        // It took no identifier: the next request takes the
+                        // one after the ordinary requests'.
+                        let (id, _) = driver
+                            .open(&request(Method::GET, "/"), None, true, &never)
+                            .await
+                            .unwrap();
+                        assert_eq!(id, StreamId::new(5));
+                        origin.until(|origin| origin.ended(id)).await;
+                        driver.discard(id);
+                        driver.finish(id);
+                    }
+                }
+            };
+            let ((), served) = block_on(client(&driver, pipes, &clock, application));
+            assert!(served.write.is_ok());
+            assert!(driver.error().is_none());
+        }
+    }
+
+    #[test]
     fn a_stream_retires_when_its_whole_response_is_taken_last() {
         let clock = TestClock::new();
         let driver = driver(&clock);

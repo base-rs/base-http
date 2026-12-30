@@ -2645,6 +2645,59 @@ fn extended_connect_is_accepted_once_advertised() {
 }
 
 #[test]
+fn a_client_sends_extended_connect_only_once_the_peer_enables_it() {
+    let mut connect = get();
+    connect.method = Method::CONNECT;
+    connect.protocol = Some(Protocol::new("websocket").unwrap());
+    // A GET with a mapped protocol is sent as extended CONNECT too.
+    let mut upgrade = get();
+    upgrade.protocol = Some(Protocol::new("websocket").unwrap());
+    let refused = Err(SendError::Invalid(
+        "extended CONNECT to a peer that has not enabled it",
+    ));
+    // Before the peer's first SETTINGS, and after one that does not enable
+    // it, nothing of the request is sent, and it takes no identifier.
+    for first in [None, Some(settings(&[]))] {
+        both(Role::Client, Options::default(), |test| {
+            test.take_output();
+            if let Some(bytes) = &first {
+                test.feed(bytes).unwrap();
+                test.take_output();
+                test.events();
+            }
+            assert_eq!(test.connection.has_remote_settings(), first.is_some());
+            for head in [&connect, &upgrade] {
+                assert_eq!(test.connection.open(head, None, false), refused);
+            }
+            assert!(test.take_output().is_empty());
+            // Nor did it change the encoder's table: a decoder that has
+            // seen none of it decodes the next request.
+            assert_eq!(test.connection.open(&get(), None, true), Ok(S1));
+            let output = test.take_output();
+            let fields = Peer::new().decode(&output[0].payload);
+            assert!(fields.contains(&(":method".into(), "GET".into())));
+            String::new()
+        });
+    }
+    both(Role::Client, Options::default(), |test| {
+        let bytes = settings(&[(SettingId::ENABLE_CONNECT_PROTOCOL, 1)]);
+        test.feed(&bytes).unwrap();
+        test.take_output();
+        test.events();
+        assert!(test.connection.has_remote_settings());
+        let mut peer = Peer::new();
+        for (head, id) in [(&connect, S1), (&upgrade, StreamId::new(3))] {
+            assert_eq!(test.connection.open(head, None, false), Ok(id));
+            let output = test.take_output();
+            let fields = peer.decode(&output[0].payload);
+            assert!(fields.contains(&(":method".into(), "CONNECT".into())));
+            assert!(fields.contains(&(":protocol".into(), "websocket".into())));
+        }
+        String::new()
+    });
+}
+
+#[test]
 fn a_client_lowering_its_window_applies_it_on_acknowledgment() {
     let options = Options {
         stream_window_size: 10,
