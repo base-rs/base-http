@@ -18,11 +18,12 @@ use std::{
     task::Poll,
 };
 
-// The channel's flags, each set once, with a read-modify-write that
-// releases, before the side setting it lets go of the queue, so that the
-// other side finds them once it finds the queue ended or closed. Those the
-// reader waits on before the queue is made also acquire, as `READ_WAITING`
-// says.
+// The channel's flags, each set with a read-modify-write and never cleared.
+// `FINISHED`, `TRAILERS`, `FAILED` and `READ_CLOSED` are set once, releasing,
+// before the side setting them lets go of the queue, so that the other side
+// finds them once it finds the queue ended or closed; those the reader waits
+// on before the queue is made also acquire, as `READ_WAITING` says. `QUEUED`
+// and the two waiting flags say what their comments say.
 //
 // The writer ended the body; when `TRAILERS` is also set, trailers wait in
 // the tail.
@@ -42,6 +43,12 @@ const QUEUED: u8 = 16;
 // list, which a body whose reader never waited for the first piece so
 // does without.
 const READ_WAITING: u8 = 32;
+// The writer listened on `writable` for room, at least once: the reader's
+// close notifies it only when its read-modify-write finds this set, as for
+// `READ_WAITING`, so that a body whose writer never waited allocates no list
+// for `writable` when its reader closes. It stays set, so only the writer's
+// first wait writes it.
+const WRITE_WAITING: u8 = 64;
 
 // What is touched only at the body's start, end or failure.
 #[derive(Default)]
@@ -100,7 +107,22 @@ impl Channel {
     // failure go.
     #[inline]
     fn writable(&self) -> Result<(), BodyError> {
-        let flags = self.flags.load(Ordering::Acquire);
+        self.writable_as(self.flags.load(Ordering::Acquire))
+    }
+
+    // As `writable`, for a writer that listens on `writable` for room: it
+    // says so with `WRITE_WAITING`, unless an earlier wait did.
+    #[inline]
+    fn writable_waiting(&self) -> Result<(), BodyError> {
+        let mut flags = self.flags.load(Ordering::Acquire);
+        if flags & WRITE_WAITING == 0 {
+            flags = self.flags.fetch_or(WRITE_WAITING, Ordering::AcqRel);
+        }
+        self.writable_as(flags)
+    }
+
+    #[inline]
+    fn writable_as(&self, flags: u8) -> Result<(), BodyError> {
         if flags & FAILED != 0 {
             return Err(self.error());
         }
@@ -582,16 +604,16 @@ impl ReadableBody for BodyReader {
     }
     fn close(&mut self, error: Option<BodyError>) {
         *self.promised.get_mut() = 0;
-        match error {
-            Some(error) => {
-                self.channel.fail(error, READ_CLOSED);
-            }
-            None => {
-                self.channel.flags.fetch_or(READ_CLOSED, Ordering::Release);
-            }
-        }
+        // AcqRel: a writer that set `WRITE_WAITING` before this listened
+        // before it, so the notify finds its listener.
+        let flags = match error {
+            Some(error) => self.channel.fail(error, READ_CLOSED),
+            None => self.channel.flags.fetch_or(READ_CLOSED, Ordering::AcqRel),
+        };
         self.let_go();
-        self.channel.writable.notify(usize::MAX);
+        if flags & WRITE_WAITING != 0 {
+            self.channel.writable.notify(usize::MAX);
+        }
     }
 
     async fn read(
@@ -701,9 +723,9 @@ impl BodyWriter {
                 return Ok(free);
             }
             // Listen before looking again, so that a read after the look
-            // wakes this.
+            // wakes this, and say so, so that the reader's close does.
             event_listener::listener!(self.channel.writable => listener);
-            self.channel.writable()?;
+            self.channel.writable_waiting()?;
             if let Some(free) = self.sent.room(&self.channel, size, piece) {
                 return Ok(free);
             }

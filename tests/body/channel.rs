@@ -1006,3 +1006,28 @@ fn a_chunk_count_limit_above_the_queue_length_limit_panics_where_it_is_given() {
 fn with_length_checks_the_chunk_count_limit_too() {
     let _ = BodyReader::with_length(1, usize::MAX, 0);
 }
+
+#[test]
+fn a_writer_waiting_again_for_room_wakes_when_the_reader_closes() {
+    block_on(async {
+        let cancel = Cancellation::never();
+        let (mut body, mut writer) = BodyReader::bounded(4, 1);
+        writer.write_all(b"full", &cancel).await.unwrap();
+        let mut more = BufferList::from(b"more".to_vec());
+        let mut buffer = BufferList::new();
+        {
+            // The first wait says it waits, and a read wakes it.
+            let mut write = pin!(writer.write(&mut more, None, &cancel));
+            assert!(poll_once(write.as_mut()).await.is_none());
+            body.try_read(&mut buffer, usize::MAX).unwrap();
+            assert!(matches!(poll_once(write.as_mut()).await, Some(Ok(()))));
+        }
+        // The second finds that said already, and the reader's close, with
+        // an error, wakes it all the same.
+        let mut last = BufferList::from(b"last".to_vec());
+        let mut write = pin!(writer.write(&mut last, None, &cancel));
+        assert!(poll_once(write.as_mut()).await.is_none());
+        body.close(Some(BodyError::Cancelled));
+        assert!(matches!(write.await, Err(BodyError::Cancelled)));
+    });
+}
