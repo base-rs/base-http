@@ -14,7 +14,7 @@ categories = ["web-programming", "network-programming", "parser-implementations"
 base-endpoint = "0.9.0"
 base-http = { version = "0.9.0", path = "../.." }
 base-buffer = "0.5"
-base-scheduler = "0.10.0"
+base-scheduler = "0.10.2"
 smallvec = "1.15.1"
 
 [dev-dependencies]

@@ -26,6 +26,8 @@
 //!
 //! [`BodyReader`] and [`BodyWriter`] are bounded consumer/producer halves implementing [`ReadableBody`] and [`WritableBody`]. [`BodyReader::bounded`] applies backpressure under both a size limit, which counts the bytes of the data and trailers queued, and a chunk count limit. The writer queues its buffer's data without copying given segments, and takes the buffer's own data as [`StreamBuffer::take_front`] does, sharing it or copying a small piece. Normal write closure drains accepted data and marks the last of it as final; failure discards queued data and preserves the cause.
 //!
+//! [`relay`] makes a body one that any task may read, a [`RemoteBody`]: a body that may move, as HTTP/2's do ([`ReadableBody::take_remote`]), moves, and any other, such as HTTP/1's, which only its connection's task may read, is relayed through a [`BodyReader`] pair by a future that task polls.
+//!
 //! ```rust
 //! use base_http::body::{BufferList, BodyError, BodyReader, End, ReadableBody, WritableBody};
 //! use base_scheduler::Cancellation;
@@ -138,6 +140,7 @@ mod empty;
 mod error;
 mod head;
 mod read;
+mod remote;
 mod streamable;
 mod writable;
 
@@ -148,6 +151,7 @@ pub use empty::EmptyBody;
 pub use error::BodyError;
 pub use head::HeadBody;
 pub use read::{Available, End, Read};
+pub use remote::{RemoteBody, relay};
 pub use streamable::{NotStreamable, Streamable};
 pub use writable::{BodyReader, BodyWriter};
 
@@ -259,9 +263,11 @@ pub trait ReadableBody: Send {
 
     /// What the next [`try_read`](Self::try_read) appends, promised exactly,
     /// by the rule [`Available`] states, so that a consumer can frame data
-    /// before reading it. It performs no I/O and changes nothing, so asking
-    /// it costs little and asking again gives the same answer until the body
-    /// is next used.
+    /// before reading it. It performs no I/O and changes nothing but the
+    /// promise, so asking it costs little. Once it promises something, asking
+    /// again gives the same answer until the body is next used; an
+    /// [`Available::UNKNOWN`] answer may become a promise as data arrives,
+    /// as it does from a writer on another thread.
     ///
     /// A consumer may write framing that depends on the promise before the
     /// read, under a lock it holds while reading, as HTTP/2 writes a DATA
@@ -303,6 +309,17 @@ pub trait ReadableBody: Send {
     fn take_streamable(&mut self) -> Option<impl Streamable + use<Self>> {
         None::<NotStreamable>
     }
+
+    /// If this body may move to another task to be read there, take it,
+    /// leaving an ended body in its place; see [`relay`], which relays a body
+    /// that may not. HTTP/2's request and response bodies may; HTTP/1's,
+    /// which only the connection's task reads, may not. The default is
+    /// `None`, resolved for each body type at compile time, so a body that
+    /// may not move costs nothing. A body behind a [`BoxedBody`] is not
+    /// asked, since the type of the body it would move is hidden with it.
+    fn take_remote(&mut self) -> Option<impl ReadableBody + 'static + use<Self>> {
+        None::<EmptyBody>
+    }
 }
 
 impl<'r, R: ReadableBody + ?Sized> ReadableBody for &'r mut R {
@@ -343,6 +360,9 @@ impl<'r, R: ReadableBody + ?Sized> ReadableBody for &'r mut R {
     }
     fn available(&self) -> Available {
         (**self).available()
+    }
+    fn take_remote(&mut self) -> Option<impl ReadableBody + 'static + use<'r, R>> {
+        (**self).take_remote()
     }
     fn take_streamable(&mut self) -> Option<impl Streamable + use<'r, R>> {
         (**self).take_streamable()

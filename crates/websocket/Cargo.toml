@@ -24,7 +24,7 @@ all-features = true
 base-buffer = "0.5"
 # Sessions read Base HTTP bodies.
 base-http = { version = "0.9.0", path = "../.." }
-base-scheduler = "0.10.0"
+base-scheduler = "0.10.2"
 # Wakes a duplex run's waits made from another task.
 event-listener = "5.4.2"
 # The handshake's accept value is base64 of a SHA-1 hash.
@@ -43,7 +43,7 @@ base-conformance = { version = "0.1", features = ["network"] }
 base-http-websocket-conformance = { path = "../websocket-conformance" }
 base-http-fixtures = { path = "../fixtures" }
 base-http-server = { version = "0.9.0", path = "../server" }
-base-scheduler-native = "0.10.0"
+base-scheduler-native = "0.10.2"
 futures-lite = "2.6.1"
 tungstenite = { version = "0.30.0", default-features = false }
 

@@ -62,13 +62,12 @@ fn byte_capacity_blocks_until_a_consumer_releases_space() {
     let mut write = pin!(require_send(writer.write_all(b"de", &cancellation)));
     assert!(poll(write.as_mut(), &wakes).is_pending());
     let (data, _) = block_on(next_chunk(&mut body, &cancellation)).unwrap();
-    assert_eq!(data, b"abc");
+    // The byte that fit is ready behind them, and the read takes it too.
+    assert_eq!(data, b"abcd");
     assert!(wakes.0.load(Ordering::SeqCst) > 0);
     assert!(matches!(poll(write.as_mut(), &wakes), Poll::Ready(Ok(()))));
-    let (first, _) = block_on(next_chunk(&mut body, &cancellation)).unwrap();
-    assert_eq!(first, b"d");
-    let (second, end) = block_on(next_chunk(&mut body, &cancellation)).unwrap();
-    assert_eq!(second, b"e");
+    let (rest, end) = block_on(next_chunk(&mut body, &cancellation)).unwrap();
+    assert_eq!(rest, b"e");
     assert!(!end);
 }
 
