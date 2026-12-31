@@ -340,6 +340,17 @@ impl ReadableBody for IncomingBody {
         self.size
     }
 
+    // The stream's input is the connection's to fill, under its own lock,
+    // whatever task reads it, so the body moves as it is.
+    fn take_remote(&mut self) -> Option<impl ReadableBody + 'static + use<>> {
+        let ended = Self {
+            queue: Inbox(None),
+            size: self.size,
+            ended: true,
+        };
+        Some(std::mem::replace(self, ended))
+    }
+
     /// Any HTTP/2 message may end with trailers, until its end arrives
     /// without them.
     fn may_have_trailers(&self) -> bool {
@@ -443,6 +454,35 @@ mod tests {
         body.close(None);
         assert!(body.is_empty());
         assert!(!inbox.push(base_http::body::SharedBuffer::from(b"x".to_vec()), false));
+    }
+
+    #[test]
+    fn a_body_moves_to_be_read_by_another_task_and_leaves_an_ended_one() {
+        let inbox = Inbox::new(StreamId::new(1), Arc::default(), false);
+        let body = IncomingBody::new(inbox.clone(), Some(2));
+        let never = Cancellation::never();
+        let (mut remote, relaying) = base_http::body::relay(body, 1, 1, &never);
+        // The body moved, so there is nothing to relay.
+        assert!(block_on(poll_once(relaying)).is_some());
+        assert!(inbox.push(base_http::body::SharedBuffer::from(b"ab".to_vec()), true));
+        let reader = std::thread::spawn(move || {
+            let mut buffer = BufferList::new();
+            let read = block_on(remote.read(&mut buffer, 10, &Cancellation::never()));
+            (read.unwrap(), buffer.front().map(<[u8]>::to_vec))
+        });
+        assert_eq!(
+            reader.join().unwrap(),
+            (Read::last(2, None), Some(b"ab".to_vec()))
+        );
+
+        // What `take_remote` leaves is ended, and reads as ended.
+        let inbox = Inbox::new(StreamId::new(3), Arc::default(), false);
+        let mut body = IncomingBody::new(inbox, Some(4));
+        let moved = body.take_remote();
+        assert!(moved.is_some());
+        assert!(body.is_empty());
+        assert_eq!(body.length(), Some(4));
+        assert_eq!(read(&mut body, 10), Read::ended());
     }
 
     #[test]

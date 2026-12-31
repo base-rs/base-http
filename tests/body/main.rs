@@ -10,6 +10,7 @@ mod coverage;
 mod error;
 mod http2_data;
 mod readable;
+mod remote;
 mod scheduler;
 mod streaming;
 mod support;
