@@ -1017,6 +1017,49 @@ fn a_send_waiting_in_another_task_is_woken_when_room_is_made() {
     .unwrap();
 }
 
+// A flush waiting in another task is woken by the writer's flush alone, once
+// the batch it waits for was taken before.
+#[test]
+fn a_flush_waiting_in_another_task_is_woken_when_the_writer_flushes() {
+    use std::{
+        sync::{Arc, atomic::Ordering},
+        task::{Context, Poll, Waker},
+    };
+    let clock = NativeScheduler::new().unwrap();
+    let never = Cancellation::never();
+    let (mut server, _peer, mut output) = raw_server(&clock, options(), 1);
+    block_on(server.duplex(
+        async |_, sender| {
+            let counting = Arc::new(Counting(0.into()));
+            let waker = Waker::from(counting.clone());
+            let mut context = Context::from_waker(&waker);
+            sender
+                .write(&Message::Binary((&[0; 10][..]).into()), &never)
+                .await?;
+            let mut waiting = std::pin::pin!(sender.flush(&never));
+            assert!(waiting.as_mut().poll(&mut context).is_pending());
+            // The writer takes the batch and waits for room in the output.
+            yield_now().await;
+            yield_now().await;
+            assert!(waiting.as_mut().poll(&mut context).is_pending());
+            let before = counting.0.load(Ordering::SeqCst);
+            take(&mut output, 12).await;
+            for _ in 0..4 {
+                yield_now().await;
+            }
+            // Only the count flushed has changed since.
+            assert!(counting.0.load(Ordering::SeqCst) > before);
+            assert!(matches!(
+                waiting.as_mut().poll(&mut context),
+                Poll::Ready(Ok(()))
+            ));
+            Ok(())
+        },
+        &never,
+    ))
+    .unwrap();
+}
+
 #[test]
 fn a_sender_frames_buffers_and_describes_itself() {
     let clock = NativeScheduler::new().unwrap();
