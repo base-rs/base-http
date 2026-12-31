@@ -679,6 +679,8 @@ impl ReadableBody for BodyReader {
                     if channel.flags.load(Ordering::Acquire) & FAILED != 0 {
                         return Poll::Ready(None);
                     }
+                    #[cfg(test)]
+                    tests::at(tests::Point::BeforeReceive);
                     queue
                         .poll_receive(context, 1, |piece| {
                             size = give(buffer, front, piece.0, limit);
@@ -693,11 +695,14 @@ impl ReadableBody for BodyReader {
             };
             self.taken_count = self.taken_count.wrapping_add(count);
             let size = self.fill(buffer, limit, size);
-            // No `Piece` is empty, so at a limit above 0 the piece received
-            // added data, and a read that added data ends with it.
-            match self.end(size) {
-                Ok(Some(read)) => return Ok(read),
-                _ => unreachable!("a read that added data returns it"),
+            // A piece received added data, since no `Piece` is empty and the
+            // limit is above 0, and a read that added data ends with it. None
+            // received means every sender has gone with nothing left, so the
+            // read ends the body, or fails as the writer failed after the
+            // look above.
+            match self.end(size)? {
+                Some(read) => return Ok(read),
+                None => unreachable!("a read after a receive ends"),
             }
         }
     }
@@ -1017,6 +1022,8 @@ mod tests {
         BeforeWriteWaiting,
         // `send`, after `room` found room.
         BeforeSend,
+        // `read`'s wait for a piece, after it found the body not failed.
+        BeforeReceive,
     }
 
     // What the other half does at a `Point`.
@@ -1043,6 +1050,33 @@ mod tests {
 
     fn when(point: Point, hook: impl FnOnce() + 'static) {
         AT.with(|at| *at.borrow_mut() = Some((point, Box::new(hook))));
+    }
+
+    // Whether the hook `when` set has run.
+    fn ran() -> bool {
+        AT.with(|at| at.borrow().is_none())
+    }
+
+    #[test]
+    fn a_writer_gone_while_a_read_starts_to_wait_fails_that_read() {
+        let never = Cancellation::never();
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        block_on(writer.write_all(b"a", &never)).unwrap();
+        let mut buffer = BufferList::new();
+        assert_eq!(
+            body.try_read(&mut buffer, usize::MAX).unwrap(),
+            Some(Read::more(1))
+        );
+        // The writer fails after the read found the body open and before it
+        // looks at the queue, which every sender has then left.
+        when(Point::BeforeReceive, move || drop(writer));
+        let read = block_on(futures_lite::future::poll_once(body.read(
+            &mut buffer,
+            usize::MAX,
+            &never,
+        )));
+        assert!(ran());
+        assert!(matches!(read, Some(Err(BodyError::Abandoned))));
     }
 
     #[test]
@@ -1094,10 +1128,11 @@ mod tests {
         when(Point::BeforeWriteWaiting, move || {
             body.take().unwrap().close(None)
         });
-        assert!(matches!(
-            block_on(writer.write_all(b"b", &never)),
-            Err(BodyError::Abandoned)
+        let written = block_on(futures_lite::future::poll_once(
+            writer.write_all(b"b", &never),
         ));
+        assert!(ran());
+        assert!(matches!(written, Some(Err(BodyError::Abandoned))));
     }
 
     #[test]
@@ -1145,10 +1180,13 @@ mod tests {
                 block_on(writing.borrow_mut().write_all(b"a", &Cancellation::never())).unwrap();
             });
             let mut buffer = BufferList::new();
-            assert_eq!(
-                block_on(body.read(&mut buffer, usize::MAX, &never)).unwrap(),
-                Read::more(1)
-            );
+            let read = block_on(futures_lite::future::poll_once(body.read(
+                &mut buffer,
+                usize::MAX,
+                &never,
+            )));
+            assert!(ran());
+            assert_eq!(read.unwrap().unwrap(), Read::more(1));
         }
     }
 
