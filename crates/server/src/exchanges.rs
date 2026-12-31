@@ -20,7 +20,9 @@
 //! and wakes the connection only if no bit of its word was set, since the
 //! wake that set the first has woken it already; the connection takes a word
 //! whole, clearing it, and polls the workers whose bits were set, in order.
-//! A word, once made, never moves, so a wake takes no lock.
+//! A word, once made, never moves, so a wake takes no lock. A worker woken
+//! while the connection polls is polled in this call if its word is yet to
+//! be taken, and otherwise in the next, even if it was polled in this one.
 
 use futures_util::task::AtomicWaker;
 use std::{
@@ -179,9 +181,10 @@ impl<F: Future<Output = ()>> Exchanges<F> {
                 continue;
             }
             // Read-modify-write, so that what the exchanges read in their
-            // polls is ordered after this, and a wake one misses queues it
-            // again; a wake of a slot not yet polled in this call does too,
-            // so that it is polled once more in the next.
+            // polls is ordered after this, and a wake one misses sets its bit
+            // again, to be polled in the next call: as does a wake, from a
+            // slot polled before it, of a slot this has taken and is yet to
+            // poll, which is polled once more.
             let mut bits = word.swap(0, Ordering::AcqRel);
             while bits != 0 {
                 let index = position * WORD_SIZE + bits.trailing_zeros() as usize;
@@ -671,7 +674,7 @@ mod tests {
 
     // Workers past a word's 64 are woken and polled as the first are, each
     // wake setting its worker's bit in its word until the connection takes
-    // the word.
+    // the word, and only a word's first wake waking the connection.
     #[test]
     fn workers_in_any_word_are_woken_and_a_word_wakes_once() {
         let (count, waker) = counting_waker();
@@ -688,9 +691,14 @@ mod tests {
         assert_eq!(exchanges.words.len(), 2);
         let before = count.0.load(Ordering::SeqCst);
         gates[3].open();
-        gates[1].open();
-        gates[69].open();
         assert_eq!(count.0.load(Ordering::SeqCst), before + 1);
+        // The connection's waker is registered again, as a poll would, so
+        // that each wake that wakes it is counted.
+        exchanges.woken.waker.register(&waker);
+        gates[1].open();
+        assert_eq!(count.0.load(Ordering::SeqCst), before + 1);
+        gates[69].open();
+        assert_eq!(count.0.load(Ordering::SeqCst), before + 2);
         assert_eq!(exchanges.words[0].load(Ordering::SeqCst), 0b1010);
         assert_eq!(exchanges.words[1].load(Ordering::SeqCst), 1 << 5);
         exchanges.poll(&mut context, make);
