@@ -110,7 +110,7 @@ The [assembly extracts](benchmarks/client/results/orchestration-assembly-2026102
 
 ### Allocation and ownership work
 
-Earlier client work retained connection codecs and their buffers, released admission synchronously once both directions returned, reduced exchange wrapper allocations, and cached empty pinned operation storage. Each connection retains the empty allocations its opening futures, request sinks and response streams return, about as many of each as it had in use at once, until it closes: one for HTTP/1, and for HTTP/2 up to its peak concurrent streams ([storage reuse](design/client-connection.md#storage-reuse-within-a-connection)). Cached storage contains no live exchange captures and uses weak return links to avoid ownership cycles.
+Earlier client work retained connection codecs and their buffers, released admission synchronously once both directions returned, reduced exchange wrapper allocations, and cached empty pinned operation storage. Each connection retains the empty allocations its opening futures, request sinks and response streams return, about as many of each as it had in use at once, until it closes: about one for HTTP/1, and for HTTP/2 up to its peak concurrent streams ([storage reuse](design/client-connection.md#storage-reuse-within-a-connection)). Cached storage contains no live exchange captures and uses weak return links to avoid ownership cycles.
 
 Rounded whole-client allocation calls per steady-state response in the documented diagnostic stages:
 

@@ -22,7 +22,7 @@ use std::{
 pub(crate) struct Cache<F> {
     // The last returned, taken and returned without a lock, so that a
     // connection running one operation of the type at a time, as HTTP/1
-    // does, takes the lock only when it finds none idle and allocates.
+    // does, normally takes and returns it without the lock.
     first: AtomicCell<Option<Pin<Box<Entry<F>>>>>,
     // The others, for operations running together.
     rest: Mutex<Vec<Pin<Box<Entry<F>>>>>,
