@@ -369,7 +369,6 @@ dependencies = [
  "base-pool",
  "base-scheduler",
  "base-scheduler-native",
- "crossbeam-utils",
  "event-listener",
  "futures-channel",
  "futures-lite",

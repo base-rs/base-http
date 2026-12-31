@@ -3,27 +3,32 @@
 
 //! Reuse storage for pinned operations, never their live state.
 use crate::sink::{IdleOwner, Owner};
-use crossbeam_utils::atomic::AtomicCell;
 use futures_util::Sink;
 use pin_project_lite::pin_project;
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, PoisonError, Weak},
     task::{Context, Poll},
 };
 
+// The empty allocations returned, for later operations. A cache allocates
+// only while none is idle, so it keeps as many as its connection ever had in
+// use at once, which the connection's stream limit bounds, and one for
+// HTTP/1.
 pub(crate) struct Cache<F> {
-    idle: AtomicCell<Option<Pin<Box<Entry<F>>>>>,
+    idle: Mutex<Vec<Pin<Box<Entry<F>>>>>,
 }
+
 impl<F> Cache<F> {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            idle: AtomicCell::new(None),
+            idle: Mutex::new(Vec::new()),
         })
     }
     pub(crate) fn take(self: &Arc<Self>, make: impl FnOnce() -> F) -> Pin<Box<Entry<F>>> {
-        let mut entry = self.idle.take().unwrap_or_else(|| {
+        let idle = self.lock().pop();
+        let mut entry = idle.unwrap_or_else(|| {
             Box::pin(Entry {
                 work: Slot::Empty,
                 cache: Arc::downgrade(self),
@@ -38,6 +43,9 @@ impl<F> Cache<F> {
             .work
             .project_replace(Slot::Occupied { work: make() });
         entry
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Pin<Box<Entry<F>>>>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -80,9 +88,7 @@ impl<F> Recycle for Entry<F> {
         // a connection -> cache -> operation -> connection ownership cycle.
         self.as_mut().project().work.project_replace(Slot::Empty);
         if let Some(cache) = self.cache.upgrade() {
-            // Keep at most one empty allocation; overlapping returns may
-            // replace an earlier one. Drop displaced storage outside the cell.
-            drop(cache.idle.swap(Some(self)));
+            cache.lock().push(self);
         }
     }
 }
@@ -238,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_operations_never_share_storage_and_surplus_is_discarded() {
+    fn retained_operations_never_share_storage_and_every_returned_one_is_reused() {
         let cache = Cache::new();
         let mut first = Reused::new(cache.take(|| std::future::ready(())));
         assert!(
@@ -252,11 +258,19 @@ mod tests {
         assert_ne!(first_address, second_address);
         drop(second);
         drop(first);
+        // Both are kept, the last returned taken first, so that streams
+        // running together each find one.
         let third = Reused::new(cache.take(|| std::future::ready(())));
         assert_eq!(
             first_address,
             third.0.as_ref().unwrap().as_ref().get_ref() as *const _
         );
+        let fourth = Reused::new(cache.take(|| std::future::ready(())));
+        assert_eq!(
+            second_address,
+            fourth.0.as_ref().unwrap().as_ref().get_ref() as *const _
+        );
+        drop(fourth);
         // An outstanding entry can also outlive the connection/cache.
         let weak = Arc::downgrade(&cache);
         drop(cache);
