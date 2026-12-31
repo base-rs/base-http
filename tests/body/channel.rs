@@ -1058,3 +1058,61 @@ fn a_read_cancelled_before_the_first_write_fails_as_cancelled() {
     cancellation.cancel();
     assert!(matches!(block_on(reading), Err(BodyError::Cancelled)));
 }
+
+#[test]
+fn a_read_cancelled_while_it_waits_for_a_piece_fails_as_cancelled() {
+    let never = Cancellation::never();
+    let (mut body, mut writer) = BodyReader::bounded(64, 4);
+    block_on(writer.write_all(b"a", &never)).unwrap();
+    let mut buffer = BufferList::new();
+    assert_eq!(
+        body.try_read(&mut buffer, usize::MAX).unwrap(),
+        Some(Read::more(1))
+    );
+    // The queue is made and drained, so the read waits in it.
+    let cancellation = Cancellation::new();
+    let mut reading = pin!(body.read(&mut buffer, usize::MAX, &cancellation));
+    assert!(block_on(poll_once(reading.as_mut())).is_none());
+    cancellation.cancel();
+    assert!(matches!(block_on(reading), Err(BodyError::Cancelled)));
+}
+
+#[test]
+fn an_end_cancelled_while_its_trailers_wait_for_room_fails_as_cancelled() {
+    let never = Cancellation::never();
+    let (_body, mut writer) = BodyReader::bounded(4, 4);
+    block_on(writer.write_all(b"abcd", &never)).unwrap();
+    // The data fills the size limit, so the trailers wait for room.
+    let cancellation = Cancellation::new();
+    let mut buffer = BufferList::new();
+    let end = Some(End::with_trailers(trailers("x", "1")));
+    let mut ending = pin!(writer.write(&mut buffer, end, &cancellation));
+    assert!(block_on(poll_once(ending.as_mut())).is_none());
+    cancellation.cancel();
+    assert!(matches!(block_on(ending), Err(BodyError::Cancelled)));
+}
+
+#[test]
+fn a_failure_before_a_read_parked_in_the_queue_runs_discards_what_was_queued() {
+    block_on(async {
+        let cancel = Cancellation::never();
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        let mut buffer = BufferList::new();
+        // The queue is made and drained, so the read parks in it.
+        writer.write_all(b"x", &cancel).await.unwrap();
+        assert_eq!(
+            body.try_read(&mut buffer, usize::MAX).unwrap(),
+            Some(Read::more(1))
+        );
+        buffer.clear();
+        {
+            let mut read = pin!(body.read(&mut buffer, usize::MAX, &cancel));
+            assert!(poll_once(read.as_mut()).await.is_none());
+            // Data, then the failure, both before the parked read runs.
+            writer.write_all(b"abc", &cancel).await.unwrap();
+            writer.abort();
+            assert!(matches!(read.await, Err(BodyError::Abandoned)));
+        }
+        assert!(buffer.is_empty());
+    });
+}
