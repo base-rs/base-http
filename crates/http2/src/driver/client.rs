@@ -99,9 +99,13 @@ impl Driver {
             let id = state.connection.open(head, content_length, end)?;
             let queue = Inbox::new(id, self.shared.signal.clone(), false);
             let stream = self.shared.cancellation.child();
-            let mut entry = Entry::new(queue, Heads::responses(), stream.clone());
-            entry.receiving = true;
-            state.streams.insert(id, entry);
+            // Made inside the map's insert rather than here, which saves two
+            // of its moves into the slot.
+            state.streams.insert_with(id, || {
+                let mut entry = Entry::new(queue, Heads::responses(), stream.clone());
+                entry.receiving = true;
+                entry
+            });
             state.wake_writer();
             Poll::Ready(Ok((id, stream)))
         })
