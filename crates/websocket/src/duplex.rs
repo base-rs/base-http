@@ -944,9 +944,19 @@ struct Writer<'d, O: WritableBody> {
 impl<O: WritableBody> Writer<'_, O> {
     async fn run(&mut self, cancellation: &Cancellation) -> Result<(), Error> {
         let shared = self.shared;
+        // The count last flushed, recorded in the next step's lock session
+        // rather than one of its own.
+        let mut flushed_to = None;
         loop {
             let batch = &mut self.batch;
-            let step = shared.wait_for(|state| state.next(batch)).await;
+            let step = shared
+                .wait_for(|state| {
+                    if let Some(taken) = flushed_to.take() {
+                        state.flushed_to(taken);
+                    }
+                    state.next(batch)
+                })
+                .await;
             match step {
                 Step::Write(taken) => {
                     self.writing = true;
@@ -956,7 +966,7 @@ impl<O: WritableBody> Writer<'_, O> {
                     if shared.lock().flush_owed() {
                         let flushed = self.output.flush(cancellation).await;
                         flushed.map_err(|error| self.failed(error, cancellation))?;
-                        shared.with(|state| state.flushed_to(taken));
+                        flushed_to = Some(taken);
                     }
                 }
                 Step::End(taken) => {
