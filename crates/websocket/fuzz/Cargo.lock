@@ -22,7 +22,7 @@ checksum = "0cf188803ea46b30f4e13296a0227ac19306de0408089fe6c90f6dd38f48cdc9"
 
 [[package]]
 name = "base-http"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "arrayvec",
  "base-buffer",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "base-http-websocket"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base-buffer",
  "base-http",

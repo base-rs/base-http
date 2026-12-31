@@ -10,10 +10,10 @@ readme = "readme.md"
 publish = false
 
 [dependencies]
-base-http = { version = "0.8.0", path = "../.." }
-base-http-client = { version = "0.8.0", path = "../client" }
+base-http = { version = "0.9.0", path = "../.." }
+base-http-client = { version = "0.9.0", path = "../client" }
 # Without the server's default `tracing` feature, so that testing the server without it builds no `tracing` either.
-base-http-server = { version = "0.8.0", path = "../server", default-features = false }
+base-http-server = { version = "0.9.0", path = "../server", default-features = false }
 base-buffer = "0.5"
 base-endpoint = { version = "0.9.0", features = ["tls", "aws-lc-rs"] }
 base-scheduler = "0.10.0"
