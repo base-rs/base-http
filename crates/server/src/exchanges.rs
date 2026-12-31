@@ -94,18 +94,21 @@ pub(crate) struct Worker {
 
 impl Worker {
     /// Accept the next input with `accept`, which waits with the waker the
-    /// idle workers share.
+    /// idle workers share and returns `ended` once there is no more input:
+    /// `None` for an `accept` that returns its input, or `false` for one
+    /// that writes it where the caller keeps it.
     ///
-    /// The worker must end when this returns `None`, which it does once any
+    /// The worker must end when this returns `ended`, which it does once any
     /// worker's `accept` has. When this returns `Pending`, the worker must
     /// return `Pending` without waiting on anything else: an idle worker is
     /// polled only to accept, never through its own waker.
     pub(crate) fn poll_accept<T>(
         &self,
-        accept: impl FnOnce(&mut Context<'_>) -> Poll<Option<T>>,
-    ) -> Poll<Option<T>> {
+        ended: T,
+        accept: impl FnOnce(&mut Context<'_>) -> Poll<T>,
+    ) -> Poll<T> {
         if self.wake.woken.ended.load(Ordering::Relaxed) {
-            return Poll::Ready(None);
+            return Poll::Ready(ended);
         }
         let result = accept(&mut Context::from_waker(&self.accept));
         self.wake.idle.store(result.is_pending(), Ordering::Relaxed);
@@ -217,7 +220,7 @@ impl<F: Future<Output = ()>> Exchanges<F> {
     }
 
     // Accepting has ended. The idle workers end too, since their
-    // `poll_accept` now returns `None`.
+    // `poll_accept` now returns the `ended` they gave it.
     fn end(&mut self) {
         self.woken.ended.store(true, Ordering::Relaxed);
         for index in std::mem::take(&mut self.idle) {
@@ -347,7 +350,7 @@ mod tests {
 
     async fn work(worker: Worker, source: &Source) {
         while let Some(gate) =
-            poll_fn(|_| worker.poll_accept(|context| source.poll_accept(context))).await
+            poll_fn(|_| worker.poll_accept(None, |context| source.poll_accept(context))).await
         {
             poll_fn(|context| {
                 source.poll_count.fetch_add(1, Ordering::SeqCst);
@@ -558,7 +561,8 @@ mod tests {
             let source = &source;
             async move {
                 while let Some(gate) =
-                    poll_fn(|_| worker.poll_accept(|context| source.poll_accept(context))).await
+                    poll_fn(|_| worker.poll_accept(None, |context| source.poll_accept(context)))
+                        .await
                 {
                     let mut poll_count = 0;
                     poll_fn(|context| {

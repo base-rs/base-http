@@ -317,6 +317,106 @@ fn a_request_finished_before_it_is_accepted_is_skipped() {
     assert_eq!(frame_count(&driver, FrameType::RST_STREAM, skipped), 1);
 }
 
+// Requests accepted into a slot are written there in the order they came,
+// each after the slot's previous request is dropped; a poll that finds none, or finds the
+// connection ended, empties the slot, and the slot form reports the end as
+// `poll_accept` reports `None`.
+#[test]
+fn requests_are_accepted_into_a_slot() {
+    let clock = TestClock::new();
+    let driver = server(Options::default(), &clock);
+    let mut peer = Peer::new(Options::default());
+    let first = peer.open("/", None, true);
+    let second = peer.open("/", None, true);
+    receive(&driver, &mut peer, &clock).unwrap();
+    let mut idle = Context::from_waker(Waker::noop());
+    let mut slot = None;
+    let stream = |slot: &Option<Incoming>| slot.as_ref().map(|incoming| incoming.stream);
+    assert_eq!(
+        driver.poll_accept_into(&mut idle, &mut slot),
+        Poll::Ready(true)
+    );
+    assert_eq!(stream(&slot), Some(first));
+    assert_eq!(
+        driver.poll_accept_into(&mut idle, &mut slot),
+        Poll::Ready(true)
+    );
+    assert_eq!(stream(&slot), Some(second));
+    assert!(driver.poll_accept_into(&mut idle, &mut slot).is_pending());
+    assert_eq!(stream(&slot), None);
+    let third = peer.open("/", None, true);
+    receive(&driver, &mut peer, &clock).unwrap();
+    assert_eq!(
+        driver.poll_accept_into(&mut idle, &mut slot),
+        Poll::Ready(true)
+    );
+    assert_eq!(stream(&slot), Some(third));
+    driver.stop();
+    assert_eq!(
+        driver.poll_accept_into(&mut idle, &mut slot),
+        Poll::Ready(false)
+    );
+    assert_eq!(stream(&slot), None);
+    assert!(matches!(driver.poll_accept(&mut idle), Poll::Ready(None)));
+}
+
+// The request a slot held is dropped before the driver locks, so that what
+// its drop runs, runs with the driver unlocked: here its body, whose input
+// has not ended, wakes the writer as it is abandoned, and the writer's waker
+// finds the driver unlocked.
+#[test]
+fn a_slots_request_is_dropped_before_the_driver_locks() {
+    struct Unlocked {
+        shared: Arc<Shared>,
+        woken: Mutex<Vec<bool>>,
+    }
+    impl std::task::Wake for Unlocked {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            let unlocked = self.shared.state.try_lock().is_ok();
+            lock(&self.woken).push(unlocked);
+        }
+    }
+    let clock = TestClock::new();
+    let driver = server(Options::default(), &clock);
+    let mut peer = Peer::new(Options::default());
+    let first = peer.open("/upload", None, false);
+    let second = peer.open("/", None, true);
+    receive(&driver, &mut peer, &clock).unwrap();
+    let unlocked = Arc::new(Unlocked {
+        shared: driver.shared.clone(),
+        woken: Mutex::default(),
+    });
+    let waker = Waker::from(unlocked.clone());
+    let (_, mut writer) = pipes(&peer);
+    let never = Cancellation::never();
+    let mut writing = pin!(driver.write(&mut writer, &never));
+    // The writer writes what it owes, and waits to be woken.
+    assert!(
+        writing
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    lock(&unlocked.woken).clear();
+    let mut idle = Context::from_waker(Waker::noop());
+    let mut slot = None;
+    let stream = |slot: &Option<Incoming>| slot.as_ref().map(|incoming| incoming.stream);
+    assert_eq!(
+        driver.poll_accept_into(&mut idle, &mut slot),
+        Poll::Ready(true)
+    );
+    assert_eq!(stream(&slot), Some(first));
+    assert_eq!(
+        driver.poll_accept_into(&mut idle, &mut slot),
+        Poll::Ready(true)
+    );
+    assert_eq!(stream(&slot), Some(second));
+    assert_eq!(*lock(&unlocked.woken), [true]);
+}
+
 // Data that arrives for a body dropped before the writer noted it is
 // discarded, and its credit returned to the connection only, as for any
 // abandoned input, so that the stream's sender stalls.
