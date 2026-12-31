@@ -163,8 +163,8 @@ enum Target {
     Discard(Option<(ErrorCode, &'static str)>),
 }
 
-// What a HEADERS frame's block decodes into, chosen before its section is
-// made.
+/// What a HEADERS frame's block decodes into, chosen before its section is
+/// made.
 enum Opening {
     Section(Kind),
     Discard(Option<(ErrorCode, &'static str)>),
