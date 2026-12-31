@@ -227,13 +227,25 @@ impl Sent {
 }
 
 impl BodyReader {
-    /// Create independently movable input/output halves. Panics for zero
-    /// limits, and for a chunk count limit too large for a queue.
+    /// Create independently movable input/output halves, allocating the
+    /// queue's ring of `chunk_count_limit` slots here, so that writes and
+    /// reads allocate nothing.
+    ///
+    /// # Panics
+    ///
+    /// When `size_limit` or `chunk_count_limit` is 0, or when
+    /// `chunk_count_limit` is too large for a queue, as for
+    /// [`bounded_queue`].
     pub fn bounded(size_limit: usize, chunk_count_limit: usize) -> (Self, BodyWriter) {
         Self::pair(size_limit, chunk_count_limit, None)
     }
 
-    /// Declare total representation length; protocol framing checks actual size.
+    /// Declare total representation length; protocol framing checks actual
+    /// size. The halves are made as [`bounded`](Self::bounded) makes them.
+    ///
+    /// # Panics
+    ///
+    /// As [`bounded`](Self::bounded) does.
     pub fn with_length(
         size_limit: usize,
         chunk_count_limit: usize,
