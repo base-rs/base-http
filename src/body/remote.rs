@@ -44,9 +44,11 @@ enum Inner<M> {
 ///   storage alive.
 /// - **Endings:** a failure to read `body` fails the remote body with it; a
 ///   cancellation of `cancellation` fails it with [`BodyError::Cancelled`] and
-///   closes `body`; a remote body closed or gone closes `body`. Trailers
-///   larger than `size_limit` fail the remote body with
-///   [`BodyError::ChunkTooLarge`].
+///   closes `body`; a remote body closed or gone closes `body` at the
+///   future's next write, once any read it waits in returns, so a task that
+///   no longer needs the body before it ends drops the future, and `body`
+///   with it, rather than waiting for it. Trailers larger than `size_limit`
+///   fail the remote body with [`BodyError::ChunkTooLarge`].
 /// - **Lifetime:** a moved body stays readable after the task that gave it
 ///   up finishes, as its protocol allows, while a relayed body fails with
 ///   [`BodyError::Abandoned`] once the future is dropped before it ends.

@@ -178,14 +178,16 @@ fn give(
 ///
 /// Data moves through a [`bounded_queue`] of pieces, holding
 /// `chunk_count_limit` of them, which the writer allocates when it queues its
-/// first piece, so that a body never written costs no queue, and queuing and
-/// reading after allocate nothing and copy no data. The reader takes what is
-/// ready in one read, up to its limit. The size limit counts queued data bytes and
-/// trailer name/value bytes; the chunk count limit counts each piece of data
-/// queued, which trailers, kept apart from the pieces, take no place in. Data
-/// is queued without a copy, in pieces that fit the size limit, however the
-/// writer's buffer holds it: a segment of the buffer that fits waits for room
-/// and is queued whole, and a longer one is taken in views of the same bytes.
+/// first piece, so that a body never written costs no queue; the queue
+/// allocates nothing after. The reader takes what is ready in one read, up to
+/// its limit, and adds each piece to its buffer as [`BufferList::give`] does,
+/// copying a small one, of up to 1 KiB, and sharing any other. The size limit
+/// counts queued data bytes and trailer name/value bytes; the chunk count
+/// limit counts each piece of data queued, which trailers, kept apart from the
+/// pieces, take no place in. Data the writer's buffer was given is queued
+/// without a copy, in pieces that fit the size limit: a segment that fits
+/// waits for room and is queued whole, and a longer one is taken in views of
+/// the same bytes.
 /// Data from the buffer's own storage is taken as [`BufferList::take_front`]
 /// takes it, shared when the piece is a large part of its storage and copied
 /// otherwise, so that the storage queued pieces keep alive stays near the
