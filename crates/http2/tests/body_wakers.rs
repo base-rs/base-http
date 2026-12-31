@@ -43,6 +43,10 @@ fn counting(clones: &'static AtomicUsize) -> Waker {
     unsafe { Waker::from_raw(RawWaker::new(data, &VTABLE)) }
 }
 
+// The clones of the test's two wakers.
+static CLONES: AtomicUsize = AtomicUsize::new(0);
+static OTHERS: AtomicUsize = AtomicUsize::new(0);
+
 // Bytes for the server to read, and then nothing more, without ending.
 struct Bytes(Vec<u8>);
 
@@ -117,29 +121,28 @@ fn a_read_polled_again_by_the_same_task_keeps_its_waker() {
             .map(|incoming| incoming.unwrap())
     }));
 
-    let clones: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
-    let waker = counting(clones);
+    let waker = counting(&CLONES);
     let mut context = Context::from_waker(&waker);
     let mut body = incoming.request.body;
     let mut buffer = BufferList::new();
-    let mut read = pin!(body.read(&mut buffer, usize::MAX, &incoming.cancellation));
-    // The first poll stores clones of the task's waker, the body's among
-    // them, and the polls after it keep them.
+    // A read that cannot be cancelled, so that the body's waker is the only
+    // one it stores.
+    let mut read = pin!(body.read(&mut buffer, usize::MAX, &never));
+    // The first poll stores a clone of the task's waker, and the polls after
+    // it keep that clone.
     assert!(read.as_mut().poll(&mut context).is_pending());
-    let first = clones.load(Ordering::Relaxed);
-    assert_ne!(first, 0);
+    assert_eq!(CLONES.load(Ordering::Relaxed), 1);
     for _ in 0..3 {
         assert!(read.as_mut().poll(&mut context).is_pending());
     }
-    assert_eq!(clones.load(Ordering::Relaxed), first);
+    assert_eq!(CLONES.load(Ordering::Relaxed), 1);
 
-    // A poll by another task stores that task's waker instead.
-    let others: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
-    let other = counting(others);
+    // A poll by another task stores a clone of that task's waker instead.
+    let other = counting(&OTHERS);
     assert!(
         read.as_mut()
             .poll(&mut Context::from_waker(&other))
             .is_pending()
     );
-    assert_ne!(others.load(Ordering::Relaxed), 0);
+    assert_eq!(OTHERS.load(Ordering::Relaxed), 1);
 }
