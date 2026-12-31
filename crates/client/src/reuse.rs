@@ -9,21 +9,35 @@ use pin_project_lite::pin_project;
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, PoisonError, Weak},
     task::{Context, Poll},
 };
 
+// The empty allocations returned, for later operations. A cache allocates
+// only while none is idle, so it keeps about as many as were taken and not
+// yet returned at once, until its connection closes: for HTTP/2, about the
+// most streams the connection ran together, which the peer's limit on
+// concurrent streams bounds, or the client's own concurrency where the peer
+// sets none; for HTTP/1, about one.
 pub(crate) struct Cache<F> {
-    idle: AtomicCell<Option<Pin<Box<Entry<F>>>>>,
+    // The last returned, taken and returned without a lock, so that a
+    // connection running one operation of the type at a time, as HTTP/1
+    // does, normally takes and returns it without the lock.
+    first: AtomicCell<Option<Pin<Box<Entry<F>>>>>,
+    // The others, for operations running together.
+    rest: Mutex<Vec<Pin<Box<Entry<F>>>>>,
 }
+
 impl<F> Cache<F> {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            idle: AtomicCell::new(None),
+            first: AtomicCell::new(None),
+            rest: Mutex::new(Vec::new()),
         })
     }
     pub(crate) fn take(self: &Arc<Self>, make: impl FnOnce() -> F) -> Pin<Box<Entry<F>>> {
-        let mut entry = self.idle.take().unwrap_or_else(|| {
+        let idle = self.first.take().or_else(|| self.lock().pop());
+        let mut entry = idle.unwrap_or_else(|| {
             Box::pin(Entry {
                 work: Slot::Empty,
                 cache: Arc::downgrade(self),
@@ -38,6 +52,9 @@ impl<F> Cache<F> {
             .work
             .project_replace(Slot::Occupied { work: make() });
         entry
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Pin<Box<Entry<F>>>>> {
+        self.rest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -79,10 +96,10 @@ impl<F> Recycle for Entry<F> {
         // the allocation. An idle entry must never retain an exchange or form
         // a connection -> cache -> operation -> connection ownership cycle.
         self.as_mut().project().work.project_replace(Slot::Empty);
-        if let Some(cache) = self.cache.upgrade() {
-            // Keep at most one empty allocation; overlapping returns may
-            // replace an earlier one. Drop displaced storage outside the cell.
-            drop(cache.idle.swap(Some(self)));
+        if let Some(cache) = self.cache.upgrade()
+            && let Some(previous) = cache.first.swap(Some(self))
+        {
+            cache.lock().push(previous);
         }
     }
 }
@@ -238,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_operations_never_share_storage_and_surplus_is_discarded() {
+    fn retained_operations_never_share_storage_and_every_returned_one_is_reused() {
         let cache = Cache::new();
         let mut first = Reused::new(cache.take(|| std::future::ready(())));
         assert!(
@@ -252,11 +269,19 @@ mod tests {
         assert_ne!(first_address, second_address);
         drop(second);
         drop(first);
+        // Both are kept, so that streams running together each find one: the
+        // last returned, in the lock-free slot, is taken first.
         let third = Reused::new(cache.take(|| std::future::ready(())));
         assert_eq!(
             first_address,
             third.0.as_ref().unwrap().as_ref().get_ref() as *const _
         );
+        let fourth = Reused::new(cache.take(|| std::future::ready(())));
+        assert_eq!(
+            second_address,
+            fourth.0.as_ref().unwrap().as_ref().get_ref() as *const _
+        );
+        drop(fourth);
         // An outstanding entry can also outlive the connection/cache.
         let weak = Arc::downgrade(&cache);
         drop(cache);
