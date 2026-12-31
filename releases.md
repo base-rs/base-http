@@ -1,6 +1,6 @@
 # Releases
 
-## Unreleased
+## v0.9.0
 
 **Breaking changes**
 
@@ -21,6 +21,53 @@
 - `HttpProtocols::plaintext` returns `Plaintext` rather than `HttpProtocol`. It, `alpn_protocols` and `negotiated` now take the engines the caller is built with, and a client or server fails with `NegotiationError::Disabled` when the selected engine isn't built in. `Plaintext` gains `Http2` and `Detect` with the `http2` feature. ([#153](https://github.com/base-rs/base-http/pull/153))
 - with the `http2` feature, the server's and the client's `Options` gain a public field, `http2: base_http2::Options`, so a struct literal of either must name it or use `..Default::default()`. ([#153](https://github.com/base-rs/base-http/pull/153))
 - `HttpProtocol`, `Plaintext` and `ProtocolError` are `#[non_exhaustive]`, since their variants follow the engines a build has, so a `match` on any of them needs a wildcard arm. ([#153](https://github.com/base-rs/base-http/pull/153))
+
+**Changes**
+
+- List the WebSocket crates in the workspace readme's See Also, give the crates 0.9.0 publishes for the first time See Also lists of their own, link the readmes' repository files by their GitHub URLs, so that the links work on docs.rs, and have docs.rs document HTTP/2 and the WebSocket client. ([#204](https://github.com/base-rs/base-http/pull/204))
+- Wake HTTP/2 senders waiting for output room in the order they came, only as many as the room admits. ([#199](https://github.com/base-rs/base-http/pull/199))
+- Describe how the HTTP/2 server takes a response body that streams itself, and record 0.9.0's HTTP/2 interoperability results. ([#201](https://github.com/base-rs/base-http/pull/201))
+- Correct 0.9.0's breaking changes: add the move to base-scheduler 0.10 and the accept backoff, and leave out HTTP/2 and WebSocket changes, which 0.8.0 did not publish. ([#200](https://github.com/base-rs/base-http/pull/200))
+- Record that the server spawns no task per HTTP/2 stream, and document how a handler spawns its CPU-heavy work. ([#198](https://github.com/base-rs/base-http/pull/198))
+- Move to base-scheduler 0.10, base-pool 0.10 and base-endpoint 0.9, and keep base-http's I/O from starving itself under the scheduler's budget. ([#197](https://github.com/base-rs/base-http/pull/197))
+- Default HTTP/2's stream and connection receive windows to 8 MiB, rather than 1 MiB. ([#196](https://github.com/base-rs/base-http/pull/196))
+- Read large HTTP/2 frames into slots of a second pool, rather than a heap block for each. ([#195](https://github.com/base-rs/base-http/pull/195))
+- Stream a switched HTTP/2 response's body through its Streamable, over the stream's DATA, so that a 2xx to a CONNECT carries a body that streams itself. ([#194](https://github.com/base-rs/base-http/pull/194))
+- Fail an HTTP/2 connection whose deadline cannot get a timer, rather than spinning, and release its timer once it has rung. ([#193](https://github.com/base-rs/base-http/pull/193))
+- Send an HTTP/2 extended CONNECT only once the peer has enabled it, waiting for its first SETTINGS to know. ([#192](https://github.com/base-rs/base-http/pull/192))
+- Read each HTTP/2 frame of at least half an input slot to its end and the next header, in 20 KiB slots, so that the start of the next frame no longer moves to a fresh slot. ([#191](https://github.com/base-rs/base-http/pull/191))
+- Add an h2spec example server that reads each request's body before answering, so that h2spec's cases no longer race an early answer. ([#190](https://github.com/base-rs/base-http/pull/190))
+- Share own data an HTTP/2 DATA frame would cut whole, so that its frames are ranges of the sender's storage rather than copies in the output. ([#189](https://github.com/base-rs/base-http/pull/189))
+- Take base-scheduler 0.9.2, whose timeouts hold their operation once, and pass a close's future straight to the close-time wrappers, which now hold it once as well. ([#188](https://github.com/base-rs/base-http/pull/188))
+- Register a sender waiting for room in the HTTP/2 output once, rather than again each time it is polled while it waits. ([#187](https://github.com/base-rs/base-http/pull/187))
+- Read HTTP/2 input into each connection's own pool of eighteen 32 KiB slots, so that a DATA frame no longer costs a 32 KiB allocation and its zeroing. ([#186](https://github.com/base-rs/base-http/pull/186))
+- Box a WebSocket's close, failure and linger, and make each close where its timeout runs it rather than move it through a wrapper that held it as well, so that a connection's future holds the close path once and only while it runs. ([#184](https://github.com/base-rs/base-http/pull/184))
+- Make request output give way after 128 writes in a row that did not wait, so that writes in a loop polled in the same task as their response see a response that stops them. ([#185](https://github.com/base-rs/base-http/pull/185))
+- Give back a switched connection's HTTP/1 input buffer when nothing is buffered at the switch. ([#181](https://github.com/base-rs/base-http/pull/181))
+- Find control frames without building the message, and flush without hand_over's future. ([#182](https://github.com/base-rs/base-http/pull/182))
+- Make an upload yield after 128 writes in a row that did not wait, so that a call sees a response that stops it even from a server that reads as fast as the client writes. ([#179](https://github.com/base-rs/base-http/pull/179))
+- Unmask data of 2 KiB or more in blocks from a 32-byte boundary, so that no block crosses a cache line. ([#177](https://github.com/base-rs/base-http/pull/177))
+- Offer each WebSocket read 16 KiB and 16 bytes by default, so that the frame of a 16 KiB message, with its header, arrives in one read rather than two. ([#173](https://github.com/base-rs/base-http/pull/173))
+- Compare HPACK's static table strings and the common pseudo-header values with constants, rather than validating and comparing them at run time. ([#175](https://github.com/base-rs/base-http/pull/175))
+- Read and write a switched connection's body directly when nothing is buffered and the data is in one piece, and load the WebSocket server's stop flag before swapping it. ([#174](https://github.com/base-rs/base-http/pull/174))
+- Raise the server's default connection count limit to 4,096, and report each time acceptance stalls. ([#170](https://github.com/base-rs/base-http/pull/170))
+- Update base-project to 0.2.0, bake-cargo to 0.16.0, bake-test to 0.4.3 and bake to 0.30.1. ([#169](https://github.com/base-rs/base-http/pull/169))
+- Send a client's request-body writes through its sink's write in place, so that in steady state each allocates nothing of its own. ([#168](https://github.com/base-rs/base-http/pull/168))
+- Fix two races in base-http-websocket's tests: a client test's refused address that another test's server could take, and the test servers' unwrapped reads of an empty body the test's cancellation stops. ([#167](https://github.com/base-rs/base-http/pull/167))
+- Publish the WebSocket conformance suite, `base-http-websocket-conformance`, with base-http 0.9.0, alongside base-http-websocket. ([#166](https://github.com/base-rs/base-http/pull/166))
+- Prepare `base-http-websocket` for publishing with base-http 0.9.0: publishable, packaging only its sources, with `client::Connected` and `wire::Data` non-exhaustive. ([#165](https://github.com/base-rs/base-http/pull/165))
+- Record the user's decision to publish `base-http-websocket` with base-http 0.9.0, and give it the workspace's version, 0.8.0, ahead of that. ([#164](https://github.com/base-rs/base-http/pull/164))
+- Add the WebSocket conformance suite, `base-http-websocket-conformance`: Autobahn|Testsuite's cases and RFC 6455's opening handshake, with a reference model of its own, run against base-http-websocket's server and client. ([#163](https://github.com/base-rs/base-http/pull/163))
+- Treat frames on the peer's closed HTTP/2 streams as its errors, except on streams the connection reset, which it now records. ([#160](https://github.com/base-rs/base-http/pull/160))
+- Keep a response that arrives when its upload's transport fails, as from a server that answers and closes the connection. ([#159](https://github.com/base-rs/base-http/pull/159))
+- Run WebSocket sessions over a pair of bodies, accept them in a server's handler and open them with the client, in base-http-websocket. ([#158](https://github.com/base-rs/base-http/pull/158))
+- Reuse one server context across the exchanges a connection or HTTP/2 worker runs in turn. ([#157](https://github.com/base-rs/base-http/pull/157))
+- Open CONNECT and upgrade tunnels through the client's direct path over HTTP/1, with `open_request`. ([#156](https://github.com/base-rs/base-http/pull/156))
+- Stream a switched exchange's body with the connection's input and output, rather than reading it. ([#155](https://github.com/base-rs/base-http/pull/155))
+- Stop a server advertising extended CONNECT by default, until WebSockets over HTTP/2 work. ([#154](https://github.com/base-rs/base-http/pull/154))
+- Add HTTP/2 to the server and client, negotiated by ALPN, by prior knowledge or by preface detection, on a new base-http2 crate with RFC 9113 framing, a sans-I/O connection and a driver. ([#153](https://github.com/base-rs/base-http/pull/153))
+- Regenerate the HTTP/1 fuzz lockfile for base-endpoint 0.8.0, and require in CI that every lockfile is current. ([#152](https://github.com/base-rs/base-http/pull/152))
+- Publish each release when its pull request merges, using Bake Cargo 0.15.0. ([#151](https://github.com/base-rs/base-http/pull/151))
 
 ## v0.8.0
 

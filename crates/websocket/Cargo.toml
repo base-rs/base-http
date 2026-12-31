@@ -1,6 +1,6 @@
 [package]
 name = "base-http-websocket"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -23,7 +23,7 @@ all-features = true
 # beyond the next read is its `SharedBuffer`.
 base-buffer = "0.5"
 # Sessions read Base HTTP bodies.
-base-http = { version = "0.8.0", path = "../.." }
+base-http = { version = "0.9.0", path = "../.." }
 base-scheduler = "0.10.0"
 # Wakes a duplex run's waits made from another task.
 event-listener = "5.4.2"
@@ -32,7 +32,7 @@ sha1_smol = "1.0.1"
 # A client's mask keys and handshake keys.
 getrandom = "0.4"
 # `connect`, over the client's direct path.
-base-http-client = { version = "0.8.0", path = "../client", optional = true }
+base-http-client = { version = "0.9.0", path = "../client", optional = true }
 
 [features]
 client = ["dep:base-http-client"]
@@ -42,7 +42,7 @@ client = ["dep:base-http-client"]
 base-conformance = { version = "0.1", features = ["network"] }
 base-http-websocket-conformance = { path = "../websocket-conformance" }
 base-http-fixtures = { path = "../fixtures" }
-base-http-server = { version = "0.8.0", path = "../server" }
+base-http-server = { version = "0.9.0", path = "../server" }
 base-scheduler-native = "0.10.0"
 futures-lite = "2.6.1"
 tungstenite = { version = "0.30.0", default-features = false }

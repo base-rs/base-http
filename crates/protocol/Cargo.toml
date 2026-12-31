@@ -1,6 +1,6 @@
 [package]
 name = "base-http-protocol"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -15,8 +15,8 @@ categories = ["web-programming", "network-programming"]
 all-features = true
 
 [dependencies]
-base-http1 = { version = "0.8.0", path = "../http1" }
-base-http2 = { version = "0.8.0", path = "../http2", optional = true }
+base-http1 = { version = "0.9.0", path = "../http1" }
+base-http2 = { version = "0.9.0", path = "../http2", optional = true }
 
 [features]
 # HTTP/2: the `h2` identifier, prior knowledge and preface detection.
