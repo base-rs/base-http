@@ -259,9 +259,11 @@ pub trait ReadableBody: Send {
 
     /// What the next [`try_read`](Self::try_read) appends, promised exactly,
     /// by the rule [`Available`] states, so that a consumer can frame data
-    /// before reading it. It performs no I/O and changes nothing, so asking
-    /// it costs little and asking again gives the same answer until the body
-    /// is next used.
+    /// before reading it. It performs no I/O and changes nothing but the
+    /// promise, so asking it costs little. Once it promises something, asking
+    /// again gives the same answer until the body is next used; an
+    /// [`Available::UNKNOWN`] answer may become a promise as data arrives,
+    /// as it does from a writer on another thread.
     ///
     /// A consumer may write framing that depends on the promise before the
     /// read, under a lock it holds while reading, as HTTP/2 writes a DATA
