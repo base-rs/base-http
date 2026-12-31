@@ -291,3 +291,74 @@ fn a_remote_body_may_cross_threads() {
     let (remote, _relaying) = relay(Borrowed::new(&data, 4), 4, 1, &never);
     moves(&remote);
 }
+
+// A body that only its task may read, whose errors are base-scheduler's
+// `Cancelled` rather than `BodyError`s, which promises no trailers, and
+// whose read waits until it is cancelled.
+#[derive(Default)]
+struct Waiting {
+    closed: Arc<AtomicBool>,
+}
+
+impl ReadableBody for Waiting {
+    type Error = Cancelled;
+
+    fn may_have_trailers(&self) -> bool {
+        false
+    }
+    fn close(&mut self, _error: Option<Cancelled>) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
+    async fn read(
+        &mut self,
+        _buffer: &mut BufferList,
+        _limit: usize,
+        cancellation: &Cancellation,
+    ) -> Result<Read, Cancelled> {
+        cancellation.cancelled().await;
+        Err(Cancelled)
+    }
+}
+
+#[test]
+fn a_relay_cancelled_while_reading_fails_the_remote_body_as_cancelled_whatever_the_error_type() {
+    let body = Waiting::default();
+    let closed = Arc::clone(&body.closed);
+    let cancellation = Cancellation::new();
+    let (mut remote, relaying) = relay(body, 8, 2, &cancellation);
+    let mut relaying = pin!(relaying);
+    // The relay waits in the body's read, and is cancelled there.
+    assert!(block_on(poll_once(relaying.as_mut())).is_none());
+    cancellation.cancel();
+    block_on(relaying);
+    assert!(closed.load(Ordering::Relaxed));
+    assert!(matches!(
+        block_on(drain(&mut remote)),
+        Err(BodyError::Cancelled)
+    ));
+}
+
+#[test]
+fn a_relayed_body_keeps_its_promise_of_no_trailers() {
+    let never = Cancellation::never();
+    let (remote, _relaying) = relay(Waiting::default(), 8, 2, &never);
+    assert!(!remote.may_have_trailers());
+    // A body that may have trailers still says so.
+    let data = [0u8; 4];
+    let (remote, _relaying) = relay(Borrowed::new(&data, 4), 4, 1, &never);
+    assert!(remote.may_have_trailers());
+}
+
+#[test]
+#[should_panic(expected = "body size limit must be positive")]
+fn a_moved_body_checks_the_relays_limits_too() {
+    let never = Cancellation::never();
+    let _ = relay(Movable::<BodyError>::new(b"x"), 0, 1, &never);
+}
+
+#[test]
+#[should_panic(expected = "body chunk count limit is above the queue's length limit")]
+fn a_moved_body_checks_the_chunk_count_limit_too() {
+    let never = Cancellation::never();
+    let _ = relay(Movable::<BodyError>::new(b"x"), 1, usize::MAX, &never);
+}

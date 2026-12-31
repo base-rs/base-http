@@ -133,6 +133,19 @@ impl Channel {
     }
 }
 
+// Panic, as `BodyReader::bounded` documents, on limits no pair accepts.
+pub(super) fn check_limits(size_limit: usize, chunk_count_limit: usize) {
+    assert!(size_limit > 0, "body size limit must be positive");
+    assert!(
+        chunk_count_limit > 0,
+        "body chunk count limit must be positive"
+    );
+    assert!(
+        chunk_count_limit <= QUEUE_LENGTH_LIMIT,
+        "body chunk count limit is above the queue's length limit"
+    );
+}
+
 fn fields_length(fields: &Fields) -> usize {
     fields.pairs().iter().fold(0usize, |sum, field| {
         sum.saturating_add(field.name().len())
@@ -306,15 +319,7 @@ impl BodyReader {
         chunk_count_limit: usize,
         length: Option<u64>,
     ) -> (Self, BodyWriter) {
-        assert!(size_limit > 0, "body size limit must be positive");
-        assert!(
-            chunk_count_limit > 0,
-            "body chunk count limit must be positive"
-        );
-        assert!(
-            chunk_count_limit <= QUEUE_LENGTH_LIMIT,
-            "body chunk count limit is above the queue's length limit"
-        );
+        check_limits(size_limit, chunk_count_limit);
         let channel = Arc::new(Channel {
             taken_count: AtomicUsize::new(0),
             taken_size: AtomicUsize::new(0),
