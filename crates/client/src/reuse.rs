@@ -3,6 +3,7 @@
 
 //! Reuse storage for pinned operations, never their live state.
 use crate::sink::{IdleOwner, Owner};
+use crossbeam_utils::atomic::AtomicCell;
 use futures_util::Sink;
 use pin_project_lite::pin_project;
 use std::{
@@ -13,21 +14,29 @@ use std::{
 };
 
 // The empty allocations returned, for later operations. A cache allocates
-// only while none is idle, so it keeps as many as its connection ever had in
-// use at once, which the connection's stream limit bounds, and one for
-// HTTP/1.
+// only while none is idle, so it keeps about as many as were taken and not
+// yet returned at once, until its connection closes: for HTTP/2, about the
+// most streams the connection ran together, which the peer's limit on
+// concurrent streams bounds, or the client's own concurrency where the peer
+// sets none; for HTTP/1, about one.
 pub(crate) struct Cache<F> {
-    idle: Mutex<Vec<Pin<Box<Entry<F>>>>>,
+    // The last returned, taken and returned without a lock, so that a
+    // connection running one operation of the type at a time, as HTTP/1
+    // does, never takes the lock.
+    first: AtomicCell<Option<Pin<Box<Entry<F>>>>>,
+    // The others, for operations running together.
+    rest: Mutex<Vec<Pin<Box<Entry<F>>>>>,
 }
 
 impl<F> Cache<F> {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            idle: Mutex::new(Vec::new()),
+            first: AtomicCell::new(None),
+            rest: Mutex::new(Vec::new()),
         })
     }
     pub(crate) fn take(self: &Arc<Self>, make: impl FnOnce() -> F) -> Pin<Box<Entry<F>>> {
-        let idle = self.lock().pop();
+        let idle = self.first.take().or_else(|| self.lock().pop());
         let mut entry = idle.unwrap_or_else(|| {
             Box::pin(Entry {
                 work: Slot::Empty,
@@ -45,7 +54,7 @@ impl<F> Cache<F> {
         entry
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Pin<Box<Entry<F>>>>> {
-        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+        self.rest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -87,8 +96,10 @@ impl<F> Recycle for Entry<F> {
         // the allocation. An idle entry must never retain an exchange or form
         // a connection -> cache -> operation -> connection ownership cycle.
         self.as_mut().project().work.project_replace(Slot::Empty);
-        if let Some(cache) = self.cache.upgrade() {
-            cache.lock().push(self);
+        if let Some(cache) = self.cache.upgrade()
+            && let Some(previous) = cache.first.swap(Some(self))
+        {
+            cache.lock().push(previous);
         }
     }
 }
@@ -258,8 +269,8 @@ mod tests {
         assert_ne!(first_address, second_address);
         drop(second);
         drop(first);
-        // Both are kept, the last returned taken first, so that streams
-        // running together each find one.
+        // Both are kept, so that streams running together each find one: the
+        // last returned, in the lock-free slot, is taken first.
         let third = Reused::new(cache.take(|| std::future::ready(())));
         assert_eq!(
             first_address,
