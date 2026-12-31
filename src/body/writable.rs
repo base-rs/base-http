@@ -16,9 +16,11 @@ use std::{
     task::Poll,
 };
 
-// The channel's flags, each set once, with Release ordering, before the side
-// setting it lets go of the queue, so that the other side finds them once it
-// finds the queue ended or closed.
+// The channel's flags, each set once, with a read-modify-write that
+// releases, before the side setting it lets go of the queue, so that the
+// other side finds them once it finds the queue ended or closed. Those the
+// reader waits on before the queue is made also acquire, as `READ_WAITING`
+// says.
 //
 // The writer ended the body; when `TRAILERS` is also set, trailers wait in
 // the tail.
@@ -28,12 +30,25 @@ const TRAILERS: u8 = 2;
 const FAILED: u8 = 4;
 // The reader closed or went: writes fail.
 const READ_CLOSED: u8 = 8;
+// The writer made the queue, on its first piece, and left its receiver in
+// the tail for the reader.
+const QUEUED: u8 = 16;
+// The reader listens on `readable` for `QUEUED`, `FINISHED` or `FAILED`. The
+// writer notifies it only when setting one of them finds this set: both
+// set their bits with a read-modify-write of the one word, so one of the two
+// finds the other's. Notifying an `Event` nobody listened on allocates its
+// list, which a body whose reader never waited for the first piece so
+// does without.
+const READ_WAITING: u8 = 32;
 
-// What is touched only at the body's end or failure.
+// What is touched only at the body's start, end or failure.
 #[derive(Default)]
 struct Tail {
     trailers: Option<Fields>,
     error: Option<BodyError>,
+    // The queue's receiver, from the writer's first piece until the reader
+    // takes it.
+    receiver: Option<QueueReceiver<SharedBuffer>>,
 }
 
 struct Channel {
@@ -44,8 +59,10 @@ struct Channel {
     taken_size: AtomicUsize,
     flags: AtomicU8,
     tail: Mutex<Tail>,
-    // The writer waits on this for room.
+    // The writer waits on this for room, and the reader, before the writer
+    // makes the queue, for it or the body's end.
     writable: Event,
+    readable: Event,
     size_limit: usize,
     chunk_count_limit: usize,
     length: Option<u64>,
@@ -58,8 +75,9 @@ impl Channel {
 
     // Record `error` as the body's, unless it already has one, and set `FAILED`
     // with `others`.
+    // Return the flags as they were.
     #[cold]
-    fn fail(&self, error: BodyError, others: u8) {
+    fn fail(&self, error: BodyError, others: u8) -> u8 {
         {
             let mut tail = self.lock();
             if tail.error.is_none() {
@@ -67,7 +85,7 @@ impl Channel {
             }
             tail.trailers = None;
         }
-        self.flags.fetch_or(FAILED | others, Ordering::Release);
+        self.flags.fetch_or(FAILED | others, Ordering::AcqRel)
     }
 
     // The body's error, once `FAILED` is set.
@@ -121,10 +139,11 @@ fn give(
 /// The readable half of a bounded, single-producer body, whose halves may
 /// be on any tasks and threads.
 ///
-/// Data moves through a [`bounded_queue`] of pieces, allocated with the pair
-/// and holding `chunk_count_limit` of them, so that queuing and reading
-/// allocate nothing and copy no data, and the reader takes what is ready in
-/// one read, up to its limit. The size limit counts queued data bytes and
+/// Data moves through a [`bounded_queue`] of pieces, holding
+/// `chunk_count_limit` of them, which the writer allocates when it queues its
+/// first piece, so that a body never written costs no queue, and queuing and
+/// reading after allocate nothing and copy no data. The reader takes what is
+/// ready in one read, up to its limit. The size limit counts queued data bytes and
 /// trailer name/value bytes; the chunk count limit counts each piece of data
 /// queued, which trailers, kept apart from the pieces, take no place in. Data
 /// is queued without a copy, in pieces that fit the size limit, however the
@@ -140,8 +159,9 @@ fn give(
 /// ready nor exhausted.
 pub struct BodyReader {
     channel: Arc<Channel>,
-    // `None` once closed.
+    // `None` until this takes the receiver the writer left, and once closed.
     queue: Option<QueueReceiver<SharedBuffer>>,
+    closed: bool,
     // The rest of a piece a read split at its limit: taken from the queue,
     // and read before it.
     front: Option<SharedBuffer>,
@@ -191,8 +211,10 @@ impl Promise {
 /// had not read.
 pub struct BodyWriter {
     channel: Arc<Channel>,
-    // `None` once output is closed: dropping the queue's only sender ends it.
+    // `None` until the first piece, and once output is closed: dropping the
+    // queue's only sender ends it.
     queue: Option<QueueSender<SharedBuffer>>,
+    closed: bool,
     sent: Sent,
 }
 
@@ -227,15 +249,16 @@ impl Sent {
 }
 
 impl BodyReader {
-    /// Create independently movable input/output halves, allocating the
-    /// queue's ring of `chunk_count_limit` slots here, so that writes and
-    /// reads allocate nothing.
+    /// Create independently movable input/output halves. The writer
+    /// allocates the queue's ring of `chunk_count_limit` slots when it queues
+    /// its first piece; writes and reads after allocate nothing.
     ///
     /// # Panics
     ///
-    /// When `size_limit` or `chunk_count_limit` is 0, or when
-    /// `chunk_count_limit` is too large for a queue, as for
-    /// [`bounded_queue`].
+    /// When `size_limit` or `chunk_count_limit` is 0. A `chunk_count_limit`
+    /// too large for a queue, as for [`bounded_queue`], panics in the write
+    /// that queues the first piece, as a `Vec` panics in the push that grows
+    /// it past what it can allocate.
     pub fn bounded(size_limit: usize, chunk_count_limit: usize) -> (Self, BodyWriter) {
         Self::pair(size_limit, chunk_count_limit, None)
     }
@@ -264,13 +287,13 @@ impl BodyReader {
             chunk_count_limit > 0,
             "body chunk count limit must be positive"
         );
-        let (sender, receiver) = bounded_queue(chunk_count_limit);
         let channel = Arc::new(Channel {
             taken_count: AtomicUsize::new(0),
             taken_size: AtomicUsize::new(0),
             flags: AtomicU8::new(0),
             tail: Mutex::default(),
             writable: Event::new(),
+            readable: Event::new(),
             size_limit,
             chunk_count_limit,
             length,
@@ -278,7 +301,8 @@ impl BodyReader {
         (
             Self {
                 channel: Arc::clone(&channel),
-                queue: Some(receiver),
+                queue: None,
+                closed: false,
                 front: None,
                 taken_count: 0,
                 taken_size: 0,
@@ -286,7 +310,8 @@ impl BodyReader {
             },
             BodyWriter {
                 channel,
-                queue: Some(sender),
+                queue: None,
+                closed: false,
                 sent: Sent::default(),
             },
         )
@@ -305,6 +330,12 @@ impl BodyReader {
             }
             limit
         };
+        if self.queue.is_none()
+            && !self.closed
+            && let Some(read) = self.unqueued_take()
+        {
+            return read;
+        }
         let size = self.fill(buffer, limit, 0);
         let read = self.end(size)?;
         // A promise is a read, even of nothing, as at a limit of 0.
@@ -354,6 +385,26 @@ impl BodyReader {
         size
     }
 
+    // A read before this took the queue: `None` once it has taken the
+    // receiver the writer left, to read as from any queue, and otherwise the
+    // read, which ends the body if the writer closed output without making a
+    // queue. Kept apart from `fill` and `end`, so that their code is as it
+    // would be without it.
+    #[cold]
+    #[inline(never)]
+    fn unqueued_take(&mut self) -> Option<Result<Option<Read>, BodyError>> {
+        // Acquire, with the lock: the receiver is in the tail.
+        let flags = self.channel.flags.load(Ordering::Acquire);
+        if flags & QUEUED != 0 {
+            self.queue = self.channel.lock().receiver.take();
+            return None;
+        }
+        if flags & (FINISHED | FAILED) == 0 {
+            return Some(Ok(None));
+        }
+        Some(self.ended(0, flags))
+    }
+
     // Tell the writer what this has taken, `size` more bytes, waking it if it
     // waits for room.
     #[inline]
@@ -383,6 +434,13 @@ impl BodyReader {
             return Ok((size != 0).then(|| Read::more(size)));
         }
         let flags = self.channel.flags.load(Ordering::Acquire);
+        self.ended(size, flags)
+    }
+
+    // The read that added `size` bytes, once every piece is read and the
+    // writer has closed output, as `flags` say how.
+    #[inline]
+    fn ended(&mut self, size: usize, flags: u8) -> Result<Option<Read>, BodyError> {
         if flags & FINISHED == 0 {
             // Failed: what was read is kept, and the next read fails.
             if size != 0 {
@@ -401,9 +459,105 @@ impl BodyReader {
     // The body failed: drop what is queued, and return its error.
     #[cold]
     fn fail(&mut self) -> BodyError {
-        self.front = None;
-        drop(self.queue.take());
+        self.let_go();
         self.channel.error()
+    }
+
+    // Drop what is queued, and the queue, the writer's receiver included
+    // if this had not taken it.
+    fn let_go(&mut self) {
+        self.front = None;
+        if self.queue.take().is_none() && !self.closed {
+            // After `READ_CLOSED` or `FAILED`, which a writer making the
+            // queue meanwhile looks at under the lock.
+            let receiver = self.channel.lock().receiver.take();
+            drop(receiver);
+        }
+        self.closed = true;
+    }
+
+    // Wait until the writer makes the queue or closes output.
+    #[cold]
+    async fn unqueued(&self, cancellation: &Cancellation) -> Result<(), BodyError> {
+        let started = |flags: u8| flags & (QUEUED | FINISHED | FAILED) != 0;
+        if started(self.channel.flags.load(Ordering::Acquire)) {
+            return Ok(());
+        }
+        // Listen before saying so, and looking again, so that a writer that
+        // finds `READ_WAITING` notifies this.
+        event_listener::listener!(self.channel.readable => listener);
+        let flags = self.channel.flags.fetch_or(READ_WAITING, Ordering::AcqRel);
+        if !started(flags) {
+            cancellable(listener, cancellation).await?;
+        }
+        Ok(())
+    }
+
+    // `is_empty` without a queue.
+    #[cold]
+    fn unqueued_empty(&self) -> bool {
+        if self.closed {
+            return true;
+        }
+        let flags = self.channel.flags.load(Ordering::Acquire);
+        if flags & QUEUED != 0 {
+            let tail = self.channel.lock();
+            let queue = tail.receiver.as_ref().expect("the queue the writer made");
+            return self.channel.flags.load(Ordering::Acquire) & FAILED != 0
+                || (queue.is_closed() && queue.ready_values().next().is_none());
+        }
+        flags & (FINISHED | FAILED) != 0
+    }
+
+    // `available` without a queue, looking at the receiver the writer left.
+    #[cold]
+    fn unqueued_available(&self) -> Available {
+        if self.closed {
+            return Available::UNKNOWN;
+        }
+        let flags = self.channel.flags.load(Ordering::Acquire);
+        if flags & QUEUED == 0 {
+            // Nothing queued: the end, once the writer closed output.
+            return self.offer(0, flags & (FINISHED | FAILED) != 0, flags);
+        }
+        let (size, closed) = {
+            let tail = self.channel.lock();
+            let queue = tail.receiver.as_ref().expect("the queue the writer made");
+            let closed = queue.is_closed();
+            let size = queue.ready_values().map(|piece| piece.len()).sum::<usize>();
+            (size, closed)
+        };
+        let flags = self.channel.flags.load(Ordering::Acquire);
+        self.offer(size, closed, flags)
+    }
+
+    // Promise the next read `size` bytes, ending the body if the writer has
+    // closed output, as `closed` and `flags` say, unless a promise stands.
+    #[inline]
+    fn offer(&self, size: usize, closed: bool, flags: u8) -> Available {
+        if flags & FAILED != 0 {
+            return Available::UNKNOWN;
+        }
+        let word = Promise::pack(Available {
+            size,
+            end: closed && flags & (FINISHED | TRAILERS) == FINISHED,
+        });
+        if word == 0 {
+            return Available::UNKNOWN;
+        }
+        #[cfg(test)]
+        tests::before_promise(self);
+        // The first promise made stands: a caller on another thread that
+        // promised meanwhile, perhaps more as more arrived, has its promise
+        // returned here too, so that every caller holds the one the next
+        // read keeps. Only the reader's `&mut` uses change it otherwise.
+        match self
+            .promised
+            .compare_exchange(0, word, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => Promise::unpack(word),
+            Err(standing) => Promise::unpack(standing),
+        }
     }
 }
 
@@ -412,7 +566,7 @@ impl ReadableBody for BodyReader {
 
     fn is_empty(&self) -> bool {
         let Some(queue) = &self.queue else {
-            return true;
+            return self.unqueued_empty();
         };
         self.channel.flags.load(Ordering::Acquire) & FAILED != 0
             || (self.front.is_none() && queue.is_closed() && queue.ready_values().next().is_none())
@@ -423,13 +577,14 @@ impl ReadableBody for BodyReader {
     fn close(&mut self, error: Option<BodyError>) {
         *self.promised.get_mut() = 0;
         match error {
-            Some(error) => self.channel.fail(error, READ_CLOSED),
+            Some(error) => {
+                self.channel.fail(error, READ_CLOSED);
+            }
             None => {
                 self.channel.flags.fetch_or(READ_CLOSED, Ordering::Release);
             }
         }
-        self.front = None;
-        drop(self.queue.take());
+        self.let_go();
         self.channel.writable.notify(usize::MAX);
     }
 
@@ -448,14 +603,17 @@ impl ReadableBody for BodyReader {
             if limit == 0 {
                 return Ok(Read::more(0));
             }
-            // `take` found the queue open, and nothing ready.
+            // `take` found the body open, and nothing ready.
             let Self {
                 channel,
                 queue,
                 front,
                 ..
             } = self;
-            let queue = queue.as_mut().expect("an open queue");
+            let Some(queue) = queue.as_mut() else {
+                self.unqueued(cancellation).await?;
+                continue;
+            };
             let mut size = 0;
             let received = cancellable(
                 poll_fn(|context| {
@@ -500,37 +658,15 @@ impl ReadableBody for BodyReader {
             return Promise::unpack(promised);
         }
         let Some(queue) = &self.queue else {
-            return Available::UNKNOWN;
+            return self.unqueued_available();
         };
         // Closed first: once every sender is gone, what is ready is all
         // there is, and the flags say how the body ended.
         let closed = queue.is_closed();
         let flags = self.channel.flags.load(Ordering::Acquire);
-        if flags & FAILED != 0 {
-            return Available::UNKNOWN;
-        }
         let size = self.front.as_ref().map_or(0, |piece| piece.len())
             + queue.ready_values().map(|piece| piece.len()).sum::<usize>();
-        let word = Promise::pack(Available {
-            size,
-            end: closed && flags & (FINISHED | TRAILERS) == FINISHED,
-        });
-        if word == 0 {
-            return Available::UNKNOWN;
-        }
-        #[cfg(test)]
-        tests::before_promise(self);
-        // The first promise made stands: a caller on another thread that
-        // promised meanwhile, perhaps more as more arrived, has its promise
-        // returned here too, so that every caller holds the one the next
-        // read keeps. Only the reader's `&mut` uses change it otherwise.
-        match self
-            .promised
-            .compare_exchange(0, word, Ordering::Relaxed, Ordering::Relaxed)
-        {
-            Ok(_) => Promise::unpack(word),
-            Err(standing) => Promise::unpack(standing),
-        }
+        self.offer(size, closed, flags)
     }
 }
 
@@ -539,10 +675,10 @@ impl BodyWriter {
     #[inline]
     fn writable(&self) -> Result<(), BodyError> {
         self.channel.writable()?;
-        match self.queue {
-            Some(_) => Ok(()),
-            None => Err(BodyError::Closed),
+        if self.closed {
+            return Err(BodyError::Closed);
         }
+        Ok(())
     }
 
     // Wait until a piece more, if `piece`, and `size` bytes fit, and return
@@ -573,6 +709,9 @@ impl BodyWriter {
     #[inline]
     fn send(&mut self, piece: SharedBuffer) -> Result<(), BodyError> {
         let size = piece.len();
+        if self.queue.is_none() {
+            self.start();
+        }
         let queue = self.queue.as_ref().expect("open output");
         match queue.try_send(piece) {
             Ok(()) => {
@@ -592,26 +731,57 @@ impl BodyWriter {
         }
     }
 
+    // Make the queue, for the first piece, and leave its receiver for the
+    // reader, unless the reader closed: the piece then finds the queue
+    // closed.
+    #[cold]
+    #[inline(never)]
+    fn start(&mut self) {
+        let (sender, receiver) = bounded_queue(self.channel.chunk_count_limit);
+        let (flags, unread) = {
+            let mut tail = self.channel.lock();
+            // Under the lock, which a reader closing meanwhile takes after
+            // setting `READ_CLOSED`, to drop a receiver left here.
+            if self.channel.flags.load(Ordering::Acquire) & READ_CLOSED == 0 {
+                tail.receiver = Some(receiver);
+                let flags = self.channel.flags.fetch_or(QUEUED, Ordering::AcqRel);
+                (flags, None)
+            } else {
+                (0, Some(receiver))
+            }
+        };
+        drop(unread);
+        if flags & READ_WAITING != 0 {
+            self.channel.readable.notify(1);
+        }
+        self.queue = Some(sender);
+    }
+
     // Close output, once: with an error, which drops what is queued, or with
     // the end and any trailers.
     fn finish(&mut self, trailers: Option<Fields>, error: Option<BodyError>) {
-        let Some(queue) = self.queue.take() else {
+        if std::mem::replace(&mut self.closed, true) {
             return;
-        };
-        match (error, trailers) {
+        }
+        let flags = match (error, trailers) {
             (Some(error), _) => self.channel.fail(error, 0),
             (None, Some(trailers)) => {
                 self.channel.lock().trailers = Some(trailers);
                 self.channel
                     .flags
-                    .fetch_or(FINISHED | TRAILERS, Ordering::Release);
+                    .fetch_or(FINISHED | TRAILERS, Ordering::AcqRel)
             }
-            (None, None) => {
-                self.channel.flags.fetch_or(FINISHED, Ordering::Release);
-            }
-        }
+            (None, None) => self.channel.flags.fetch_or(FINISHED, Ordering::AcqRel),
+        };
         // The queue's only sender: its end wakes the reader if it waits.
-        drop(queue);
+        // Without one, a reader may wait on `readable`.
+        match self.queue.take() {
+            Some(queue) => drop(queue),
+            None if flags & READ_WAITING != 0 => {
+                self.channel.readable.notify(1);
+            }
+            None => {}
+        }
     }
 
     /// Queue all of the buffer's data, a segment at a time, in pieces that
@@ -705,7 +875,7 @@ impl BodyWriter {
 
 impl Drop for BodyReader {
     fn drop(&mut self) {
-        if self.queue.is_some() {
+        if !self.closed {
             self.close(None);
         }
     }

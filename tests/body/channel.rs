@@ -889,3 +889,108 @@ fn a_promised_read_at_a_limit_of_0_adds_nothing() {
         assert!(buffer.len() == 1);
     });
 }
+
+#[test]
+fn a_read_before_the_first_write_wakes_for_its_piece() {
+    let (mut body, mut writer) = BodyReader::bounded(64, 4);
+    let never = Cancellation::never();
+    let mut buffer = BufferList::new();
+    block_on(async {
+        let mut read = pin!(body.read(&mut buffer, usize::MAX, &never));
+        assert!(poll_once(read.as_mut()).await.is_none());
+        writer.write_all(b"abc", &never).await.unwrap();
+        assert_eq!(read.await.unwrap(), Read::more(3));
+    });
+    assert_eq!(buffer.front(), Some(&b"abc"[..]));
+}
+
+#[test]
+fn a_read_before_any_write_wakes_for_an_end_without_data() {
+    let never = Cancellation::never();
+    for close in 0..4 {
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        let mut buffer = BufferList::new();
+        let read = block_on(async {
+            let mut read = pin!(body.read(&mut buffer, usize::MAX, &never));
+            assert!(poll_once(read.as_mut()).await.is_none());
+            match close {
+                0 => writer.close_write(None),
+                1 => {
+                    let end = End::with_trailers(trailers("checksum", "1"));
+                    writer
+                        .write(&mut BufferList::new(), Some(end), &never)
+                        .await
+                        .unwrap();
+                }
+                2 => writer.abort(),
+                _ => drop(writer),
+            }
+            read.await
+        });
+        match close {
+            0 => assert_eq!(read.unwrap(), Read::last(0, None)),
+            1 => assert_eq!(
+                read.unwrap(),
+                Read::last(0, Some(trailers("checksum", "1")))
+            ),
+            _ => assert!(matches!(read, Err(BodyError::Abandoned))),
+        }
+        assert!(body.is_empty());
+    }
+}
+
+#[test]
+fn a_reader_closed_before_taking_the_queue_lets_go_of_it() {
+    let never = Cancellation::never();
+    for error in [None, Some(BodyError::Abandoned)] {
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        let data: std::sync::Arc<[u8]> = std::sync::Arc::from(&b"abc"[..]);
+        let mut buffer = BufferList::new();
+        buffer.push(SharedBuffer::from(std::sync::Arc::clone(&data)));
+        block_on(writer.write(&mut buffer, None, &never)).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&data), 2);
+        body.close(error);
+        // The queued piece went with the queue the reader never took.
+        assert_eq!(std::sync::Arc::strong_count(&data), 1);
+        assert!(matches!(
+            block_on(writer.write_all(b"d", &never)),
+            Err(BodyError::Abandoned)
+        ));
+    }
+}
+
+#[test]
+fn a_reader_gone_before_the_first_write_fails_it() {
+    let never = Cancellation::never();
+    let (body, mut writer) = BodyReader::bounded(64, 1);
+    drop(body);
+    assert!(matches!(
+        block_on(writer.write_all(b"abc", &never)),
+        Err(BodyError::Abandoned)
+    ));
+}
+
+#[test]
+fn a_body_not_yet_read_reports_what_the_writer_queued() {
+    let never = Cancellation::never();
+    let (mut body, mut writer) = BodyReader::bounded(64, 4);
+    assert_eq!(body.available(), Available::UNKNOWN);
+    assert!(!body.is_empty());
+    block_on(writer.write_all(b"abc", &never)).unwrap();
+    assert!(!body.is_empty());
+    assert_eq!(body.available(), Available::more(3));
+    writer.close_write(None);
+    // The promise stands, and the next read keeps it, finding the end too.
+    assert_eq!(body.available(), Available::more(3));
+    let mut buffer = BufferList::new();
+    assert_eq!(
+        body.try_read(&mut buffer, usize::MAX).unwrap(),
+        Some(Read::last(3, None))
+    );
+
+    // Ended without data, before any read.
+    let (body, mut writer) = BodyReader::bounded(64, 4);
+    writer.close_write(None);
+    assert!(body.is_empty());
+    assert_eq!(body.available(), Available::last(0));
+}
