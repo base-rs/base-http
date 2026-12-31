@@ -57,7 +57,7 @@ struct Tail {
     error: Option<BodyError>,
     // The queue's receiver, from the writer's first piece until the reader
     // takes it.
-    receiver: Option<QueueReceiver<SharedBuffer>>,
+    receiver: Option<QueueReceiver<Piece>>,
 }
 
 struct Channel {
@@ -153,6 +153,22 @@ fn fields_length(fields: &Fields) -> usize {
     })
 }
 
+// A piece of data in the queue, never empty: only `Piece::new` makes one,
+// from data that is not, so that a read that receives a piece adds data.
+struct Piece(SharedBuffer);
+
+impl Piece {
+    #[inline]
+    fn new(data: SharedBuffer) -> Option<Self> {
+        (!data.is_empty()).then_some(Self(data))
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 // Give `buffer` at most `room` bytes of `piece`, keeping the rest as `front`,
 // and return how many it gave.
 #[inline]
@@ -199,7 +215,7 @@ fn give(
 pub struct BodyReader {
     channel: Arc<Channel>,
     // `None` until this takes the receiver the writer left, and once closed.
-    queue: Option<QueueReceiver<SharedBuffer>>,
+    queue: Option<QueueReceiver<Piece>>,
     closed: bool,
     // The rest of a piece a read split at its limit: taken from the queue,
     // and read before it.
@@ -252,7 +268,7 @@ pub struct BodyWriter {
     channel: Arc<Channel>,
     // `None` until the first piece, and once output is closed: dropping the
     // queue's only sender ends it.
-    queue: Option<QueueSender<SharedBuffer>>,
+    queue: Option<QueueSender<Piece>>,
     closed: bool,
     sent: Sent,
 }
@@ -414,7 +430,7 @@ impl BodyReader {
             }
             if count != 0 {
                 let taken = queue.try_receive(count, |piece| {
-                    size += give(buffer, front, piece, limit - size);
+                    size += give(buffer, front, piece.0, limit - size);
                 });
                 *taken_count = taken_count.wrapping_add(taken);
             }
@@ -665,7 +681,7 @@ impl ReadableBody for BodyReader {
                     }
                     queue
                         .poll_receive(context, 1, |piece| {
-                            size = give(buffer, front, piece, limit);
+                            size = give(buffer, front, piece.0, limit);
                         })
                         .map(Some)
                 }),
@@ -677,8 +693,7 @@ impl ReadableBody for BodyReader {
             };
             self.taken_count = self.taken_count.wrapping_add(count);
             let size = self.fill(buffer, limit, size);
-            // No piece is empty, as neither `BufferList::take_front` nor
-            // `write_all` makes one, so at a limit above 0 the piece received
+            // No `Piece` is empty, so at a limit above 0 the piece received
             // added data, and a read that added data ends with it.
             match self.end(size) {
                 Ok(Some(read)) => return Ok(read),
@@ -754,7 +769,11 @@ impl BodyWriter {
 
     // Queue `piece`, for which `room` found room.
     #[inline]
-    fn send(&mut self, piece: SharedBuffer) -> Result<(), BodyError> {
+    fn send(&mut self, data: SharedBuffer) -> Result<(), BodyError> {
+        // Empty data is no piece, and queues nothing.
+        let Some(piece) = Piece::new(data) else {
+            return Ok(());
+        };
         let size = piece.len();
         #[cfg(test)]
         tests::at(tests::Point::BeforeSend);
@@ -1096,6 +1115,23 @@ mod tests {
             body.try_read(&mut buffer, usize::MAX),
             Err(BodyError::Abandoned)
         ));
+    }
+
+    #[test]
+    fn empty_data_queues_no_piece() {
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        writer.send(SharedBuffer::from_static(b"")).unwrap();
+        // Nothing was sent, so the queue was not made.
+        assert!(writer.queue.is_none());
+        assert_eq!(writer.sent.count, 0);
+        writer.send(SharedBuffer::from(b"a".to_vec())).unwrap();
+        writer.send(SharedBuffer::from_static(b"")).unwrap();
+        assert_eq!(writer.sent.count, 1);
+        let mut buffer = BufferList::new();
+        assert_eq!(
+            body.try_read(&mut buffer, usize::MAX).unwrap(),
+            Some(Read::more(1))
+        );
     }
 
     #[test]
