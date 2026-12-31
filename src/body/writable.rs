@@ -365,6 +365,8 @@ impl BodyReader {
             }
             limit
         };
+        #[cfg(test)]
+        tests::at(tests::Point::AfterFailureCheck);
         if self.queue.is_none()
             && !self.closed
             && let Some(read) = self.unqueued_take()
@@ -518,6 +520,8 @@ impl BodyReader {
         if started(self.channel.flags.load(Ordering::Acquire)) {
             return Ok(());
         }
+        #[cfg(test)]
+        tests::at(tests::Point::BeforeReadWaiting);
         // Listen before saying so, and looking again, so that a writer that
         // finds `READ_WAITING` notifies this.
         event_listener::listener!(self.channel.readable => listener);
@@ -646,6 +650,8 @@ impl ReadableBody for BodyReader {
                 ..
             } = self;
             let Some(queue) = queue.as_mut() else {
+                #[cfg(test)]
+                tests::at(tests::Point::BeforeUnqueued);
                 self.unqueued(cancellation).await?;
                 continue;
             };
@@ -671,8 +677,12 @@ impl ReadableBody for BodyReader {
             };
             self.taken_count = self.taken_count.wrapping_add(count);
             let size = self.fill(buffer, limit, size);
-            if let Some(read) = self.end(size)? {
-                return Ok(read);
+            // No piece is empty, as neither `BufferList::take_front` nor
+            // `write_all` makes one, so at a limit above 0 the piece received
+            // added data, and a read that added data ends with it.
+            match self.end(size) {
+                Ok(Some(read)) => return Ok(read),
+                _ => unreachable!("a read that added data returns it"),
             }
         }
     }
@@ -732,6 +742,8 @@ impl BodyWriter {
             // Listen before looking again, so that a read after the look
             // wakes this, and say so, so that the reader's close does.
             event_listener::listener!(self.channel.writable => listener);
+            #[cfg(test)]
+            tests::at(tests::Point::BeforeWriteWaiting);
             self.channel.writable_waiting()?;
             if let Some(free) = self.sent.room(&self.channel, size, piece) {
                 return Ok(free);
@@ -744,6 +756,8 @@ impl BodyWriter {
     #[inline]
     fn send(&mut self, piece: SharedBuffer) -> Result<(), BodyError> {
         let size = piece.len();
+        #[cfg(test)]
+        tests::at(tests::Point::BeforeSend);
         if self.queue.is_none() {
             self.start();
         }
@@ -967,6 +981,138 @@ mod tests {
     pub(super) fn before_promise(body: &BodyReader) {
         if let Some(hook) = BEFORE_PROMISE.with(|hook| hook.borrow_mut().take()) {
             hook(body);
+        }
+    }
+
+    // A place where a half on another thread may act between two steps of
+    // this one.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Point {
+        // `take`, after it found the body not failed.
+        AfterFailureCheck,
+        // `read`, before it waits for the writer to make the queue.
+        BeforeUnqueued,
+        // `unqueued`, between its first look and saying it waits.
+        BeforeReadWaiting,
+        // `room`, between finding no room and saying it waits.
+        BeforeWriteWaiting,
+        // `send`, after `room` found room.
+        BeforeSend,
+    }
+
+    // What the other half does at a `Point`.
+    type Step = Box<dyn FnOnce()>;
+
+    std::thread_local! {
+        // Run once by the next step at its point on this thread.
+        static AT: RefCell<Option<(Point, Step)>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn at(point: Point) {
+        let hook = AT.with(|hook| {
+            let mut hook = hook.borrow_mut();
+            if hook.as_ref().is_some_and(|(at, _)| *at == point) {
+                hook.take()
+            } else {
+                None
+            }
+        });
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
+
+    fn when(point: Point, hook: impl FnOnce() + 'static) {
+        AT.with(|at| *at.borrow_mut() = Some((point, Box::new(hook))));
+    }
+
+    #[test]
+    fn a_reader_closed_after_a_write_found_room_fails_the_write_and_drops_that_piece() {
+        let never = Cancellation::never();
+        for error in [None, Some(BodyError::Closed)] {
+            let expected = error.as_ref().map(ToString::to_string);
+            let (body, mut writer) = BodyReader::bounded(64, 4);
+            let mut buffer = BufferList::new();
+            buffer.push(SharedBuffer::from(b"ab".to_vec()));
+            buffer.push(SharedBuffer::from(b"cd".to_vec()));
+            let mut body = Some(body);
+            when(Point::BeforeSend, move || body.take().unwrap().close(error));
+            let failed = block_on(writer.write(&mut buffer, None, &never)).unwrap_err();
+            match expected {
+                None => assert!(matches!(failed, BodyError::Abandoned)),
+                Some(expected) => assert_eq!(failed.to_string(), expected),
+            }
+            // The first piece is dropped, and the buffer keeps the rest.
+            assert_eq!(buffer.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_reader_closed_after_a_copying_write_found_room_fails_the_write() {
+        let never = Cancellation::never();
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        // The queue made already: the piece finds the reader's end gone.
+        block_on(writer.write_all(b"a", &never)).unwrap();
+        let mut buffer = BufferList::new();
+        assert_eq!(
+            body.try_read(&mut buffer, usize::MAX).unwrap(),
+            Some(Read::more(1))
+        );
+        let mut body = Some(body);
+        when(Point::BeforeSend, move || body.take().unwrap().close(None));
+        assert!(matches!(
+            block_on(writer.write_all(b"b", &never)),
+            Err(BodyError::Abandoned)
+        ));
+    }
+
+    #[test]
+    fn a_reader_closed_before_a_full_write_says_it_waits_fails_the_write() {
+        let never = Cancellation::never();
+        let (body, mut writer) = BodyReader::bounded(1, 4);
+        block_on(writer.write_all(b"a", &never)).unwrap();
+        let mut body = Some(body);
+        when(Point::BeforeWriteWaiting, move || {
+            body.take().unwrap().close(None)
+        });
+        assert!(matches!(
+            block_on(writer.write_all(b"b", &never)),
+            Err(BodyError::Abandoned)
+        ));
+    }
+
+    #[test]
+    fn a_writer_gone_after_a_read_found_the_body_open_fails_that_read() {
+        let never = Cancellation::never();
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        block_on(writer.write_all(b"a", &never)).unwrap();
+        let mut buffer = BufferList::new();
+        assert_eq!(
+            body.try_read(&mut buffer, usize::MAX).unwrap(),
+            Some(Read::more(1))
+        );
+        when(Point::AfterFailureCheck, move || drop(writer));
+        assert!(matches!(
+            body.try_read(&mut buffer, usize::MAX),
+            Err(BodyError::Abandoned)
+        ));
+    }
+
+    #[test]
+    fn a_read_finds_the_queue_the_writer_made_before_it_waits() {
+        let never = Cancellation::never();
+        for point in [Point::BeforeUnqueued, Point::BeforeReadWaiting] {
+            let (mut body, writer) = BodyReader::bounded(64, 4);
+            let writer = Rc::new(RefCell::new(writer));
+            let writing = Rc::clone(&writer);
+            when(point, move || {
+                block_on(writing.borrow_mut().write_all(b"a", &Cancellation::never())).unwrap();
+            });
+            let mut buffer = BufferList::new();
+            assert_eq!(
+                block_on(body.read(&mut buffer, usize::MAX, &never)).unwrap(),
+                Read::more(1)
+            );
         }
     }
 

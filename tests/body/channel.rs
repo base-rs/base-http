@@ -1031,3 +1031,30 @@ fn a_writer_waiting_again_for_room_wakes_when_the_reader_closes() {
         assert!(matches!(write.await, Err(BodyError::Cancelled)));
     });
 }
+
+#[test]
+fn a_failed_body_promises_nothing() {
+    let never = Cancellation::never();
+    let (mut body, mut writer) = BodyReader::bounded(64, 4);
+    block_on(writer.write_all(b"a", &never)).unwrap();
+    let mut buffer = BufferList::new();
+    assert_eq!(
+        body.try_read(&mut buffer, usize::MAX).unwrap(),
+        Some(Read::more(1))
+    );
+    block_on(writer.write_all(b"b", &never)).unwrap();
+    writer.close_write(Some(BodyError::Closed));
+    assert_eq!(body.available(), Available::UNKNOWN);
+    assert!(body.try_read(&mut buffer, usize::MAX).is_err());
+}
+
+#[test]
+fn a_read_cancelled_before_the_first_write_fails_as_cancelled() {
+    let (mut body, _writer) = BodyReader::bounded(64, 4);
+    let cancellation = Cancellation::new();
+    let mut buffer = BufferList::new();
+    let mut reading = pin!(body.read(&mut buffer, usize::MAX, &cancellation));
+    assert!(block_on(poll_once(reading.as_mut())).is_none());
+    cancellation.cancel();
+    assert!(matches!(block_on(reading), Err(BodyError::Cancelled)));
+}

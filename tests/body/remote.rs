@@ -6,7 +6,9 @@
 //! move does so.
 
 use base_http::Fields;
-use base_http::body::{BodyError, BufferList, Read, ReadableBody, RemoteBody, SharedBuffer, relay};
+use base_http::body::{
+    Available, BodyError, BufferList, Read, ReadableBody, RemoteBody, SharedBuffer, relay,
+};
 use base_scheduler::{Cancellation, Cancelled};
 use futures_lite::future::{block_on, poll_once, zip};
 use std::pin::pin;
@@ -361,4 +363,89 @@ fn a_moved_body_checks_the_relays_limits_too() {
 fn a_moved_body_checks_the_chunk_count_limit_too() {
     let never = Cancellation::never();
     let _ = relay(Movable::<BodyError>::new(b"x"), 1, usize::MAX, &never);
+}
+
+// A `'static` body that may move, whose answers differ from the defaults,
+// and whose `try_read` fails, so that a moved body is seen to pass each on.
+struct Answering;
+
+impl ReadableBody for Answering {
+    type Error = BodyError;
+
+    fn is_empty(&self) -> bool {
+        true
+    }
+    fn length(&self) -> Option<u64> {
+        Some(7)
+    }
+    fn may_have_trailers(&self) -> bool {
+        false
+    }
+    fn is_rewindable(&self) -> bool {
+        true
+    }
+    fn rewind(&mut self) -> bool {
+        true
+    }
+    fn close(&mut self, _error: Option<BodyError>) {}
+    async fn read(
+        &mut self,
+        _buffer: &mut BufferList,
+        _limit: usize,
+        _cancellation: &Cancellation,
+    ) -> Result<Read, BodyError> {
+        Ok(Read::ended())
+    }
+    fn try_read(
+        &mut self,
+        _buffer: &mut BufferList,
+        _limit: usize,
+    ) -> Result<Option<Read>, BodyError> {
+        Err(BodyError::Closed)
+    }
+    fn available(&self) -> Available {
+        Available::last(0)
+    }
+    fn take_remote(&mut self) -> Option<impl ReadableBody + 'static + use<>> {
+        Some(Self)
+    }
+}
+
+#[test]
+fn a_moved_body_answers_as_the_body_does() {
+    let never = Cancellation::never();
+    let (mut remote, _relaying) = relay(Answering, 8, 2, &never);
+    assert!(remote.is_empty());
+    assert_eq!(remote.length(), Some(7));
+    assert!(!remote.may_have_trailers());
+    assert!(remote.is_rewindable());
+    assert!(remote.rewind());
+    assert_eq!(remote.available(), Available::last(0));
+    let mut buffer = BufferList::new();
+    assert!(remote.try_read(&mut buffer, usize::MAX).is_err());
+}
+
+#[test]
+fn a_relayed_body_answers_as_its_reader_does_and_cannot_rewind() {
+    let data = [0u8; 4];
+    let never = Cancellation::never();
+    let (mut remote, relaying) = relay(Borrowed::new(&data, 4), 8, 2, &never);
+    assert!(!remote.is_empty());
+    assert!(!remote.is_rewindable());
+    assert!(!remote.rewind());
+    assert_eq!(remote.available(), Available::UNKNOWN);
+    block_on(relaying);
+    assert!(!remote.is_empty());
+    assert_eq!(remote.available(), Available::last(4));
+}
+
+#[test]
+fn a_body_lent_by_reference_moves_as_the_body_would() {
+    let mut body = Movable::<BodyError>::new(b"lent");
+    let lent = &mut body;
+    let mut moved = ReadableBody::take_remote(&mut &mut *lent).expect("a body that may move");
+    let mut buffer = BufferList::new();
+    let read = block_on(moved.read(&mut buffer, usize::MAX, &Cancellation::never())).unwrap();
+    assert_eq!(read, Read::last(4, None));
+    assert!(ReadableBody::take_remote(&mut &mut *lent).is_some());
 }
