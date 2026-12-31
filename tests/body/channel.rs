@@ -845,3 +845,47 @@ fn data_crosses_threads_in_order_under_tight_limits() {
     });
     producer.join().unwrap();
 }
+
+#[test]
+fn both_halves_may_be_shared_between_threads() {
+    fn shared<T: Send + Sync>() {}
+    shared::<BodyReader>();
+    shared::<base_http::body::BodyWriter>();
+}
+
+#[test]
+fn a_failure_before_a_parked_read_runs_discards_what_was_queued() {
+    block_on(async {
+        let cancel = Cancellation::never();
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        let mut buffer = BufferList::new();
+        {
+            let mut read = pin!(body.read(&mut buffer, usize::MAX, &cancel));
+            assert!(poll_once(read.as_mut()).await.is_none());
+            // Data, then the failure, both before the parked read runs.
+            writer.write_all(b"abc", &cancel).await.unwrap();
+            writer.abort();
+            assert!(matches!(read.await, Err(BodyError::Abandoned)));
+        }
+        assert!(buffer.is_empty());
+    });
+}
+
+#[test]
+fn a_promised_read_at_a_limit_of_0_adds_nothing() {
+    block_on(async {
+        let cancel = Cancellation::never();
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        writer.write_all(b"abc", &cancel).await.unwrap();
+        let mut buffer = BufferList::new();
+        assert_eq!(body.available(), Available::more(3));
+        assert_eq!(body.try_read(&mut buffer, 0).unwrap(), Some(Read::more(0)));
+        // So does a read of a promised end's first part.
+        writer.close_write(None);
+        assert_eq!(body.available(), Available::last(3));
+        assert_eq!(body.try_read(&mut buffer, 1).unwrap(), Some(Read::more(1)));
+        assert_eq!(body.available(), Available::last(2));
+        assert_eq!(body.try_read(&mut buffer, 0).unwrap(), Some(Read::more(0)));
+        assert!(buffer.len() == 1);
+    });
+}

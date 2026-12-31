@@ -8,12 +8,12 @@ use crate::{Fields, future::cancellable};
 use base_scheduler::{Cancellation, QueueReceiver, QueueSender, QueueTrySendError, bounded_queue};
 use event_listener::Event;
 use std::{
-    cell::Cell,
     future::poll_fn,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU8, AtomicUsize, Ordering},
     },
+    task::Poll,
 };
 
 // The channel's flags, each set once, with Release ordering, before the side
@@ -149,8 +149,36 @@ pub struct BodyReader {
     taken_count: usize,
     taken_size: usize,
     // What `available` promised the next `try_read`, until the body is next
-    // used.
-    promised: Cell<Available>,
+    // used, as `Promise` packs it.
+    promised: AtomicUsize,
+}
+
+// A promise of `available`, packed into one word, so that callers on any
+// threads see it whole: its size, with its end in the top bit, and 0 for
+// none.
+struct Promise;
+
+impl Promise {
+    const END: usize = 1 << (usize::BITS - 1);
+
+    // A size that does not fit below the end bit is promised short of it,
+    // without the end, which keeps the promise exact.
+    #[inline]
+    fn pack(available: Available) -> usize {
+        if available.size < Self::END {
+            available.size | if available.end { Self::END } else { 0 }
+        } else {
+            Self::END - 1
+        }
+    }
+
+    #[inline]
+    fn unpack(word: usize) -> Available {
+        Available {
+            size: word & !Self::END,
+            end: word & Self::END != 0,
+        }
+    }
 }
 
 /// The unique output half of a [`BodyReader`] body.
@@ -242,7 +270,7 @@ impl BodyReader {
                 front: None,
                 taken_count: 0,
                 taken_size: 0,
-                promised: Cell::new(Available::UNKNOWN),
+                promised: AtomicUsize::new(0),
             },
             BodyWriter {
                 channel,
@@ -256,7 +284,7 @@ impl BodyReader {
     // when nothing is ready. A promise from `available` is kept even if the
     // body failed since.
     fn take(&mut self, buffer: &mut BufferList, limit: usize) -> Result<Option<Read>, BodyError> {
-        let promised = self.promised.replace(Available::UNKNOWN);
+        let promised = Promise::unpack(std::mem::take(self.promised.get_mut()));
         let limit = if promised.is_known() {
             limit.min(promised.size)
         } else {
@@ -266,7 +294,12 @@ impl BodyReader {
             limit
         };
         let size = self.fill(buffer, limit, 0);
-        self.end(size)
+        let read = self.end(size)?;
+        // A promise is a read, even of nothing, as at a limit of 0.
+        if read.is_none() && promised.is_known() {
+            return Ok(Some(Read::more(0)));
+        }
+        Ok(read)
     }
 
     // Move ready data to `buffer` until `size` reaches `limit`: the front,
@@ -300,9 +333,10 @@ impl BodyReader {
                 }
             }
             if count != 0 {
-                *taken_count += queue.try_receive(count, |piece| {
+                let taken = queue.try_receive(count, |piece| {
                     size += give(buffer, front, piece, limit - size);
                 });
+                *taken_count = taken_count.wrapping_add(taken);
             }
         }
         size
@@ -375,7 +409,7 @@ impl ReadableBody for BodyReader {
         self.channel.length
     }
     fn close(&mut self, error: Option<BodyError>) {
-        self.promised.set(Available::UNKNOWN);
+        *self.promised.get_mut() = 0;
         match error {
             Some(error) => self.channel.fail(error, READ_CLOSED),
             None => {
@@ -403,19 +437,34 @@ impl ReadableBody for BodyReader {
                 return Ok(Read::more(0));
             }
             // `take` found the queue open, and nothing ready.
-            let Self { queue, front, .. } = self;
+            let Self {
+                channel,
+                queue,
+                front,
+                ..
+            } = self;
             let queue = queue.as_mut().expect("an open queue");
             let mut size = 0;
-            let count = cancellable(
+            let received = cancellable(
                 poll_fn(|context| {
-                    queue.poll_receive(context, 1, |piece| {
-                        size = give(buffer, front, piece, limit);
-                    })
+                    // As `take` does: a failure before the wake discards
+                    // what is queued.
+                    if channel.flags.load(Ordering::Acquire) & FAILED != 0 {
+                        return Poll::Ready(None);
+                    }
+                    queue
+                        .poll_receive(context, 1, |piece| {
+                            size = give(buffer, front, piece, limit);
+                        })
+                        .map(Some)
                 }),
                 cancellation,
             )
             .await?;
-            self.taken_count += count;
+            let Some(count) = received else {
+                return Err(self.fail());
+            };
+            self.taken_count = self.taken_count.wrapping_add(count);
             let size = self.fill(buffer, limit, size);
             if let Some(read) = self.end(size)? {
                 return Ok(read);
@@ -431,10 +480,12 @@ impl ReadableBody for BodyReader {
         self.take(buffer, limit)
     }
 
+    // A promise stands until the next read, which keeps it even when the
+    // body fails meanwhile, though `is_empty` then reports the body empty.
     fn available(&self) -> Available {
-        let promised = self.promised.get();
-        if promised.is_known() {
-            return promised;
+        let promised = self.promised.load(Ordering::Relaxed);
+        if promised != 0 {
+            return Promise::unpack(promised);
         }
         let Some(queue) = &self.queue else {
             return Available::UNKNOWN;
@@ -448,14 +499,26 @@ impl ReadableBody for BodyReader {
         }
         let size = self.front.as_ref().map_or(0, |piece| piece.len())
             + queue.ready_values().map(|piece| piece.len()).sum::<usize>();
-        let available = Available {
+        let word = Promise::pack(Available {
             size,
             end: closed && flags & (FINISHED | TRAILERS) == FINISHED,
-        };
-        if available.is_known() {
-            self.promised.set(available);
+        });
+        if word == 0 {
+            return Available::UNKNOWN;
         }
-        available
+        #[cfg(test)]
+        tests::before_promise(self);
+        // The first promise made stands: a caller on another thread that
+        // promised meanwhile, perhaps more as more arrived, has its promise
+        // returned here too, so that every caller holds the one the next
+        // read keeps. Only the reader's `&mut` uses change it otherwise.
+        match self
+            .promised
+            .compare_exchange(0, word, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => Promise::unpack(word),
+            Err(standing) => Promise::unpack(standing),
+        }
     }
 }
 
@@ -667,5 +730,72 @@ impl WritableBody for BodyWriter {
     }
     fn abort(&mut self) {
         BodyWriter::abort(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_lite::future::block_on;
+    use std::{cell::RefCell, rc::Rc};
+
+    type Hook = Box<dyn FnOnce(&BodyReader)>;
+
+    std::thread_local! {
+        // Run once by the next `available` on this thread, between working
+        // out its promise and storing it.
+        static BEFORE_PROMISE: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn before_promise(body: &BodyReader) {
+        if let Some(hook) = BEFORE_PROMISE.with(|hook| hook.borrow_mut().take()) {
+            hook(body);
+        }
+    }
+
+    #[test]
+    fn a_promise_made_meanwhile_stands_for_every_caller() {
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        let never = Cancellation::never();
+        block_on(writer.write_all(b"abc", &never)).unwrap();
+        // Another caller asks while this one has worked out its promise and
+        // not yet stored it, after more data arrived, as a caller on
+        // another thread may.
+        let nested = Rc::new(std::cell::Cell::new(Available::UNKNOWN));
+        let seen = Rc::clone(&nested);
+        BEFORE_PROMISE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |body: &BodyReader| {
+                block_on(writer.write_all(b"de", &Cancellation::never())).unwrap();
+                seen.set(body.available());
+            }));
+        });
+        let outer = body.available();
+        assert_eq!(nested.get(), Available::more(5));
+        // The promise stored first stands, for both callers, and the read
+        // keeps it.
+        assert_eq!(outer, nested.get());
+        let mut buffer = BufferList::new();
+        assert_eq!(
+            body.try_read(&mut buffer, usize::MAX).unwrap(),
+            Some(Read::more(5))
+        );
+    }
+
+    #[test]
+    fn a_promise_packs_into_one_word_and_back() {
+        for available in [
+            Available::more(1),
+            Available::last(0),
+            Available::last(7),
+            Available::more(Promise::END - 1),
+        ] {
+            assert_eq!(Promise::unpack(Promise::pack(available)), available);
+        }
+        assert_eq!(Promise::pack(Available::UNKNOWN), 0);
+        // A size too large for the word is promised short, without the end.
+        assert_eq!(
+            Promise::unpack(Promise::pack(Available::last(Promise::END))),
+            Available::more(Promise::END - 1)
+        );
     }
 }
