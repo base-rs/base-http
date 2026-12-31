@@ -455,7 +455,7 @@ impl BodyReader {
         if flags & (FINISHED | FAILED) == 0 {
             return Some(Ok(None));
         }
-        Some(self.ended(0, flags))
+        Some(self.ended(0, flags).map(Some))
     }
 
     // Tell the writer what this has taken, `size` more bytes, waking it if it
@@ -476,28 +476,38 @@ impl BodyReader {
     // with them; `None` when it added nothing and the end is not known.
     #[inline]
     fn end(&mut self, size: usize) -> Result<Option<Read>, BodyError> {
+        match self.ending(size) {
+            Some(ended) => ended.map(Some),
+            None => Ok((size != 0).then(|| Read::more(size))),
+        }
+    }
+
+    // Tell the writer of the `size` bytes a read added, and end the body if
+    // its data ended with them; `None` while more may come.
+    #[inline]
+    fn ending(&mut self, size: usize) -> Option<Result<Read, BodyError>> {
         if size != 0 {
             self.publish(size);
         }
         let Some(queue) = &self.queue else {
-            return Ok(Some(Read::ended()));
+            return Some(Ok(Read::ended()));
         };
         // Once every sender is gone, what is ready is all there is.
         if self.front.is_some() || !queue.is_closed() || queue.ready_values().next().is_some() {
-            return Ok((size != 0).then(|| Read::more(size)));
+            return None;
         }
         let flags = self.channel.flags.load(Ordering::Acquire);
-        self.ended(size, flags)
+        Some(self.ended(size, flags))
     }
 
     // The read that added `size` bytes, once every piece is read and the
     // writer has closed output, as `flags` say how.
     #[inline]
-    fn ended(&mut self, size: usize, flags: u8) -> Result<Option<Read>, BodyError> {
+    fn ended(&mut self, size: usize, flags: u8) -> Result<Read, BodyError> {
         if flags & FINISHED == 0 {
             // Failed: what was read is kept, and the next read fails.
             if size != 0 {
-                return Ok(Some(Read::more(size)));
+                return Ok(Read::more(size));
             }
             return Err(self.fail());
         }
@@ -506,7 +516,7 @@ impl BodyReader {
         } else {
             None
         };
-        Ok(Some(Read::last(size, trailers)))
+        Ok(Read::last(size, trailers))
     }
 
     // The body failed: drop what is queued, and return its error.
@@ -695,15 +705,11 @@ impl ReadableBody for BodyReader {
             };
             self.taken_count = self.taken_count.wrapping_add(count);
             let size = self.fill(buffer, limit, size);
-            // A piece received added data, since no `Piece` is empty and the
-            // limit is above 0, and a read that added data ends with it. None
-            // received means every sender has gone with nothing left, so the
-            // read ends the body, or fails as the writer failed after the
-            // look above.
-            match self.end(size)? {
-                Some(read) => return Ok(read),
-                None => unreachable!("a read after a receive ends"),
-            }
+            // A read that received returns: the data it added, since no
+            // `Piece` is empty and the limit is above 0, or, having received
+            // nothing because every sender has gone, the end, or the failure
+            // of a writer that failed after the look above.
+            return self.ending(size).unwrap_or(Ok(Read::more(size)));
         }
     }
 
