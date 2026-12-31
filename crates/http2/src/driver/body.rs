@@ -266,8 +266,13 @@ impl IncomingBody {
         } else if let Some(error) = &input.error {
             Some(Err(error.clone()))
         } else {
+            // A read polled again by the same task keeps the waker it
+            // stored, rather than cloning it on every poll.
             if let Some(waker) = waker {
-                input.waker = Some(waker.clone());
+                match &input.waker {
+                    Some(stored) if stored.will_wake(waker) => {}
+                    _ => input.waker = Some(waker.clone()),
+                }
             }
             None
         };
