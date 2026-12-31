@@ -1736,6 +1736,49 @@ fn an_oversized_request_section_is_answered_with_431() {
 // Oversized trailers, though they arrive before the response's head, reset
 // the stream, as the application already has its request.
 #[test]
+fn self_dependent_trailers_reset_their_stream() {
+    both(Role::Server, Options::default(), |test| {
+        server(test);
+        let mut peer = Peer::new();
+        let head = post(None);
+        test.feed(&peer.headers(1, &refs(&head), false)).unwrap();
+        let mut payload = vec![0, 0, 0, 1, 0];
+        payload.extend(&peer.block(&[("x-trailer", "v")]));
+        test.feed(&raw(
+            FrameType::HEADERS,
+            Flags::END_HEADERS | Flags::END_STREAM | Flags::PRIORITY,
+            1,
+            &payload,
+        ))
+        .unwrap();
+        let output = test.take_output();
+        assert_eq!(
+            output
+                .iter()
+                .map(|frame| (frame.kind, frame.stream, frame.code()))
+                .collect::<Vec<_>>(),
+            [(FrameType::RST_STREAM, 1, ErrorCode::PROTOCOL_ERROR)]
+        );
+        let events = test.events();
+        assert!(
+            matches!(
+                &events[..],
+                [
+                    Event::Request { .. },
+                    Event::Reset {
+                        code: ErrorCode::PROTOCOL_ERROR,
+                        remote: false,
+                        ..
+                    }
+                ]
+            ),
+            "{events:?}"
+        );
+        format!("{events:?}")
+    });
+}
+
+#[test]
 fn oversized_trailers_reset_the_stream_the_application_has() {
     let options = Options {
         header_list_size_limit: 200,

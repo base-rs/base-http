@@ -163,7 +163,8 @@ enum Target {
     Discard(Option<(ErrorCode, &'static str)>),
 }
 
-// What a HEADERS frame opens, before its block is made.
+// What a HEADERS frame's block decodes into, chosen before its section is
+// made.
 enum Opening {
     Section(Kind),
     Discard(Option<(ErrorCode, &'static str)>),
@@ -763,8 +764,8 @@ impl Connection {
             ))),
             opening => opening,
         };
-        // The section is made where the block is kept, rather than moved
-        // there, which saves two copies of it per HEADERS frame.
+        // The section is made where the block keeps it, so that it is not
+        // moved there, as `end_block` finishes it in place.
         self.block = Some(Block {
             stream: id,
             target: match opening {
