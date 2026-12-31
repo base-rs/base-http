@@ -5,7 +5,9 @@ use super::{
     Available, BodyError, BufferList, End, Read, ReadableBody, SharedBuffer, WritableBody,
 };
 use crate::{Fields, future::cancellable};
-use base_scheduler::{Cancellation, QueueReceiver, QueueSender, QueueTrySendError, bounded_queue};
+use base_scheduler::{
+    Cancellation, QUEUE_LENGTH_LIMIT, QueueReceiver, QueueSender, QueueTrySendError, bounded_queue,
+};
 use event_listener::Event;
 use std::{
     future::poll_fn,
@@ -255,10 +257,10 @@ impl BodyReader {
     ///
     /// # Panics
     ///
-    /// When `size_limit` or `chunk_count_limit` is 0. A `chunk_count_limit`
-    /// too large for a queue, as for [`bounded_queue`], panics in the write
-    /// that queues the first piece, as a `Vec` panics in the push that grows
-    /// it past what it can allocate.
+    /// When `size_limit` or `chunk_count_limit` is 0, or `chunk_count_limit`
+    /// is above [`QUEUE_LENGTH_LIMIT`], the most a [`bounded_queue`] holds. A
+    /// limit within it but too large to allocate fails in the write that
+    /// queues the first piece, as any allocation does.
     pub fn bounded(size_limit: usize, chunk_count_limit: usize) -> (Self, BodyWriter) {
         Self::pair(size_limit, chunk_count_limit, None)
     }
@@ -286,6 +288,10 @@ impl BodyReader {
         assert!(
             chunk_count_limit > 0,
             "body chunk count limit must be positive"
+        );
+        assert!(
+            chunk_count_limit <= QUEUE_LENGTH_LIMIT,
+            "body chunk count limit is above the queue's length limit"
         );
         let channel = Arc::new(Channel {
             taken_count: AtomicUsize::new(0),

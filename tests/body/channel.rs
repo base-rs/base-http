@@ -994,3 +994,15 @@ fn a_body_not_yet_read_reports_what_the_writer_queued() {
     assert!(body.is_empty());
     assert_eq!(body.available(), Available::last(0));
 }
+
+#[test]
+#[should_panic(expected = "body chunk count limit is above the queue's length limit")]
+fn a_chunk_count_limit_above_the_queue_length_limit_panics_where_it_is_given() {
+    let _ = BodyReader::bounded(1, base_scheduler::QUEUE_LENGTH_LIMIT + 1);
+}
+
+#[test]
+#[should_panic(expected = "body chunk count limit is above the queue's length limit")]
+fn with_length_checks_the_chunk_count_limit_too() {
+    let _ = BodyReader::with_length(1, usize::MAX, 0);
+}
