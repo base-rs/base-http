@@ -37,18 +37,12 @@ fn borrowed_writers_forward_writes_flushes_and_closure() {
         let (mut body, mut writer) = BodyReader::bounded(16, 4);
         produce(&mut writer, &never).await.unwrap();
         // Each write queued a piece, and the writer finished before the
-        // reads, so the second read marks the end.
+        // read, which takes both, gathered as small pieces are, and the end.
         let mut buffer = BufferList::new();
         let next = body.read(&mut buffer, usize::MAX, &never).await.unwrap();
         assert_eq!(
-            (buffer.front().unwrap_or_default(), next.is_end()),
-            (&b"one"[..], false)
-        );
-        buffer.advance(3);
-        let next = body.read(&mut buffer, usize::MAX, &never).await.unwrap();
-        assert_eq!(
-            (buffer.front().unwrap_or_default(), next.is_end()),
-            (&b"two"[..], true)
+            (&*buffer.make_contiguous(), next.is_end()),
+            (&b"onetwo"[..], true)
         );
         assert!(matches!(
             writer.write_all(b"late", &never).await,

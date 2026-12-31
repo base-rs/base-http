@@ -7,7 +7,8 @@
 //! buffer.
 
 use base_http::body::{
-    BodyError, BodyReader, BufferList, End, Read, ReadableBody, SharedBuffer, WritableBody,
+    Available, BodyError, BodyReader, BufferList, End, Read, ReadableBody, SharedBuffer,
+    WritableBody,
 };
 use base_http::{Fields, Method, Request, Response, Status};
 use base_http_fixtures::body::collect;
@@ -63,17 +64,16 @@ fn given_data_moves_without_a_copy() {
         writer.close_write(None);
 
         // A read gives each queued piece to the buffer as a given segment,
-        // so it holds the same bytes the producer built.
+        // so it holds the same bytes the producer built; it takes every
+        // piece ready, and the end with them.
         let mut buffer = BufferList::new();
         let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
+        assert_eq!(next, Read::last(4096, None));
         assert_eq!(buffer.front().unwrap_or_default().as_ptr(), address);
         assert_eq!(buffer.front().unwrap_or_default(), &[42u8; 2048][..]);
-        assert!(!next.is_end());
         buffer.advance(2048);
-        let next = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
         assert_eq!(buffer.front().unwrap_or_default().as_ptr(), BYTES.as_ptr());
         assert_eq!(buffer.len(), 2048);
-        assert!(next.is_end());
     });
 }
 
@@ -101,11 +101,9 @@ fn given_data_is_read_without_a_copy_unless_small() {
         // small one is copied into its own storage.
         let mut buffer = BufferList::new();
         let read = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
-        assert_eq!(read, Read::more(128));
+        assert_eq!(read, Read::last(128 + read_size, None));
         assert_ne!(buffer.front().unwrap_or_default().as_ptr(), small_address);
         assert_eq!(buffer.front().unwrap_or_default(), &[1u8; 128][..]);
-        let read = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
-        assert_eq!(read, Read::last(read_size, None));
         assert_eq!(buffer.len(), 128 + read_size);
         buffer.advance(128);
         assert_eq!(buffer.front().unwrap_or_default().as_ptr(), large_address);
@@ -705,4 +703,145 @@ fn messages_deliver_trailers_without_mutating_the_initial_head() {
             .unwrap();
         assert!(buffer.is_empty() && next == Read::ended());
     });
+}
+
+#[test]
+fn a_promise_holds_while_the_writer_queues_more() {
+    block_on(async {
+        let cancel = Cancellation::never();
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        writer.write_all(b"abc", &cancel).await.unwrap();
+        let available = body.available();
+        assert_eq!(available, Available::more(3));
+        // More arrives between the promise and the read, as from another
+        // worker; the read adds what was promised, at any limit.
+        writer.write_all(b"de", &cancel).await.unwrap();
+        assert_eq!(body.available(), available);
+        let mut buffer = BufferList::new();
+        assert_eq!(
+            body.try_read(&mut buffer, usize::MAX).unwrap(),
+            Some(Read::more(3))
+        );
+        assert_eq!(&*buffer.make_contiguous(), b"abc");
+        assert_eq!(body.available(), Available::more(2));
+    });
+}
+
+#[test]
+fn a_promise_holds_through_a_failure_after_it() {
+    block_on(async {
+        let cancel = Cancellation::never();
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        writer.write_all(b"abc", &cancel).await.unwrap();
+        assert_eq!(body.available(), Available::more(3));
+        writer.abort();
+        // The promised read does not fail; the next one does.
+        let mut buffer = BufferList::new();
+        assert_eq!(body.try_read(&mut buffer, 2).unwrap(), Some(Read::more(2)));
+        assert!(matches!(
+            body.try_read(&mut buffer, usize::MAX),
+            Err(BodyError::Abandoned)
+        ));
+        assert!(body.is_empty());
+        assert_eq!(body.available(), Available::UNKNOWN);
+    });
+}
+
+#[test]
+fn an_end_is_promised_only_without_trailers() {
+    block_on(async {
+        let cancel = Cancellation::never();
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        let mut data = BufferList::from(b"abc".to_vec());
+        writer
+            .write(&mut data, Some(End::new()), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(body.available(), Available::last(3));
+        // A read short of the promise does not end the body.
+        let mut buffer = BufferList::new();
+        assert_eq!(body.try_read(&mut buffer, 1).unwrap(), Some(Read::more(1)));
+        assert_eq!(body.available(), Available::last(2));
+        assert_eq!(
+            body.try_read(&mut buffer, 2).unwrap(),
+            Some(Read::last(2, None))
+        );
+        assert_eq!(body.try_read(&mut buffer, 2).unwrap(), Some(Read::ended()));
+
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        let mut data = BufferList::from(b"abc".to_vec());
+        let end = End::with_trailers(trailers("x-sum", "1"));
+        writer.write(&mut data, Some(end), &cancel).await.unwrap();
+        assert_eq!(body.available(), Available::more(3));
+        let read = body.try_read(&mut BufferList::new(), usize::MAX).unwrap();
+        assert_eq!(read, Some(Read::last(3, Some(trailers("x-sum", "1")))));
+    });
+}
+
+#[test]
+fn a_read_splits_a_piece_at_its_limit_and_keeps_the_rest_first() {
+    block_on(async {
+        let cancel = Cancellation::never();
+        let (mut body, mut writer) = BodyReader::bounded(64, 4);
+        writer.write_all(b"abcdef", &cancel).await.unwrap();
+        writer.write_all(b"gh", &cancel).await.unwrap();
+        writer.close_write(None);
+        let mut buffer = BufferList::new();
+        let read = body.read(&mut buffer, 4, &cancel).await.unwrap();
+        assert_eq!(read, Read::more(4));
+        assert_eq!(body.available(), Available::last(4));
+        let read = body.read(&mut buffer, usize::MAX, &cancel).await.unwrap();
+        assert_eq!(read, Read::last(4, None));
+        assert_eq!(&*buffer.make_contiguous(), b"abcdefgh");
+    });
+}
+
+#[test]
+fn data_crosses_threads_in_order_under_tight_limits() {
+    const PIECES: usize = 20_000;
+    let (mut body, mut writer) = BodyReader::bounded(37, 3);
+    let producer = std::thread::spawn(move || {
+        block_on(async {
+            let cancel = Cancellation::never();
+            let mut buffer = BufferList::new();
+            for piece in 0..PIECES {
+                // Pieces of 1 to 50 bytes, some longer than the size limit.
+                let length = 1 + piece % 50;
+                buffer.push(SharedBuffer::from(vec![piece as u8; length]));
+                if piece % 3 == 0 {
+                    writer.write(&mut buffer, None, &cancel).await.unwrap();
+                }
+            }
+            let end = End::with_trailers(trailers("x-pieces", "all"));
+            writer.write(&mut buffer, Some(end), &cancel).await.unwrap();
+        })
+    });
+    block_on(async {
+        let cancel = Cancellation::never();
+        let mut buffer = BufferList::new();
+        let mut limit = 0;
+        let end = loop {
+            limit = limit % 61 + 1;
+            let read = body.read(&mut buffer, limit, &cancel).await.unwrap();
+            assert!(read.size <= limit);
+            if let Some(end) = read.end {
+                break end;
+            }
+            assert_ne!(read.size, 0);
+        };
+        assert_eq!(end.trailers(), Some(&trailers("x-pieces", "all")));
+        let data = buffer.make_contiguous();
+        let mut at = 0;
+        for piece in 0..PIECES {
+            let length = 1 + piece % 50;
+            assert!(
+                data[at..at + length]
+                    .iter()
+                    .all(|&byte| byte == piece as u8)
+            );
+            at += length;
+        }
+        assert_eq!(at, data.len());
+    });
+    producer.join().unwrap();
 }
