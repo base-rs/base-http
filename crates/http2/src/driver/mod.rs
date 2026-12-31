@@ -1006,7 +1006,27 @@ impl Driver {
     }
 
     /// The next request, on a server; `None` once the connection has ended.
+    /// [`Driver::poll_accept_into`] writes it where the caller keeps it
+    /// instead.
     pub fn poll_accept(&self, context: &mut Context<'_>) -> Poll<Option<Incoming>> {
+        let mut slot = None;
+        self.poll_accept_into(context, &mut slot).map(|_| slot)
+    }
+
+    /// The next request, on a server, written into `slot` rather than
+    /// returned: `true` once it is there, and `false` once the connection
+    /// has ended. A caller that keeps `slot` where it serves each request
+    /// saves moving the request through the poll. Whatever `slot` held is
+    /// dropped first, before the driver is locked, so that what its drop
+    /// runs, such as a body's abandon, which wakes the writer, runs with the
+    /// driver unlocked. `slot` then holds a request exactly when this
+    /// returns `true`.
+    pub fn poll_accept_into(
+        &self,
+        context: &mut Context<'_>,
+        slot: &mut Option<Incoming>,
+    ) -> Poll<bool> {
+        *slot = None;
         let mut state = self.lock();
         while let Some(id) = state.accepted.pop_front() {
             let Some(entry) = state.streams.get_mut(&id) else {
@@ -1018,14 +1038,15 @@ impl Driver {
             let head = request.take().expect("a request is accepted once");
             let size = head.content_length.or_else(|| entry.queue.ended_size());
             let body = IncomingBody::new(entry.queue.clone(), size);
-            return Poll::Ready(Some(Incoming {
+            *slot = Some(Incoming {
                 stream: id,
                 request: Request::from_parts(head, body),
                 cancellation: entry.cancellation.clone(),
-            }));
+            });
+            return Poll::Ready(true);
         }
         if state.ended.is_some() {
-            return Poll::Ready(None);
+            return Poll::Ready(false);
         }
         set_waker(&mut state.accept_waker, context);
         Poll::Pending

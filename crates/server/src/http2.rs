@@ -261,12 +261,19 @@ where
     } = connection;
     let relay = InterimRelay::default();
     let mut context = ServerContext::new(peer.clone(), relay.sender());
-    while let Some(Incoming {
-        stream,
-        mut request,
-        cancellation,
-    }) = poll_fn(|_| worker.poll_accept(|context| driver.poll_accept(context))).await
+    // Where the driver writes each request it accepts, so that the request
+    // moves from there into its handler rather than through the accept.
+    let mut slot = None;
+    while poll_fn(|_| {
+        worker.poll_accept(false, |context| driver.poll_accept_into(context, &mut slot))
+    })
+    .await
     {
+        let Incoming {
+            stream,
+            mut request,
+            cancellation,
+        } = slot.take().expect("an accepted request is in the slot");
         request
             .metadata
             .scheme
