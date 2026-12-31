@@ -163,6 +163,13 @@ enum Target {
     Discard(Option<(ErrorCode, &'static str)>),
 }
 
+/// What a HEADERS frame's block decodes into, chosen before its section is
+/// made.
+enum Opening {
+    Section(Kind),
+    Discard(Option<(ErrorCode, &'static str)>),
+}
+
 /// One HTTP/2 connection's state.
 pub struct Connection {
     role: Role,
@@ -702,24 +709,24 @@ impl Connection {
             fragment,
         } = headers;
         let self_dependent = priority.is_some_and(|priority| priority.dependency == id);
-        let target = if let Some(stream) = self.streams.get(&id) {
+        let opening = if let Some(stream) = self.streams.get(&id) {
             match (stream.remote, self.role) {
                 (Remote::Closed, _) => {
-                    Target::Discard(Some((ErrorCode::STREAM_CLOSED, "HEADERS after END_STREAM")))
+                    Opening::Discard(Some((ErrorCode::STREAM_CLOSED, "HEADERS after END_STREAM")))
                 }
-                (Remote::Head, _) => Target::Head(Section::new(Kind::Response)),
-                (Remote::Body, _) if !end_stream => Target::Discard(Some((
+                (Remote::Head, _) => Opening::Section(Kind::Response),
+                (Remote::Body, _) if !end_stream => Opening::Discard(Some((
                     ErrorCode::PROTOCOL_ERROR,
                     "trailers without END_STREAM",
                 ))),
-                (Remote::Body, _) => Target::Trailers(Section::new(Kind::Trailers)),
+                (Remote::Body, _) => Opening::Section(Kind::Trailers),
             }
         } else if self.is_local(id) {
             if self.is_idle_stream(id) {
                 return Err(ConnectionError::protocol("HEADERS on an idle stream"));
             }
             // A stream this endpoint opened and has closed.
-            Target::Discard(None)
+            Opening::Discard(None)
         } else if self.role == Role::Client {
             return Err(ConnectionError::protocol("HEADERS on a server stream"));
         } else if id <= self.last_remote {
@@ -731,13 +738,13 @@ impl Connection {
             if !self.ignores_closed(id) {
                 return Err(ConnectionError::protocol("HEADERS on a closed stream"));
             }
-            Target::Discard(None)
+            Opening::Discard(None)
         } else {
             self.last_remote = id;
             if self.local_goaway.is_some_and(|last| id > last) {
-                Target::Discard(None)
+                Opening::Discard(None)
             } else if self.remote_count >= self.concurrent_stream_count_limit() {
-                Target::Discard(Some((ErrorCode::REFUSED_STREAM, "stream limit reached")))
+                Opening::Discard(Some((ErrorCode::REFUSED_STREAM, "stream limit reached")))
             } else {
                 let mut stream = Stream::new(
                     i64::from(self.remote.initial_window_size),
@@ -747,19 +754,25 @@ impl Connection {
                 stream.local = Local::Head;
                 self.streams.insert(id, stream);
                 self.remote_count += 1;
-                Target::Head(Section::new(Kind::Request))
+                Opening::Section(Kind::Request)
             }
         };
-        let target = match target {
-            Target::Head(_) | Target::Trailers(_) if self_dependent => Target::Discard(Some((
+        let opening = match opening {
+            Opening::Section(_) if self_dependent => Opening::Discard(Some((
                 ErrorCode::PROTOCOL_ERROR,
                 "stream depends on itself",
             ))),
-            target => target,
+            opening => opening,
         };
+        // The section is made where the block keeps it, so that it is not
+        // moved there, as `end_block` finishes it in place.
         self.block = Some(Block {
             stream: id,
-            target,
+            target: match opening {
+                Opening::Section(Kind::Trailers) => Target::Trailers(Section::new(Kind::Trailers)),
+                Opening::Section(kind) => Target::Head(Section::new(kind)),
+                Opening::Discard(reset) => Target::Discard(reset),
+            },
             end_stream,
             size: 0,
             continuations: 0,
