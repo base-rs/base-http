@@ -191,7 +191,7 @@ fn run(keep: bool) -> usize {
                 }
             }
             COUNTING.with(|counting| {
-                counting.set(ended >= WARM_COUNT && ended < WARM_COUNT + COUNTED_COUNT)
+                counting.set((WARM_COUNT..WARM_COUNT + COUNTED_COUNT).contains(&ended))
             });
             if opened == ended && opened < WARM_COUNT + COUNTED_COUNT {
                 let mut head = RequestMetadata::new(Method::GET);
