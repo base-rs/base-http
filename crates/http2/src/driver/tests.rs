@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 //! A server's driver against a peer made of the sans-I/O client, over
 //! in-memory pipes and a clock the test advances.
@@ -2361,6 +2361,7 @@ fn frame_count(driver: &Driver, kind: FrameType, stream: StreamId) -> usize {
 
 mod edges;
 mod room;
+mod spares;
 mod switch;
 
 /// A client's driver against an origin made of the sans-I/O server.
