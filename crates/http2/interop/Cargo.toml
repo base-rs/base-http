@@ -13,8 +13,8 @@ base-http-fixtures = { path = "../../fixtures" }
 base-http-protocol = { path = "../../protocol", features = ["http2"] }
 base-http-server = { path = "../../server", features = ["http2"] }
 base-pool = "0.10.0"
-base-scheduler = "0.10.2"
-base-scheduler-native = "0.10.2"
+base-scheduler = "0.10.3"
+base-scheduler-native = "0.10.3"
 bytes = "1"
 futures-lite = "2.6.1"
 futures-util = "0.3"

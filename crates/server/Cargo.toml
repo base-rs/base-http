@@ -21,7 +21,7 @@ base-http = { version = "0.9.0", path = "../.." }
 base-http1 = { version = "0.9.0", path = "../http1" }
 base-http2 = { version = "0.9.0", path = "../http2", optional = true }
 base-buffer = "0.5"
-base-scheduler = "0.10.2"
+base-scheduler = "0.10.3"
 futures-util = { version = "0.3.31", default-features = false, features = ["alloc", "async-await"] }
 pin-project-lite = "0.2.17"
 # Reports acceptance stalling and resuming, with the `tracing` feature.
@@ -33,7 +33,7 @@ libc = "0.2.172"
 [dev-dependencies]
 base-endpoint = { version = "0.9.0", features = ["rustls", "aws-lc-rs"] }
 base-http-fixtures = { path = "../fixtures" }
-base-scheduler-native = "0.10.2"
+base-scheduler-native = "0.10.3"
 futures-lite = "2.6.1"
 # Captures the events the `tracing` feature emits, on the test's thread.
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }

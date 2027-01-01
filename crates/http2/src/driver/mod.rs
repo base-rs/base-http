@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 //! Drives a [`Connection`] over a transport. A [`Driver`] is the
 //! connection's state, shared between the futures that use it, all polled
@@ -43,7 +43,7 @@ use base_http::{
     Request, ResponseMetadata,
     body::{BodyError, SharedBuffer},
 };
-use base_scheduler::{Cancellation, Clock, OperationError, OperationResult};
+use base_scheduler::{Cancellation, CancellationPool, Clock, OperationError, OperationResult};
 use body::{Inbox, Notes, Signal, lock};
 use std::{
     collections::VecDeque,
@@ -303,6 +303,19 @@ impl Ended {
     }
 }
 
+// The most retired streams' signals a server keeps, however many streams the
+// peer may open: each spare keeps its node, about 200 bytes, until it is
+// renewed or dropped, or at the latest until the driver is dropped. In steady
+// use the pool holds about as many as the most streams open at once, less
+// those open now.
+const SPARE_COUNT_LIMIT: usize = 128;
+
+// How many retired streams' signals a server keeps: one per stream the peer
+// may open, and at most `SPARE_COUNT_LIMIT`.
+fn spare_count_limit(options: &Options) -> usize {
+    (options.concurrent_stream_count_limit as usize).min(SPARE_COUNT_LIMIT)
+}
+
 struct State {
     connection: Connection,
     streams: StreamMap<Entry>,
@@ -323,6 +336,11 @@ struct State {
     // read and by the connection's end.
     ends: Vec<Waker>,
     ended: Option<Ended>,
+    // A server's retired streams' signals, which `CancellationPool` renews
+    // for new streams rather than make each a new child of the connection's;
+    // at most `spare_count_limit` are kept, until the driver is dropped. A
+    // client has none, since it gives its streams' signals to the caller.
+    spares: Option<CancellationPool>,
 }
 
 /// A stream the application knows of.
@@ -412,6 +430,9 @@ impl Driver {
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
+                    spares: (role == Role::Server).then(|| {
+                        CancellationPool::new(cancellation.clone(), spare_count_limit(&options))
+                    }),
                     connection: Connection::new(role, options, now),
                     streams: StreamMap::default(),
                     accepted: VecDeque::new(),
@@ -851,7 +872,14 @@ impl Driver {
                     end_stream,
                 } => {
                     let queue = Inbox::new(stream, self.shared.signal.clone(), end_stream);
-                    let cancellation = self.shared.cancellation.child();
+                    // The oldest retired stream's signal, renewed if
+                    // nothing holds it, or else a new child of the
+                    // connection's.
+                    let cancellation = state
+                        .spares
+                        .as_mut()
+                        .expect("a server keeps its streams' signals")
+                        .child();
                     // The head is written where the entry is kept, so that
                     // it moves once from the event.
                     let entry = state.streams.insert_with(stream, || {
@@ -1175,11 +1203,19 @@ impl State {
 
     // Forget a stream once its exchange is done and no more input will come.
     fn retire(&mut self, id: StreamId) {
-        if self
+        if let Some(entry) = self
             .streams
-            .get(&id)
-            .is_some_and(|entry| !entry.sending && !entry.receiving && entry.queue.is_done())
+            .get_mut(&id)
+            .filter(|entry| !entry.sending && !entry.receiving && entry.queue.is_done())
         {
+            // A server offers the stream's signal to its pool, for a new
+            // stream to renew; a client's is dropped with the entry.
+            if let Some(spares) = &mut self.spares {
+                spares.recycle(std::mem::replace(
+                    &mut entry.cancellation,
+                    Cancellation::never(),
+                ));
+            }
             // A sender still waiting for room learns the stream is gone.
             self.interrupt_room(id);
             self.streams.discard(&id);

@@ -9,7 +9,7 @@ Copyright, 2016, by Kien Nguyen Trung.\
 Copyright, 2018, by Byron Formwalt.\
 Copyright, 2018, by Kenichi Nakamura.\
 Copyright, 2018, by Tiago Cardoso.\
-Copyright, 2018-2026, by Samuel Williams.\
+Copyright, 2018-2027, by Samuel Williams.\
 Copyright, 2019, by Jingyi Chen.\
 Copyright, 2020, by Bryan Powell.\
 Copyright, 2020, by Justin Mazzocchi.\

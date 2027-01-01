@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 use std::time::Duration;
 
@@ -43,6 +43,8 @@ pub struct Options {
     /// a server that resets more of the peer's streams within one round trip
     /// than the record keeps treats late frames on the oldest of them as
     /// errors: DATA draws `STREAM_CLOSED`, and HEADERS end the connection.
+    /// A server keeps the signals of up to as many retired streams as this,
+    /// and at most 128, for new streams to renew.
     pub concurrent_stream_count_limit: u32,
     /// Whether a server advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL`,
     /// accepting extended CONNECT (RFC 8441). A client ignores it.
